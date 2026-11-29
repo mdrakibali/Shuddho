@@ -1,8 +1,9 @@
 """Bounded task proposal and owner-scoped validation of reviewed conversation work."""
 from __future__ import annotations
+import hashlib
 import json
 import re
-from uuid import uuid4
+from uuid import UUID, uuid4
 from sqlalchemy import select
 from pydantic import ValidationError
 from .agent_planning_model import (
@@ -22,10 +23,12 @@ from .provider_capacity import acquire_provider_lease, settle_provider_lease
 from .repository import not_found
 from .task_brief_schemas import (
     MAX_REVIEWED_TASK_BRIEF_BYTES,
+    MAX_RELEVANT_MESSAGE_IDS,
     MemoryPin,
     TaskBrief,
     TaskBriefMemorySelection,
     TaskBriefSnapshotTooLarge,
+    canonical_brief_data,
     canonical_brief_digest,
 )
 
@@ -69,12 +72,37 @@ class ConversationTaskBriefService:
             for pin in row.selected_sources or []:
                 if isinstance(pin, dict) and isinstance(pin.get("resource_id"), str):
                     known[pin["resource_id"]] = pin
-        history = [{"sequence": row.sequence, "text": row.text[:1800],
+        history = [{"message_id": row.id, "sequence": row.sequence, "text": row.text[:1800],
                     "source_ids": [pin["resource_id"] for pin in (row.selected_sources or [])
                                    if isinstance(pin, dict) and "resource_id" in pin]} for row in rows[-12:]]
         while sum(len(item["text"]) for item in history) > 18000:
             history.pop(0)
         return history, known
+
+    @staticmethod
+    def _message_refs(db, owner, conversation_id, sequence, brief):
+        if brief.relevant_message_ids is None:
+            return None
+        ids = [str(identifier) for identifier in brief.relevant_message_ids]
+        if len(ids) > MAX_RELEVANT_MESSAGE_IDS or len(set(ids)) != len(ids):
+            raise CoworkerError("task_brief_message_invalid", "Review the selected conversation messages.", 409)
+        if not ids:
+            return []
+        rows = db.scalars(select(ConversationMessage).where(
+            ConversationMessage.owner_id == owner,
+            ConversationMessage.conversation_id == conversation_id,
+            ConversationMessage.sequence <= sequence,
+            ConversationMessage.sequence >= 1,
+            ConversationMessage.id.in_(ids),
+        )).all()
+        by_id = {row.id: row for row in rows}
+        if set(by_id) != set(ids):
+            raise CoworkerError("task_brief_message_invalid", "Review the selected conversation messages.", 409)
+        return [
+            {"message_id": identifier, "sequence": by_id[identifier].sequence,
+             "text_sha256": hashlib.sha256(by_id[identifier].text.encode("utf-8")).hexdigest()}
+            for identifier in ids
+        ]
 
     @staticmethod
     def _project(db, settings, owner, conversation_id, project_id):
@@ -101,6 +129,7 @@ class ConversationTaskBriefService:
             raise CoworkerError("conversations_unavailable", "Conversations not enabled.", 409)
         cls._checked(db, owner, conversation_id, message_id, expected_sequence,
                      allow_historical_replay=allow_historical_replay)
+        refs = cls._message_refs(db, owner, conversation_id, expected_sequence, brief)
         _, known = cls._history(db, owner, conversation_id, expected_sequence)
         source_ids = [str(value) for value in brief.source_ids]
         if any(identifier not in known for identifier in source_ids):
@@ -115,6 +144,7 @@ class ConversationTaskBriefService:
                 brief, pins, project, owner_id=owner, conversation_id=conversation_id,
                 message_id=message_id, sequence=expected_sequence, memory_pins=memory_pins,
                 max_bytes=None if allow_historical_replay else max_bytes,
+                relevant_message_refs=refs,
             )
         except TaskBriefSnapshotTooLarge:
             raise CoworkerError(
@@ -122,8 +152,11 @@ class ConversationTaskBriefService:
                 f"The reviewed task brief exceeds {max_bytes} UTF-8 bytes. Shorten the brief or select less context.",
                 422,
             ) from None
-        return {"brief": brief.model_dump(mode="json"), "selected_sources": pins,
-                "project_context": project, "canonical_digest": digest, "memory_pins": memory_pins or []}
+        result = {"brief": canonical_brief_data(brief), "selected_sources": pins,
+                  "project_context": project, "canonical_digest": digest, "memory_pins": memory_pins or []}
+        if refs is not None:
+            result["relevant_message_refs"] = refs
+        return result
 
     def validate(self, owner, conversation_id, message_id, *, expected_sequence, brief, project_id=None,
                  memory_pins: list[MemoryPin] | None = None):
@@ -182,6 +215,14 @@ class ConversationTaskBriefService:
         brief = proposal.brief
         if any(str(source_id) not in source_ids for source_id in brief.source_ids):
             raise CoworkerError("task_brief_source_invalid", "Source was not offered to the task brief planner.", 409)
+        offered_message_ids = [turn["message_id"] for turn in history]
+        if brief.relevant_message_ids is not None and any(
+            str(identifier) not in offered_message_ids for identifier in brief.relevant_message_ids
+        ):
+            raise CoworkerError("task_brief_message_invalid", "Message was not offered to the task brief planner.", 409)
+        # Bind all actual proposal turns, including earlier constraints that
+        # trusted code may retain even when the model omits them.
+        brief = brief.model_copy(update={"relevant_message_ids": [UUID(identifier) for identifier in offered_message_ids]})
         prior = "\n".join(item["text"] for item in history[:-1])
         latest = history[-1]["text"] if history else ""
         constraints = list(brief.constraints)
