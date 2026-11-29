@@ -174,10 +174,15 @@ def require_admitted_conversation_run_sources(db: Session, run: AgentRun) -> Non
             current_project = ConversationTaskBriefService._project(
                 db, type("_S", (), {"projects_enabled": True})(),
                 owner, message.conversation_id, reviewed_project.get("project_id"))
+            refs = ConversationTaskBriefService._message_refs(
+                db, owner, message.conversation_id, message.sequence, brief)
+            if refs != reviewed.get("relevant_message_refs"):
+                raise ValueError("Reviewed message references changed")
             if (current_project != reviewed_project
                 or canonical_brief_digest(brief, pins, reviewed_project, owner_id=owner,
                     conversation_id=message.conversation_id, message_id=message.id,
-                    sequence=message.sequence, memory_pins=reviewed_memory) != reviewed["canonical_digest"]):
+                    sequence=message.sequence, memory_pins=reviewed_memory,
+                    relevant_message_refs=refs) != reviewed["canonical_digest"]):
                 raise ValueError("Review changed")
         except CoworkerError:
             raise
