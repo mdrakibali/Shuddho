@@ -759,6 +759,9 @@ def test_relevant_message_refs_bind_preview_dispatch_and_worker(container):
     latest = append(messages, owner, conversation, "Create a detailed sales report.", "latest")
     foreign, other, other_messages, _, _ = setup(container, "foreign-message-refs")
     outsider = append(other_messages, foreign, other, "Private instruction.", "private")
+    sibling, _ = messages.create(owner, ConversationCreate(title="Other conversation"), "sibling-conversation")
+    sibling_message = append(messages, owner, sibling, "Unrelated instruction.", "sibling")
+
 
     def reviewed(ids):
         return TaskBrief.model_validate({**brief().model_dump(mode="json"), "relevant_message_ids": ids})
@@ -766,7 +769,7 @@ def test_relevant_message_refs_bind_preview_dispatch_and_worker(container):
     def preview(draft):
         return service.validate(owner, conversation["id"], latest["id"], expected_sequence=2, brief=draft)
 
-    for invalid in ([outsider["id"]], [str(uuid4())]):
+    for invalid in ([outsider["id"]], [sibling_message["id"]], [str(uuid4())]):
         with pytest.raises(CoworkerError):
             preview(reviewed(invalid))
     draft = reviewed([first["id"], latest["id"]])
@@ -792,3 +795,47 @@ def test_relevant_message_refs_bind_preview_dispatch_and_worker(container):
         db.delete(db.get(ConversationMessage, first["id"]))
     with pytest.raises(CoworkerError):
         container.agent.worker_run(result["run_id"])
+
+
+def test_message_reference_digest_keeps_historical_payload_and_binds_new_refs():
+    payload = {"objective": "Create a report", "constraints": [], "deliverables": ["Report"],
+               "source_ids": [], "output_language": "auto"}
+    binding = {"owner_id": "owner", "conversation_id": "conversation",
+               "message_id": "message", "sequence": 1}
+    old_data = {"schema_version": 1, "brief": payload, "source_pins": [], "project_context": {},
+                "owner": "owner", "conversation": "conversation", "message": "message", "sequence": 1}
+    old_digest = sha256(json.dumps(old_data, sort_keys=True, ensure_ascii=False,
+                                  separators=(",", ":")).encode("utf-8")).hexdigest()
+    assert canonical_brief_digest(TaskBrief.model_validate(payload), [], {}, **binding) == old_digest
+    explicit_empty = TaskBrief.model_validate({**payload, "relevant_message_ids": []})
+    assert canonical_brief_digest(explicit_empty, [], {}, **binding, relevant_message_refs=[]) != old_digest
+    identifier = str(uuid4())
+    explicit = TaskBrief.model_validate({**payload, "relevant_message_ids": [identifier]})
+    refs = [{"message_id": identifier, "sequence": 1, "text_sha256": "a" * 64}]
+    digest = canonical_brief_digest(explicit, [], {}, **binding, relevant_message_refs=refs)
+    assert canonical_brief_digest(explicit, [], {}, **binding,
+                                  relevant_message_refs=[{**refs[0], "sequence": 2}]) != digest
+    assert canonical_brief_digest(explicit, [], {}, **binding,
+                                  relevant_message_refs=[{**refs[0], "text_sha256": "b" * 64}]) != digest
+    with pytest.raises(ValueError):
+        canonical_brief_digest(explicit, [], {}, **binding, relevant_message_refs=[])
+
+
+def test_model_invented_message_id_fails_without_admission(container):
+    owner, conversation, messages, service, dispatch = setup(container, "invented-message")
+    item = append(messages, owner, conversation, "Prepare a sales report.", "origin")
+
+    class InventedPlanner:
+        async def propose_task_brief(self, history, source_ids):
+            proposed = TaskBrief.model_validate({
+                **brief().model_dump(mode="json"), "relevant_message_ids": [str(uuid4())],
+            })
+            return TaskBriefSuggestion(state="ready", brief=proposed), 10
+
+    service.model = InventedPlanner()
+    with pytest.raises(CoworkerError) as denied:
+        asyncio.run(service.propose(owner, conversation["id"], item["id"], expected_sequence=1))
+    assert denied.value.code == "task_brief_message_invalid"
+    with dispatch.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun)) == 0
+        assert db.scalar(select(func.count()).select_from(AgentOutbox)) == 0
