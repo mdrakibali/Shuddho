@@ -337,8 +337,27 @@ def test_reviewed_brief_constraint_overrides_pinned_preference_without_editing_m
 
     context, _ = container.context.planner_context(alice, accepted["run_id"])
     assert [fact["id"] for fact in context["memory_provenance"]] == [keep["id"]]
+    assert tone["value"] not in str(context["explicit_memory"])
+    from services.coworker.agent_runtime import AgentRuntime
+    planner_goal = AgentRuntime._goal_with_project_context(container.agent.worker_run(accepted["run_id"]))
+    assert reviewed.constraints[0] in planner_goal
     saved = next(fact for fact in container.memory.list(alice) if fact["id"] == tone["id"])
     assert saved["version"] == tone["version"] and saved["value"] == tone["value"]
+
+    from services.coworker.conversation_schemas import MessageCreate
+    followup, _ = conversations.append_message(alice, conv["id"], MessageCreate(
+        text="Create another customer report for the project release.",
+        client_request_key="day5-later-nonconflicting-report"))
+    later = TaskBrief(objective=followup["text"], deliverables=["A customer report"])
+    later_preview = service.validate(alice, conv["id"], followup["id"], expected_sequence=2,
+                                     brief=later, memory_pins=[pin(tone)])
+    later_run, created = dispatch.dispatch(
+        alice, conv["id"], followup["id"], expected_sequence=2, reviewed_brief=later,
+        expected_digest=later_preview["canonical_digest"], memory_pins=[pin(tone)])
+    assert created
+    later_context, _ = container.context.planner_context(alice, later_run["run_id"])
+    assert later_context["memory_provenance"] == [{"id": tone["id"], "version": tone["version"]}]
+    assert any(fact["value"] == tone["value"] for fact in later_context["explicit_memory"])
 
 
 def test_idempotency_fingerprint_rejects_changed_or_removed_memory_selection(container):
