@@ -1,7 +1,7 @@
 """Day 5: exact owner/version memory pins for reviewed conversation tasks."""
 from dataclasses import replace
 from datetime import timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -406,7 +406,7 @@ def test_sensitive_memory_key_never_enters_planner_context(container, key, selec
     assert saved["key"] == key and saved["version"] == sensitive["version"]
 
 
-@pytest.mark.parametrize("configured, expected", [(2, 2), (20, 20), (100, 20)])
+@pytest.mark.parametrize("configured, expected", [(2, 2), (10, 10), (20, 10), (100, 10)])
 def test_memory_endpoint_advertises_effective_review_selection_limit(container, signed_client, configured, expected):
     settings = replace(enable_pa04(container), max_memory_context_facts=configured)
     container.settings = settings
@@ -493,3 +493,19 @@ def test_task_brief_negative_usage_does_not_refund_provider_reservation(containe
         assert db.scalar(select(func.count()).select_from(ProviderLease)) == 0
         assert db.scalar(select(func.count()).select_from(AgentRun)) == 0
         assert db.scalar(select(func.count()).select_from(AgentOutbox)) == 0
+
+
+def test_explicit_memory_pin_schema_caps_at_ten():
+    pins = [{"fact_id": str(uuid4()), "expected_version": 1} for _ in range(11)]
+    assert len(TaskBriefMemorySelection(memory_pins=pins[:10]).memory_pins) == 10
+    with pytest.raises(ValidationError):
+        TaskBriefMemorySelection(memory_pins=pins)
+
+
+def test_memory_pin_resolver_rejects_eleven_before_database_access(container):
+    from services.coworker.memory_repository import require_current_memory_pins
+    pins = [{"fact_id": str(uuid4()), "expected_version": 1} for _ in range(11)]
+    settings = replace(container.settings, max_memory_context_facts=20)
+    with pytest.raises(CoworkerError) as denied:
+        require_current_memory_pins(None, "owner", "workspace", pins, settings)
+    assert denied.value.code == "memory_selection_limit"
