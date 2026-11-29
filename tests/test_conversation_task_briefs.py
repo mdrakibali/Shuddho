@@ -515,16 +515,27 @@ def test_task_brief_negative_usage_does_not_refund_provider_reservation(containe
 
 
 def test_explicit_memory_pin_schema_caps_at_ten():
+    from services.coworker.conversation_schemas import ConversationDispatchCreate
+    from services.coworker.task_brief_schemas import TaskBriefPreviewRequest
     pins = [{"fact_id": str(uuid4()), "expected_version": 1} for _ in range(11)]
-    assert len(TaskBriefMemorySelection(memory_pins=pins[:10]).memory_pins) == 10
-    with pytest.raises(ValidationError):
-        TaskBriefMemorySelection(memory_pins=pins)
+    brief = TaskBrief(objective="Create a report", deliverables=["Report"])
+    constructors = (
+        lambda selected: TaskBriefMemorySelection(memory_pins=selected),
+        lambda selected: TaskBriefPreviewRequest(expected_sequence=1, brief=brief, memory_pins=selected),
+        lambda selected: ConversationDispatchCreate(expected_sequence=1, reviewed_brief=brief,
+                                                    expected_digest="a" * 64, memory_pins=selected),
+    )
+    for build in constructors:
+        assert len(build(pins[:10]).memory_pins) == 10
+        with pytest.raises(ValidationError):
+            build(pins)
 
 
-def test_memory_pin_resolver_rejects_eleven_before_database_access(container):
+@pytest.mark.parametrize("configured, count", [(20, 11), (2, 3)])
+def test_memory_pin_resolver_rejects_excess_before_database_access(container, configured, count):
     from services.coworker.memory_repository import require_current_memory_pins
-    pins = [{"fact_id": str(uuid4()), "expected_version": 1} for _ in range(11)]
-    settings = replace(container.settings, max_memory_context_facts=20)
+    pins = [{"fact_id": str(uuid4()), "expected_version": 1} for _ in range(count)]
+    settings = replace(container.settings, max_memory_context_facts=configured)
     with pytest.raises(CoworkerError) as denied:
         require_current_memory_pins(None, "owner", "workspace", pins, settings)
     assert denied.value.code == "memory_selection_limit"
