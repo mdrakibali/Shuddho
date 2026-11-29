@@ -11,7 +11,7 @@ import pytest
 pytest.importorskip("sqlalchemy")
 pytestmark = [pytest.mark.coworker_integration, pytest.mark.skipif(not os.getenv("SHUDDHO_TEST_POSTGRES_URL"), reason="Dedicated PostgreSQL test database required")]
 
-from sqlalchemy import event, inspect, text
+from sqlalchemy import event, func, inspect, select, text
 from services.coworker.auth import Principal
 from services.coworker.config import Settings
 from services.coworker.connector_reads import ConnectorReadRepository
@@ -1646,7 +1646,7 @@ def test_postgres_memory_mutation_locks_owner_before_fact(repository, operation)
     assert "CW_MEMORY_FACTS" in statements[1] and "FOR UPDATE" in statements[1]
 
 
-def test_connector_event_sync_commit_serializes_with_reclaimed_claim(repository, monkeypatch):
+def test_connector_event_sync_commit_serializes_with_reclaimed_claim(repository, monkeypatch, request):
     owner_id = owner(repository)
     settings = replace(repository.settings, connector_reads_enabled=True)
     reads = ConnectorReadRepository(
@@ -1656,6 +1656,11 @@ def test_connector_event_sync_commit_serializes_with_reclaimed_claim(repository,
     connection_id, grant_id, subscription_id, event_id = (str(uuid4()) for _ in range(4))
     now = utcnow()
     with repository.sessions.begin() as db:
+        # CI runs this module more than once against the same disposable database.
+        # claim_events is global and FIFO: an earlier expired test lease must not
+        # be selected instead of the row this test deliberately holds locked.
+        oldest = db.scalar(select(func.min(ConnectorEvent.received_at)))
+        received_at = min(now, oldest) - timedelta(days=1) if oldest is not None else now - timedelta(days=1)
         db.add(Connection(
             id=connection_id, owner_id=owner_id, provider="google", capability="email_read",
             subject="postgres-event-subject", email="postgres-event@example.test",
@@ -1688,8 +1693,17 @@ def test_connector_event_sync_commit_serializes_with_reclaimed_claim(repository,
             subscription_id=subscription_id, provider="google", capability="email_read",
             provider_event_id="postgres-event-" + event_id, payload_sha256="b" * 64,
             state="processing", attempts=1, claim_until=now - timedelta(seconds=1),
-            received_at=now - timedelta(days=1), available_at=now - timedelta(seconds=1),
+            received_at=received_at, available_at=now - timedelta(seconds=1),
         ))
+
+    def cleanup_event():
+        # Only delete the synthetic event created by this test, including on failure.
+        with repository.sessions.begin() as db:
+            row = db.get(ConnectorEvent, event_id)
+            if row is not None:
+                db.delete(row)
+
+    request.addfinalizer(cleanup_event)
 
     held = Event()
     release = Event()
