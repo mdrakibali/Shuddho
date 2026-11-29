@@ -105,9 +105,9 @@ test("editing every reviewed brief field and source selection requires fresh val
   const data = fixture([{ ...record, message_sequence: 1 }]);
   const sourceId = "00000000-0000-4000-8000-000000000001";
   const brief = { objective: "Write a report", deliverables: ["Summary"], constraints: [],
-    source_ids: [] as string[], output_language: "en" };
+    source_ids: [] as string[], relevant_message_ids: ["message-1"], output_language: "en" };
   const previews: string[] = [];
-  const starts: { digest: string | undefined; sourceIds: string[] }[] = [];
+  const starts: { digest: string | undefined; sourceIds: string[]; messageIds: string[] }[] = [];
   Object.assign(data.client, {
     conversationHistory: async () => ({ items: [{
       id: "message-1", conversation_id: record.id, sequence: 1, text: "Write a report", created_at: timestamp,
@@ -121,7 +121,7 @@ test("editing every reviewed brief field and source selection requires fresh val
         memory_pins: [] };
     },
     dispatchConversationMessage: async (...args: Parameters<CoworkerClient["dispatchConversationMessage"]>) => {
-      starts.push({ digest: args[6], sourceIds: args[5]?.source_ids ?? [] });
+      starts.push({ digest: args[6], sourceIds: args[5]?.source_ids ?? [], messageIds: args[5]?.relevant_message_ids ?? [] });
     },
   });
   await mount(async tree => {
@@ -146,8 +146,10 @@ test("editing every reviewed brief field and source selection requires fresh val
       .props.onChange({ target: { value: "en-GB" } }), 4);
     await invalidateAndRevalidate(() => form.findAllByType("input")
       .find(input => input.props.type === "checkbox")!.props.onChange({ target: { checked: true } }), 5);
+    await invalidateAndRevalidate(() => form.findByProps({ "aria-label": "Use message 1 in task brief" })
+      .props.onChange({ target: { checked: false } }), 6);
     await submit();
-    assert.deepEqual(starts, [{ digest: "validated-5", sourceIds: [sourceId] }]);
+    assert.deepEqual(starts, [{ digest: "validated-6", sourceIds: [sourceId], messageIds: [] }]);
   }, data);
 });
 
