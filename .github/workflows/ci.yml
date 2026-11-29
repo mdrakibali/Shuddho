@@ -68,22 +68,35 @@ jobs:
         # Optional extras are excluded unless explicitly requested with
         # --extra/--all-extras. Passing --no-extra without --all-extras makes
         # uv reject the command instead of installing the lightweight set.
-        run: uv sync --frozen --group dev
+        run: uv sync --frozen --group dev --group ci-runtime-imports
       - name: Check Python syntax
         if: needs.pr-base-ancestry.outputs.scope != 'docs' && needs.pr-base-ancestry.outputs.scope != 'frontend'
         run: >-
-          uv run python -m py_compile
+          uv run --frozen --group ci-runtime-imports python -m py_compile
           services/api/shuddho_api/app.py
           services/api/shuddho_api/llm_provider.py
           services/api/shuddho_api/llm_gemma.py
+      - name: Require runtime import and governance diagnostic contracts without skips
+        if: needs.pr-base-ancestry.outputs.scope != 'docs' && needs.pr-base-ancestry.outputs.scope != 'frontend'
+        run: |
+          uv run --frozen --group ci-runtime-imports pytest tests/test_staging_release_build_identity.py tests/test_ci_runtime_dependency_contract.py -q -rs --junitxml=/tmp/ci-runtime-imports.xml
+          uv run --frozen --group ci-runtime-imports python -m scripts.mandatory_test_gate /tmp/ci-runtime-imports.xml --required-module tests.test_staging_release_build_identity
+          uv run --frozen --group ci-runtime-imports python -m scripts.mandatory_test_gate /tmp/ci-runtime-imports.xml --required-module tests.test_ci_runtime_dependency_contract
+      - name: Preserve runtime import qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-runtime-imports-${{ github.sha }}
+          path: /tmp/ci-runtime-imports.xml
+          if-no-files-found: warn
       - name: Run Python tests
         if: needs.pr-base-ancestry.outputs.scope != 'docs' && needs.pr-base-ancestry.outputs.scope != 'frontend'
-        run: uv run pytest -q
+        run: uv run --frozen --group ci-runtime-imports pytest -q -rs
       - name: Require fail-closed Days 3–6 hosted receipt contracts
         if: needs.pr-base-ancestry.outputs.scope != 'docs' && needs.pr-base-ancestry.outputs.scope != 'frontend'
         run: |
-          uv run pytest tests/test_staging_days3_6_acceptance.py -q -rs --junitxml=/tmp/days36-receipt-contract.xml
-          uv run python -m scripts.mandatory_test_gate /tmp/days36-receipt-contract.xml --required-module tests.test_staging_days3_6_acceptance
+          uv run --frozen --group ci-runtime-imports pytest tests/test_staging_days3_6_acceptance.py -q -rs --junitxml=/tmp/days36-receipt-contract.xml
+          uv run --frozen --group ci-runtime-imports python -m scripts.mandatory_test_gate /tmp/days36-receipt-contract.xml --required-module tests.test_staging_days3_6_acceptance
       - name: Preserve Days 3–6 receipt contract CI evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -93,7 +106,7 @@ jobs:
           if-no-files-found: warn
       - name: Verify controlled-release contract
         if: needs.pr-base-ancestry.outputs.scope != 'docs' && needs.pr-base-ancestry.outputs.scope != 'frontend'
-        run: uv run python -m scripts.release_contract_check
+        run: uv run --frozen --group ci-runtime-imports python -m scripts.release_contract_check
 
       - name: Install JavaScript dependencies
         if: needs.pr-base-ancestry.outputs.scope != 'docs'

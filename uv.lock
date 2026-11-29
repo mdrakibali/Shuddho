@@ -1629,6 +1629,12 @@ ml = [
 ]
 
 [package.dev-dependencies]
+ci-runtime-imports = [
+    { name = "alembic" },
+    { name = "cryptography" },
+    { name = "pyjwt", extra = ["crypto"] },
+    { name = "sqlalchemy" },
+]
 dev = [
     { name = "pytest" },
 ]
@@ -1661,6 +1667,12 @@ requires-dist = [
 provides-extras = ["coworker", "ml"]
 
 [package.metadata.requires-dev]
+ci-runtime-imports = [
+    { name = "alembic", specifier = ">=1.16,<2.0" },
+    { name = "cryptography", specifier = ">=45,<51" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10,<3.0" },
+    { name = "sqlalchemy", specifier = ">=2.0.43,<3.0" },
+]
 dev = [{ name = "pytest", specifier = ">=8.2.0,<9.0.0" }]
 
 [[package]]
