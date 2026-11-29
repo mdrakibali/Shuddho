@@ -504,6 +504,7 @@ export type AssistantReply = { state: "generating" | "completed" | "failed" | "i
 export type TaskBrief = {
   objective: string; constraints: string[]; deliverables: string[];
   source_ids: string[]; output_language: string;
+  relevant_message_ids?: string[] | null;
 };
 export type TaskBriefPreview = {
   state: "ready" | "needs_input"; brief: TaskBrief | null;
