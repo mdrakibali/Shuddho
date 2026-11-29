@@ -910,6 +910,22 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                         {sourceLabel(source, manifest)}
                       </label>;
                     })}
+                    {briefDraft.relevant_message_ids != null && <>
+                      <small>Referenced conversation messages ({briefDraft.relevant_message_ids.length} of 12). The originating message is always bound to this review.</small>
+                      {messages.filter(message => message.sequence <= item.sequence)
+                        .filter((message, index, all) => index >= all.length - 12 || briefDraft.relevant_message_ids?.includes(message.id))
+                        .map(message => {
+                          const ids = briefDraft.relevant_message_ids ?? [];
+                          const checked = ids.includes(message.id);
+                          return <label key={message.id}>
+                            <input type="checkbox" aria-label={`Use message ${message.sequence} in task brief`}
+                              checked={checked} disabled={working || (!checked && ids.length >= 12)}
+                              onChange={event => editBrief({ relevant_message_ids: event.target.checked
+                                ? [...ids, message.id] : ids.filter(id => id !== message.id) })} />
+                            <span dir="auto">Message {message.sequence}: {message.text.slice(0, 120)}</span>
+                          </label>;
+                        })}
+                    </>}
                     {reviewedDigest && <p role="status">Validated preview: {reviewedDigest.slice(0, 12)}…</p>}
                     <small>Edits invalidate the preview. Sources are untrusted data; this does not approve external actions.</small>
                     <button type="submit" disabled={working || !memorySelectionValid || !briefDraft.objective.trim() || briefDraft.deliverables.length === 0}>
