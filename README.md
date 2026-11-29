@@ -18,8 +18,8 @@ The proposed personal-agent redesign covers persistent goals, recurring work, co
 
 ```bash
 uv lock --check
-uv sync --group dev
-uv run pytest -q
+uv sync --frozen --group dev --group ci-runtime-imports
+uv run --frozen --group ci-runtime-imports pytest -q -rs
 npm ci
 npm run test --workspace @shuddho/web-editor
 npm run build --workspace @shuddho/web-editor

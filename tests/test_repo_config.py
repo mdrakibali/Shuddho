@@ -103,12 +103,15 @@ def test_lock_metadata_matches_current_dependency_groups() -> None:
     assert {"torch", "sentencepiece"}.isdisjoint(base)
     assert {"torch", "sentencepiece"} <= optional_ml
     assert "pytest" in dev
+    ci_imports = {dependency["name"] for dependency in project["dev-dependencies"]["ci-runtime-imports"]}
+    assert ci_imports == {"alembic", "boto3", "cryptography", "pyjwt", "sqlalchemy"}
+    assert {"torch", "sentencepiece", "temporalio", "weasyprint"}.isdisjoint(ci_imports)
 
 
 def test_ci_sync_excludes_optional_ml_without_invalid_no_extra_flag() -> None:
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
 
-    assert "uv sync --frozen --group dev\n" in workflow
+    assert "uv sync --frozen --group dev --group ci-runtime-imports\n" in workflow
     assert "uv sync --frozen --group dev --no-extra ml" not in workflow
 
 

@@ -20,6 +20,14 @@ dependencies = [
 dev = [
   "pytest>=8.2.0,<9.0.0"
 ]
+# Source qualification: runtime imports and the offline tests enabled by them.
+ci-runtime-imports = [
+  "alembic>=1.16,<2.0",
+  "boto3>=1.40,<2.0",
+  "cryptography>=45,<51",
+  "PyJWT[crypto]>=2.10,<3.0",
+  "sqlalchemy>=2.0.43,<3.0"
+]
 
 [project.optional-dependencies]
 coworker = [
