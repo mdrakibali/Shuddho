@@ -65,7 +65,7 @@ def test_day6_research_template_preserves_language_and_cited_comparison(containe
     assert "compare" in messages[0]["content"].lower()
 
 
-def test_day6_development_golden_bangla_comparison_then_english_report_email(container):
+def test_day6_development_golden_bangla_comparison_then_english_report_email(container, signed_client):
     """Two task turns use actual native files; synthetic sources are not live claims."""
     from services.coworker.research import ResearchResult
     from services.coworker.schemas import parse_draft
@@ -137,6 +137,17 @@ def test_day6_development_golden_bangla_comparison_then_english_report_email(con
                     container.conversations, container.conversation_dispatch, container.conversation_task_briefs):
         service.settings = settings
     owner = account(container)
+    client, headers = signed_client
+    private_milestone = "Reviewed project milestone: 15 December."
+    private_bytes = (private_milestone + "\nপ্রকল্পের পরবর্তী মাইলফলক ১৫ ডিসেম্বর।").encode("utf-8")
+    private_sha = hashlib.sha256(private_bytes).hexdigest()
+    uploaded_response = client.post("/api/v1/documents", headers=headers(), json={
+        "filename": "private-project-milestone.txt", "byte_size": len(private_bytes), "sha256": private_sha,
+    })
+    assert uploaded_response.status_code in (200, 201), uploaded_response.text
+    uploaded = uploaded_response.json()
+    assert client.put(f'/api/v1/documents/{uploaded["id"]}/content',
+                      headers=headers(), content=private_bytes).status_code == 200
     selected = container.memory.create(owner, MemoryFactCreate(
         namespace="project", key="reviewed_causality_limit",
         value="Preserve the reviewed limitation: none of the three studies establishes causality.",
@@ -147,6 +158,12 @@ def test_day6_development_golden_bangla_comparison_then_english_report_email(con
         language="en"))
     conversation, _ = container.conversations.create(
         owner, ConversationCreate(title="Three-study project report"), "day6-memory-conversation")
+    prior, _ = container.conversations.append_message(
+        owner, conversation["id"], MessageCreate(
+            text="Use the selected private project milestone. Preserve the reviewed no-causality limitation.",
+            client_request_key="day6-private-source-message",
+            selected_resource_ids=[uploaded["version_id"]],
+        ))
     turn, _ = container.conversations.append_message(
         owner, conversation["id"], MessageCreate(
             text="Preserve three study methods and limitations in the English report and draft email.",
@@ -154,28 +171,33 @@ def test_day6_development_golden_bangla_comparison_then_english_report_email(con
         ))
     reviewed_brief = TaskBrief(objective=turn["text"], output_language="en",
                               deliverables=["An editable project report", "An unsent draft email"],
-                              constraints=["Preserve the reviewed no-causality limitation."])
+                              constraints=["Preserve the reviewed no-causality limitation."],
+                              source_ids=[uploaded["version_id"]],
+                              relevant_message_ids=[prior["id"], turn["id"]])
     selected_pin = MemoryPin(fact_id=selected["id"], expected_version=selected["version"])
     preview = container.conversation_task_briefs.validate(
-        owner, conversation["id"], turn["id"], expected_sequence=1, brief=reviewed_brief,
+        owner, conversation["id"], turn["id"], expected_sequence=2, brief=reviewed_brief,
         memory_pins=[selected_pin],
     )
     run, created = container.conversation_dispatch.dispatch(
-        owner, conversation["id"], turn["id"], expected_sequence=1,
+        owner, conversation["id"], turn["id"], expected_sequence=2,
         reviewed_brief=reviewed_brief, expected_digest=preview["canonical_digest"],
         memory_pins=[selected_pin],
     )
     assert created and run["run_id"]
     replay, retried = container.conversation_dispatch.dispatch(
-        owner, conversation["id"], turn["id"], expected_sequence=1,
+        owner, conversation["id"], turn["id"], expected_sequence=2,
         reviewed_brief=reviewed_brief, expected_digest=preview["canonical_digest"],
         memory_pins=[selected_pin],
     )
     assert not retried and replay["run_id"] == run["run_id"]
     run = {"id": run["run_id"]}
+    planner_context, _ = container.context.planner_context(owner, run["id"])
+    assert any(private_milestone in entry["excerpt"] for entry in planner_context["items"])
+    assert [ref["message_id"] for ref in preview["relevant_message_refs"]] == [prior["id"], turn["id"]]
     request = TaskCreate(skill_id="report_email",
                          instruction="Summarize three approaches in English; retain the reviewed limitation and prepare an unsent email.",
-                         notes=notes, output_language="en")
+                         notes=notes, document_ids=[uploaded["id"]], output_language="en")
     second, _ = container.repository.create_task(
         owner, request, "day6-reviewed-english-report", agent_run_id=run["id"])
 
@@ -186,13 +208,17 @@ def test_day6_development_golden_bangla_comparison_then_english_report_email(con
             assert "establishes causality" in memory[0]["value"]
             assert "excluded_style" not in str(memory)
             assert "Reviewed limitation" in task["notes"]
+            assert reviewed_brief.constraints == task["reviewed_brief"]["constraints"]
+            assert any(source["id"] == uploaded["version_id"] and source["sha256"] == private_sha
+                       and private_milestone in source["text"] for source in sources)
             return super().messages(task, sources)
 
         async def generate(self, *args):
             result = await super().generate(*args)
-            supported = " ".join(claims) + " The evidence does not establish causality."
+            supported = " ".join(claims) + " The evidence does not establish causality. " + private_milestone
             result.draft.report.summary = supported
             result.draft.report.sections[0].paragraphs = [supported]
+            result.draft.report.sections[0].source_ids = ["notes", uploaded["version_id"]]
             result.draft.email.body = supported
             result.draft.missing_information = ["The email recipient was not supplied."]
             return result
@@ -202,13 +228,19 @@ def test_day6_development_golden_bangla_comparison_then_english_report_email(con
     assert report["state"] == "needs_input" and report["draft"]["output_language"] == "en"
     assert "recipient" in report["draft"]["missing_information"][0]
     assert all(claim in report["draft"]["email"]["body"] for claim in claims)
+    assert private_milestone in report["draft"]["email"]["body"]
+    assert any(source["id"] == uploaded["version_id"] and source["sha256"] == private_sha
+               for source in report["sources"])
     draft_checkpoint = container.repository.step(second["id"], "draft")
     assert draft_checkpoint["memory_provenance"] == [
         {"id": selected["id"], "version": selected["version"]}]
     with container.repository.sessions() as db:
-        from services.coworker.models import AgentOutbox, AgentRun
+        from services.coworker.models import ActionProposal, AgentOutbox, AgentRun, ExternalAction
         from sqlalchemy import func, select
         persisted = db.get(AgentRun, run["id"])
+        assert persisted.input_versions == [uploaded["version_id"]]
+        assert db.scalar(select(func.count()).select_from(ExternalAction)) == 0
+        assert db.scalar(select(func.count()).select_from(ActionProposal)) == 0
         assert persisted.reviewed_brief["canonical_digest"] == preview["canonical_digest"]
         assert persisted.reviewed_brief["schema_version"] == 2
         assert persisted.memory_namespaces == []
@@ -216,21 +248,32 @@ def test_day6_development_golden_bangla_comparison_then_english_report_email(con
         assert db.scalar(select(func.count()).select_from(AgentOutbox).where(AgentOutbox.run_id == run["id"])) == 1
     with pytest.raises(CoworkerError):
         container.memory.context_for_run(account(container, "bob"), run["id"])
+    expected_mimes = {
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "pdf": "application/pdf", "txt": "text/plain; charset=utf-8", "json": "application/json",
+    }
     for saved in (brief, report):
         assert len(saved["artifacts"]) == 4
         for artifact in saved["artifacts"]:
             owned = container.repository.artifact(account(container), artifact["id"])
             body = container.storage.get(owned["object_key"], owned["byte_size"])
-            assert body and hashlib.sha256(body).hexdigest() == artifact["sha256"]
+            assert body and len(body) == artifact["byte_size"]
+            assert hashlib.sha256(body).hexdigest() == artifact["sha256"]
+            assert owned["content_type"] == artifact["content_type"] == expected_mimes[artifact["filename"].rsplit(".", 1)[-1]]
+            if artifact["filename"].endswith(".pdf"):
+                assert len(PdfReader(io.BytesIO(body)).pages) > 0
             if saved is brief and artifact["filename"] == "research-report.docx":
                 paragraphs = "\n".join(p.text for p in Document(io.BytesIO(body)).paragraphs)
                 assert "গবেষণা" in paragraphs and "Synthetic paper 3" in paragraphs
             if saved is report and artifact["filename"] == "report.docx":
                 paragraphs = "\n".join(p.text for p in Document(io.BytesIO(body)).paragraphs)
                 assert all(claim in paragraphs for claim in claims) and "[notes]" in paragraphs
+                assert private_milestone in paragraphs
             if saved is report and artifact["filename"] == "source-manifest.json":
                 manifest = json.loads(body)
                 assert manifest["delivery_status"] == "needs_input" and manifest["output_language"] == "en"
+                assert any(source["id"] == uploaded["version_id"] and source["sha256"] == private_sha
+                           for source in manifest["sources"])
             with pytest.raises(CoworkerError):
                 container.repository.artifact(account(container, "bob"), artifact["id"])
 
@@ -249,14 +292,14 @@ def test_day6_development_golden_bangla_comparison_then_english_report_email(con
         container.memory.context_for_run(owner, run["id"])
     assert stale.value.code == "memory_pins_changed"
     replay, created = container.conversation_dispatch.dispatch(
-        owner, conversation["id"], turn["id"], expected_sequence=1,
+        owner, conversation["id"], turn["id"], expected_sequence=2,
         reviewed_brief=reviewed_brief, expected_digest=preview["canonical_digest"],
         memory_pins=[selected_pin],
     )
     assert not created and replay["run_id"] == run["id"]
     with pytest.raises(CoworkerError) as changed:
         container.conversation_dispatch.dispatch(
-            owner, conversation["id"], turn["id"], expected_sequence=1,
+            owner, conversation["id"], turn["id"], expected_sequence=2,
             reviewed_brief=reviewed_brief, expected_digest=preview["canonical_digest"],
             memory_pins=[MemoryPin(fact_id=selected["id"], expected_version=corrected["version"])],
         )

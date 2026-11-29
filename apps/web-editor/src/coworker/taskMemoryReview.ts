@@ -2,8 +2,8 @@ import type { MemoryFact, MemoryPin, TaskBriefPreview } from "./client";
 
 // Keep compatibility with older API revisions, but never exceed the schema cap.
 export function memorySelectionLimit(configured?: number): number {
-  if (configured === undefined) return 20;
-  return Number.isSafeInteger(configured) && configured >= 0 ? Math.min(20, configured) : 0;
+  if (configured === undefined) return 10;
+  return Number.isSafeInteger(configured) && configured >= 0 ? Math.min(10, configured) : 0;
 }
 
 export function memorySelectionCurrent(

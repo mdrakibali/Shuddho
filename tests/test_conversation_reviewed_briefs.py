@@ -383,7 +383,8 @@ def test_task_brief_proposal_uses_only_the_latest_twelve_server_selected_turns(c
     ))
     assert result["state"] == "ready"
     assert [turn["sequence"] for turn in observed["history"]] == list(range(3, 15))
-    assert all(set(turn) == {"sequence", "text", "source_ids"} for turn in observed["history"])
+    assert all(set(turn) == {"message_id", "sequence", "text", "source_ids"} for turn in observed["history"])
+    assert result["brief"]["relevant_message_ids"] == [turn["message_id"] for turn in observed["history"]]
     assert observed["source_ids"] == []
 
 def test_task_brief_rejects_capacity_before_call_when_prompt_exceeds_workspace_budget(container):
@@ -740,3 +741,101 @@ def test_duplicate_memory_pins_fail_at_request_boundary(versions):
             schema.model_validate({"expected_sequence": 1, "memory_pins": pins, **extra})
     assert ConversationDispatchCreate(expected_sequence=1).memory_pins is None
     assert ConversationDispatchCreate(expected_sequence=1, memory_pins=[]).memory_pins == []
+
+
+def test_relevant_message_ids_schema_boundary():
+    ids = [str(uuid4()) for _ in range(13)]
+    payload = brief().model_dump(mode="json")
+    assert len(TaskBrief.model_validate({**payload, "relevant_message_ids": ids[:12]}).relevant_message_ids) == 12
+    for invalid in (ids, [ids[0], ids[0]], ["not-a-uuid"]):
+        with pytest.raises(ValidationError):
+            TaskBrief.model_validate({**payload, "relevant_message_ids": invalid})
+
+
+def test_relevant_message_refs_bind_preview_dispatch_and_worker(container):
+    from services.coworker.models import ConversationMessage
+    owner, conversation, messages, service, dispatch = setup(container, "message-refs")
+    first = append(messages, owner, conversation, "Maximum two pages.", "first")
+    latest = append(messages, owner, conversation, "Create a detailed sales report.", "latest")
+    foreign, other, other_messages, _, _ = setup(container, "foreign-message-refs")
+    outsider = append(other_messages, foreign, other, "Private instruction.", "private")
+    sibling, _ = messages.create(owner, ConversationCreate(title="Other conversation"), "sibling-conversation")
+    sibling_message = append(messages, owner, sibling, "Unrelated instruction.", "sibling")
+
+
+    def reviewed(ids):
+        return TaskBrief.model_validate({**brief().model_dump(mode="json"), "relevant_message_ids": ids})
+
+    def preview(draft):
+        return service.validate(owner, conversation["id"], latest["id"], expected_sequence=2, brief=draft)
+
+    for invalid in ([outsider["id"]], [sibling_message["id"]], [str(uuid4())]):
+        with pytest.raises(CoworkerError):
+            preview(reviewed(invalid))
+    draft = reviewed([first["id"], latest["id"]])
+    initial = preview(draft)
+    assert initial["canonical_digest"] != preview(reviewed([latest["id"]]))["canonical_digest"]
+    assert [ref["message_id"] for ref in initial["relevant_message_refs"]] == [first["id"], latest["id"]]
+    assert [ref["sequence"] for ref in initial["relevant_message_refs"]] == [1, 2]
+    with dispatch.sessions.begin() as db:
+        db.get(ConversationMessage, first["id"]).text = "Maximum three pages."
+    with pytest.raises(CoworkerError) as denied:
+        dispatch.dispatch(owner, conversation["id"], latest["id"], expected_sequence=2,
+                          reviewed_brief=draft, expected_digest=initial["canonical_digest"])
+    assert denied.value.code == "task_brief_digest_mismatch"
+    with dispatch.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun)) == 0
+        assert db.scalar(select(func.count()).select_from(AgentOutbox)) == 0
+    updated = preview(draft)
+    result, created = dispatch.dispatch(owner, conversation["id"], latest["id"], expected_sequence=2,
+                                        reviewed_brief=draft, expected_digest=updated["canonical_digest"])
+    assert created
+    assert container.agent.worker_run(result["run_id"])["reviewed_brief"]["relevant_message_refs"] == updated["relevant_message_refs"]
+    with dispatch.sessions.begin() as db:
+        db.delete(db.get(ConversationMessage, first["id"]))
+    with pytest.raises(CoworkerError):
+        container.agent.worker_run(result["run_id"])
+
+
+def test_message_reference_digest_keeps_historical_payload_and_binds_new_refs():
+    payload = {"objective": "Create a report", "constraints": [], "deliverables": ["Report"],
+               "source_ids": [], "output_language": "auto"}
+    binding = {"owner_id": "owner", "conversation_id": "conversation",
+               "message_id": "message", "sequence": 1}
+    old_data = {"schema_version": 1, "brief": payload, "source_pins": [], "project_context": {},
+                "owner": "owner", "conversation": "conversation", "message": "message", "sequence": 1}
+    old_digest = sha256(json.dumps(old_data, sort_keys=True, ensure_ascii=False,
+                                  separators=(",", ":")).encode("utf-8")).hexdigest()
+    assert canonical_brief_digest(TaskBrief.model_validate(payload), [], {}, **binding) == old_digest
+    explicit_empty = TaskBrief.model_validate({**payload, "relevant_message_ids": []})
+    assert canonical_brief_digest(explicit_empty, [], {}, **binding, relevant_message_refs=[]) != old_digest
+    identifier = str(uuid4())
+    explicit = TaskBrief.model_validate({**payload, "relevant_message_ids": [identifier]})
+    refs = [{"message_id": identifier, "sequence": 1, "text_sha256": "a" * 64}]
+    digest = canonical_brief_digest(explicit, [], {}, **binding, relevant_message_refs=refs)
+    assert canonical_brief_digest(explicit, [], {}, **binding,
+                                  relevant_message_refs=[{**refs[0], "sequence": 2}]) != digest
+    assert canonical_brief_digest(explicit, [], {}, **binding,
+                                  relevant_message_refs=[{**refs[0], "text_sha256": "b" * 64}]) != digest
+    with pytest.raises(ValueError):
+        canonical_brief_digest(explicit, [], {}, **binding, relevant_message_refs=[])
+
+
+def test_model_invented_message_id_fails_without_admission(container):
+    owner, conversation, messages, service, dispatch = setup(container, "invented-message")
+    item = append(messages, owner, conversation, "Prepare a sales report.", "origin")
+
+    class InventedPlanner:
+        async def propose_task_brief(self, history, source_ids):
+            proposed = TaskBrief.model_validate({
+                **brief().model_dump(mode="json"), "relevant_message_ids": [str(uuid4())],
+            })
+            return TaskBriefSuggestion(state="ready", brief=proposed), 10
+
+    service.model = InventedPlanner()
+    with pytest.raises(CoworkerError) as denied:
+        asyncio.run(service.propose(owner, conversation["id"], item["id"], expected_sequence=1))
+    assert denied.value.code == "task_brief_message_invalid"
+    with dispatch.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun)) == 0
+        assert db.scalar(select(func.count()).select_from(AgentOutbox)) == 0

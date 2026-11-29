@@ -15,7 +15,8 @@ from .goal_schemas import _safe_text
 
 
 MEMORY_BOUND_BRIEF_VERSION = 2
-MAX_TASK_MEMORY_PINS = 20
+MAX_TASK_MEMORY_PINS = 10
+MAX_RELEVANT_MESSAGE_IDS = 12
 MAX_REVIEWED_TASK_BRIEF_BYTES = 16_000
 
 
@@ -55,6 +56,8 @@ class TaskBrief(BaseModel):
     constraints: list[str] = Field(default_factory=list, max_length=12)
     deliverables: list[str] = Field(min_length=1, max_length=10)
     source_ids: list[UUID] = Field(default_factory=list, max_length=5)
+    # Omission preserves the historical single-origin digest contract.
+    relevant_message_ids: list[UUID] | None = Field(default=None, max_length=MAX_RELEVANT_MESSAGE_IDS)
     output_language: str = Field(default="auto", max_length=35, pattern=r"^(auto|[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)$")
 
     @field_validator("objective")
@@ -71,6 +74,13 @@ class TaskBrief(BaseModel):
             if not isinstance(item, str) or not 1 <= len(item.strip()) <= 500 or item != item.strip():
                 raise ValueError("Brief items must be trimmed strings of 1-500 characters")
             _safe_text(item)
+        return value
+
+    @field_validator("relevant_message_ids")
+    @classmethod
+    def unique_messages(cls, value):
+        if value is not None and len(set(value)) != len(value):
+            raise ValueError("Duplicated message selection")
         return value
 
     @field_validator("source_ids")
@@ -102,16 +112,33 @@ class TaskBriefProposeRequest(BaseModel):
 class TaskBriefPreviewRequest(TaskBriefProposeRequest, TaskBriefMemorySelection):
     brief: TaskBrief
 
+def canonical_brief_data(brief: TaskBrief) -> dict:
+    # Do not inject a new null field into historical serialized briefs.
+    data = brief.model_dump(mode="json")
+    if brief.relevant_message_ids is None:
+        data.pop("relevant_message_ids", None)
+    return data
+
+
 def canonical_brief_digest(brief: TaskBrief, pins: list[dict], project: dict, *,
                            owner_id: str, conversation_id: str, message_id: str, sequence: int,
                            memory_pins: list[dict] | None = None,
-                           max_bytes: int | None = None) -> str:
+                           max_bytes: int | None = None,
+                           relevant_message_refs: list[dict] | None = None) -> str:
     bounded_pins = [{"resource_type": p["resource_type"], "resource_id": p["resource_id"],
                      "sha256": p["sha256"], "document_id": p.get("document_id"),
                      "version": p.get("version")} for p in pins]
-    data = {"schema_version": 1, "brief": brief.model_dump(mode="json"), "source_pins": bounded_pins,
+    data = {"schema_version": 1, "brief": canonical_brief_data(brief), "source_pins": bounded_pins,
             "project_context": project or {}, "owner": owner_id, "conversation": conversation_id,
             "message": message_id, "sequence": sequence}
+    if brief.relevant_message_ids is not None:
+        if relevant_message_refs is None or [ref["message_id"] for ref in relevant_message_refs] != [
+            str(identifier) for identifier in brief.relevant_message_ids
+        ]:
+            raise ValueError("Missing or mismatched resolved message references")
+        data["relevant_message_refs"] = relevant_message_refs
+    elif relevant_message_refs is not None:
+        raise ValueError("Unexpected message references")
     if memory_pins is not None:
         data.update(schema_version=MEMORY_BOUND_BRIEF_VERSION, memory_pins=memory_pins)
     encoded = json.dumps(data, sort_keys=True, ensure_ascii=False,

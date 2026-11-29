@@ -15,6 +15,7 @@ from .agent_schemas import AgentMemoryProposal
 from .memory_schemas import MemoryFactCreate, MemoryFactUpdate
 from .models import Account, AgentRun, AuditEvent, Document, DocumentVersion, MemoryFact, MemoryProposal, Workspace, utcnow
 from .repository import aware, iso, lock_account_reference, not_found
+from .task_brief_schemas import MAX_TASK_MEMORY_PINS
 
 
 def require_current_memory_pins(db, owner: str, workspace_id: str, pins: list[dict], settings: Settings) -> list[MemoryFact]:
@@ -23,7 +24,7 @@ def require_current_memory_pins(db, owner: str, workspace_id: str, pins: list[di
     Rechecked at admission AND on worker use. Invalidated or foreign pins fail
     closed instead of silently selecting a replacement or falling back to a namespace.
     """
-    if not isinstance(pins, list) or len(pins) > settings.max_memory_context_facts:
+    if not isinstance(pins, list) or len(pins) > min(MAX_TASK_MEMORY_PINS, settings.max_memory_context_facts):
         raise CoworkerError("memory_selection_limit", "Too many selected memories for this task.", 409)
     # An explicit empty selection is a valid no-memory run. It must not depend
     # on the memory feature flag or fall back to namespace retrieval.

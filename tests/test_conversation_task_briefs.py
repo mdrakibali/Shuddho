@@ -1,7 +1,7 @@
 """Day 5: exact owner/version memory pins for reviewed conversation tasks."""
 from dataclasses import replace
 from datetime import timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -337,8 +337,27 @@ def test_reviewed_brief_constraint_overrides_pinned_preference_without_editing_m
 
     context, _ = container.context.planner_context(alice, accepted["run_id"])
     assert [fact["id"] for fact in context["memory_provenance"]] == [keep["id"]]
+    assert tone["value"] not in str(context["explicit_memory"])
+    from services.coworker.agent_runtime import AgentRuntime
+    planner_goal = AgentRuntime._goal_with_project_context(container.agent.worker_run(accepted["run_id"]))
+    assert reviewed.constraints[0] in planner_goal
     saved = next(fact for fact in container.memory.list(alice) if fact["id"] == tone["id"])
     assert saved["version"] == tone["version"] and saved["value"] == tone["value"]
+
+    from services.coworker.conversation_schemas import MessageCreate
+    followup, _ = conversations.append_message(alice, conv["id"], MessageCreate(
+        text="Create another customer report for the project release.",
+        client_request_key="day5-later-nonconflicting-report"))
+    later = TaskBrief(objective=followup["text"], deliverables=["A customer report"])
+    later_preview = service.validate(alice, conv["id"], followup["id"], expected_sequence=2,
+                                     brief=later, memory_pins=[pin(tone)])
+    later_run, created = dispatch.dispatch(
+        alice, conv["id"], followup["id"], expected_sequence=2, reviewed_brief=later,
+        expected_digest=later_preview["canonical_digest"], memory_pins=[pin(tone)])
+    assert created
+    later_context, _ = container.context.planner_context(alice, later_run["run_id"])
+    assert later_context["memory_provenance"] == [{"id": tone["id"], "version": tone["version"]}]
+    assert any(fact["value"] == tone["value"] for fact in later_context["explicit_memory"])
 
 
 def test_idempotency_fingerprint_rejects_changed_or_removed_memory_selection(container):
@@ -406,7 +425,7 @@ def test_sensitive_memory_key_never_enters_planner_context(container, key, selec
     assert saved["key"] == key and saved["version"] == sensitive["version"]
 
 
-@pytest.mark.parametrize("configured, expected", [(2, 2), (20, 20), (100, 20)])
+@pytest.mark.parametrize("configured, expected", [(2, 2), (10, 10), (20, 10), (100, 10)])
 def test_memory_endpoint_advertises_effective_review_selection_limit(container, signed_client, configured, expected):
     settings = replace(enable_pa04(container), max_memory_context_facts=configured)
     container.settings = settings
@@ -493,3 +512,30 @@ def test_task_brief_negative_usage_does_not_refund_provider_reservation(containe
         assert db.scalar(select(func.count()).select_from(ProviderLease)) == 0
         assert db.scalar(select(func.count()).select_from(AgentRun)) == 0
         assert db.scalar(select(func.count()).select_from(AgentOutbox)) == 0
+
+
+def test_explicit_memory_pin_schema_caps_at_ten():
+    from services.coworker.conversation_schemas import ConversationDispatchCreate
+    from services.coworker.task_brief_schemas import TaskBriefPreviewRequest
+    pins = [{"fact_id": str(uuid4()), "expected_version": 1} for _ in range(11)]
+    brief = TaskBrief(objective="Create a report", deliverables=["Report"])
+    constructors = (
+        lambda selected: TaskBriefMemorySelection(memory_pins=selected),
+        lambda selected: TaskBriefPreviewRequest(expected_sequence=1, brief=brief, memory_pins=selected),
+        lambda selected: ConversationDispatchCreate(expected_sequence=1, reviewed_brief=brief,
+                                                    expected_digest="a" * 64, memory_pins=selected),
+    )
+    for build in constructors:
+        assert len(build(pins[:10]).memory_pins) == 10
+        with pytest.raises(ValidationError):
+            build(pins)
+
+
+@pytest.mark.parametrize("configured, count", [(20, 11), (2, 3)])
+def test_memory_pin_resolver_rejects_excess_before_database_access(container, configured, count):
+    from services.coworker.memory_repository import require_current_memory_pins
+    pins = [{"fact_id": str(uuid4()), "expected_version": 1} for _ in range(count)]
+    settings = replace(container.settings, max_memory_context_facts=configured)
+    with pytest.raises(CoworkerError) as denied:
+        require_current_memory_pins(None, "owner", "workspace", pins, settings)
+    assert denied.value.code == "memory_selection_limit"

@@ -302,7 +302,9 @@ class ConversationDispatchService:
                 project_context=project_context,
                 reviewed_brief=({
                     "schema_version": MEMORY_BOUND_BRIEF_VERSION if selection is not None else 1,
-                    "brief": reviewed_brief.model_dump(mode="json"),
+                    "brief": preview["brief"],
+                    **({"relevant_message_refs": preview["relevant_message_refs"]}
+                       if "relevant_message_refs" in preview else {}),
                     "source_pins": pins, "canonical_digest": expected_digest,
                     "message_sequence": expected_sequence,
                 } if reviewed_brief is not None else {}),
