@@ -16,7 +16,7 @@ def test_lightweight_ci_installs_and_preserves_runtime_import_group():
     requirements = project["dependency-groups"]["ci-runtime-imports"]
     coworker = project["project"]["optional-dependencies"]["coworker"]
     # Reuse production constraints without installing the broad coworker extra.
-    for prefix in ("sqlalchemy", "alembic", "PyJWT[crypto]", "cryptography"):
+    for prefix in ("sqlalchemy", "alembic", "PyJWT[crypto]", "cryptography", "boto3"):
         assert next(item for item in coworker if item.startswith(prefix)) in requirements
 
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")

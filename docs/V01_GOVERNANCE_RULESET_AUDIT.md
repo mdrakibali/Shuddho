@@ -47,7 +47,9 @@ Official documentation: https://docs.github.com/en/rest/repos/rules#get-a-reposi
   issues or logs. Never replace the App with an elevated workflow token or PAT.
 - Inspect the current main SHA and ruleset ID 27324410. From a secure,
   administrator-authorized environment with the existing scoped audit
-  credential, use the already-reviewed reconciler in dry-run mode:
+  credential supplied as `GITHUB_TOKEN` through the secure environment
+  (never printed or embedded in a command), use the already-reviewed
+  reconciler in dry-run mode:
 
   ```bash
   python -m scripts.reconcile_main_ruleset --repository rumman52/Shuddho --expected-main-sha "<current-full-main-sha>"
