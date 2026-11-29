@@ -269,3 +269,11 @@ def test_preflight_preserves_valid_runtime_scheme_and_percent_encoded_password(s
     )
     env["SHUDDHO_TEMPORAL_TLS"] = "TRUE"
     assert preflight.validate(env)["status"] == "passed"
+
+
+@pytest.mark.parametrize("region", ["us-east-1", "eu-west-1", "US-WEST-1", "arbitrary"])
+def test_preflight_rejects_region_outside_approved_staging_project(region):
+    env = valid_env()
+    env["AWS_DEFAULT_REGION"] = region
+    with pytest.raises(preflight.PreflightFailure, match="AWS_DEFAULT_REGION"):
+        preflight.validate(env)

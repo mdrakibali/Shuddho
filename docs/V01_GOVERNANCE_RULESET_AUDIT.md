@@ -32,6 +32,45 @@ Official documentation: https://docs.github.com/en/rest/repos/rules#get-a-reposi
    checks and independent approval permit merge). Record evidence in
    issue #484. No CI result or audit can replace this operator test.
 
+## Missing App inputs and existing main ruleset: operator checklist
+
+- In GitHub **Settings → Environments → v01-governance**, restrict deployments to
+  main and configure the Actions environment variable
+  `V01_RULESET_APP_CLIENT_ID` and environment secret
+  `V01_RULESET_APP_PRIVATE_KEY`. The existing PA-10 runbook separately describes
+  the already-approved `pa10-staging` binding; do not change staging in WP01.
+- Install the dedicated App on Shuddho only, with repository Contents: Read
+  and Administration: Read and write (needed for unredacted bypass actors).
+  Do not add the App to the ruleset bypass list.
+- A missing/blank input fails the composite action with `BLOCKED_OPERATOR`
+  and the exact missing setting name. Do not paste values in chat, source,
+  issues or logs. Never replace the App with an elevated workflow token or PAT.
+- Inspect the current main SHA and ruleset ID 27324410. From a secure,
+  administrator-authorized environment with the existing scoped audit
+  credential supplied as `GITHUB_TOKEN` through the secure environment
+  (never printed or embedded in a command), use the already-reviewed
+  reconciler in dry-run mode:
+
+  ```bash
+  python -m scripts.reconcile_main_ruleset --repository rumman52/Shuddho --expected-main-sha "<current-full-main-sha>"
+  ```
+
+  Do not pass `--apply` for WP01. Review the fingerprint and drift against
+  `infra/github/main-ruleset.json`; do not create a second ruleset or weaken
+  existing stronger restrictions.
+- An administrator must reconcile the existing native rule to PR-only main,
+  at least one independent approval, stale-review dismissal, last-push
+  approval, resolved review threads and strict required first-party
+  `test-and-build`, `coworker`, and `ci-merge-gate` checks (Actions integration
+  15368). Preserve deletion/non-fast-forward restrictions, no ordinary
+  bypass, and separately authorized, audited break-glass only.
+- Re-run the protected main governance audit only once the App inputs are
+  configured. The read-only audit is not native merge-control proof. Verify
+  pending/red, missing/stale approval and unresolved-thread denials, plus
+  eligibility of a current-head green independently reviewed harmless PR.
+  Record the rule, SHA, check and review IDs without secrets in #484 and #727.
+  No actual merge or production activation is authorized by this checklist.
+
 ## Staging work remains separately gated
 
 An active native ruleset is **not** a license to provision paid worker

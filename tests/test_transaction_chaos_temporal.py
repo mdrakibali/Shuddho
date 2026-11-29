@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -34,8 +35,13 @@ from services.coworker.container import Container
 from services.coworker.database import session_factory
 
 
+SYNTHETIC_SOURCE_REVISION = "c" * 40
+
+
 @pytest.fixture
 def transaction_container(request, tmp_path):
+    revision = os.getenv("SHUDDHO_TRANSACTION_CHAOS_SOURCE_REVISION", SYNTHETIC_SOURCE_REVISION)
+    assert re.fullmatch(r"[0-9a-f]{40}", revision), "Invalid transaction test source revision"
     required = os.getenv("SHUDDHO_TRANSACTION_CHAOS_POSTGRES_REQUIRED") == "true"
     if os.getenv("SHUDDHO_TEST_POSTGRES_URL"):
         # Validate the target BEFORE the shared fixture can run migrations.
@@ -47,17 +53,20 @@ def transaction_container(request, tmp_path):
         repo = request.getfixturevalue("repository")
         require_disposable_database(repo.sessions, postgres_required=True)
         settings = replace(repo.settings, local_storage_path=tmp_path / "objects",
-                           task_queue="cw02-process-" + uuid4().hex)
+                           task_queue="cw02-process-" + uuid4().hex,
+                           source_revision=revision)
         value = Container.create(settings)
         request.addfinalizer(value.repository.sessions.kw["bind"].dispose)
     else:
         value = request.getfixturevalue("container")
         require_disposable_database(value.repository.sessions, postgres_required=required)
-        value.settings = replace(value.settings, task_queue="cw02-process-" + uuid4().hex)
+        value.settings = replace(value.settings, task_queue="cw02-process-" + uuid4().hex,
+                                 source_revision=revision)
     enable_transactions(value)
     enable_boundary(value)
     # These fixtures are explicitly synthetic and cannot activate production.
     assert value.settings.environment == "development"
+    assert value.settings.source_revision == value.repository.settings.source_revision == revision
     return value
 
 
@@ -128,7 +137,7 @@ def assert_evidence(value, provider, owner, transaction_id, action, expected_sta
     record_property("transaction_case", json.dumps({
         "schema_version": 1, "evidence_level": "integration_simulated_provider",
         "case_id": case_id, "action_id": action["id"], "approved_identity": action["preview_hash"],
-        "source_revision": os.getenv("SHUDDHO_TRANSACTION_CHAOS_SOURCE_REVISION", "local-working-tree"),
+        "source_revision": value.settings.source_revision,
         "database": value.repository.sessions.kw["bind"].dialect.name,
         "provider_dispatch_count": dispatches, "provider_mutation_count": mutations,
         "state": expected_state,
@@ -536,7 +545,7 @@ def test_postgres_backend_disconnect_after_provider_acceptance_never_resends(
             "case_id": "database_disconnect_after_provider_acceptance",
             "action_id": action["id"],
             "approved_identity": action["preview_hash"],
-            "source_revision": os.getenv("SHUDDHO_TRANSACTION_CHAOS_SOURCE_REVISION", "local-working-tree"),
+            "source_revision": value.settings.source_revision,
             "database": engine.dialect.name,
             "postgres_backend_terminated": fault["injected"],
             "execution_activity_attempts": len(execution_attempts),

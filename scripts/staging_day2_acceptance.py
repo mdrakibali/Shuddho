@@ -366,8 +366,19 @@ def validate_evidence(
         integrity.get("restored_api_access"),
         "archive_integrity.restored_api_access",
     )
+    frozen_inventory_digest = _digest(
+        frozen.get("worker_inventory_sha256"), "freeze.worker_inventory_sha256",
+    )
     if (restored_api.get("status") != "verified"
-            or restored_api.get("runtime_source_revision") != expected_revision):
+            or restored_api.get("runtime_source_revision") != expected_revision
+            or type(restored_api.get("runtime_schema_version")) is not int
+            or restored_api["runtime_schema_version"] != 3
+            or restored_api.get("runtime_identity") != {key: release[key] for key in WORKER_IDENTITY_KEYS}
+            or restored_api.get("runtime_manifest_sha256") != runtime_digest
+            or restored_api.get("worker_inventory_sha256") != frozen_inventory_digest
+            or restored_api.get("worker_fleet_ready") is not True
+            or type(restored_api.get("blocked_worker_count")) is not int
+            or restored_api["blocked_worker_count"] != 0):
         raise Day2AcceptanceFailure(
             "archive_integrity.restored_api_access is missing verified release identity."
         )

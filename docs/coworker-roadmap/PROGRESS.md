@@ -1,4 +1,8 @@
 
+## 30 November 2026 — WP03 staging preflight region and rehearsal documentation (Asia/Dhaka)
+
+Base `0305ee691afd970bfd2cce544ec1f44f1a0b25cd`; source fix `3ef64ae33675bb6227ca3105407f4944c6dc1e7d`. Exact-byte local snapshot: baseline 74 passed, wrong-region regression RED 4 failed, GREEN 78 passed, zero skips. Preflight now pins `AWS_DEFAULT_REGION=us-west-1` to the authorized Supabase staging project. Main [CI 46290595172](https://github.com/rumman52/Shuddho/actions/runs/46290595172) dual-major migration rehearsal passed on PG17/18 (21 each), local archive tests passed (22); overall CI failed in dependency, worker identity and governance checks. Fresh candidate CI and independent review remain required. Read-only staging ledger `0070`, private bucket empty, no workers or synthetic owners; hosted execution remains BLOCKED_OPERATOR. No live DDL, paid provisioning, credentials, production activation or issue closure. Updated existing rehearsal/restore instructions for head 0073.
+
 Additional integrated defect: JSON array/object workflow or language cells were used as hash keys, causing an uncaught TypeError and preventing a durable NO-GO decision. Test-first head `e36726e0cbe4d8e2be3cbb566eb785c8a13aace3`, [CI 46060638989](https://github.com/rumman52/Shuddho/actions/runs/46060638989): 10 intended failures, 4394 passed, 110 skipped, 6 warnings. A shared typed cell validator rejects malformed/unknown cells in both holdout and first-run binding. CLI tests require a write-once SOURCE_ONLY decision. New exact-head GREEN CI required.
 
 ## 28 November 2026 — Prompt 05 original qualification fences (Asia/Dhaka)

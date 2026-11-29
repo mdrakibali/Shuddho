@@ -14,6 +14,7 @@ DIGEST = 'c' * 64
 def proofs():
     freeze = {
         'status': 'frozen', 'runtime_manifest_sha256': DIGEST,
+        'worker_inventory_sha256': '7' * 64,
         'prepared_at': '2026-11-12T10:45:00+00:00',
         'release': {'release_id': 'day2-001', 'source_revision': SHA,
                     'environment': 'staging', 'rollout_manifest_sha256': '3' * 64,
@@ -150,6 +151,11 @@ def proofs():
         'restored_api_access': {
             'status': 'verified',
             'runtime_source_revision': SHA,
+            'runtime_schema_version': 3,
+            'runtime_identity': {key: freeze['release'][key] for key in gate.WORKER_IDENTITY_KEYS},
+            'runtime_manifest_sha256': DIGEST,
+            'worker_inventory_sha256': freeze['worker_inventory_sha256'],
+            'worker_fleet_ready': True, 'blocked_worker_count': 0,
             'source_api_origin_sha256': '1' * 64,
             'restored_api_origin_sha256': '2' * 64,
             'owner_a_document_sha256': 'c' * 64,
@@ -566,6 +572,13 @@ def test_day2_rejects_legacy_restore_without_original_state_baseline():
 @pytest.mark.parametrize("field,invalid", [
     ("status", "unverified"),
     ("runtime_source_revision", "f" * 40),
+    ("runtime_schema_version", 2),
+    ("runtime_identity", {}),
+    ("runtime_manifest_sha256", "0" * 64),
+    ("worker_inventory_sha256", "0" * 64),
+    ("worker_fleet_ready", False),
+    ("blocked_worker_count", 1),
+    ("blocked_worker_count", False),
     ("owner_a_document_sha256", "f" * 64),
     ("owner_a_document_bytes", 43),
     ("owner_a_document_retrievable", False),

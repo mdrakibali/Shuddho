@@ -19,6 +19,8 @@ from scripts.staging_day2_execution import (
     _managed_identity_claims, bearer, require_distinct_owners,
 )
 from scripts.staging_prerequisite_preflight import EXPECTED_AUTH_AUDIENCE, EXPECTED_AUTH_ISSUER
+from scripts.staging_release_freeze import EXPECTED_SCHEMA_REVISION, RUNTIME_MANIFEST_KEYS
+from services.coworker.runtime_identity import WORKER_IDENTITY_KEYS, canonical_sha256
 
 
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
@@ -78,6 +80,56 @@ def _json(response: httpx.Response, label: str) -> dict:
     return value
 
 
+def _validate_expected_runtime(expected: dict | None, source_revision: str) -> None:
+    if (not isinstance(expected, dict)
+            or expected.get("source_revision") != source_revision
+            or expected.get("schema_revision") != EXPECTED_SCHEMA_REVISION
+            or expected.get("model_provider") != "deepseek"
+            or any(not isinstance(expected.get(key), str) or not expected[key].strip()
+                   for key in ("model_id", "task_queue"))
+            or any(not isinstance(expected.get(key), str) or _SHA.fullmatch(expected[key]) is None
+                   for key in ("build_digest", "runtime_identity_sha256", "runtime_manifest_sha256"))):
+        raise RestoredAPIReadbackFailure("Restored API requires exact reviewed v3 candidate evidence.")
+
+
+def _verify_v3_runtime(runtime: dict, expected: dict) -> dict:
+    if (set(runtime) != RUNTIME_MANIFEST_KEYS
+            or type(runtime.get("schema_version")) is not int
+            or runtime["schema_version"] != 3
+            or runtime.get("environment") != "staging"
+            or any(runtime.get(key) != expected[key] for key in WORKER_IDENTITY_KEYS)
+            or runtime.get("worker_fleet_ready") is not True
+            or type(runtime.get("blocked_worker_count")) is not int
+            or runtime["blocked_worker_count"] != 0):
+        raise RestoredAPIReadbackFailure("Isolated API runtime does not match the reviewed v3 candidate.")
+
+    fleet_keys = {"runtime_identity_sha256", "worker_fleet_ready", "blocked_worker_count",
+                  "worker_inventory", "worker_inventory_sha256"}
+    identity = {key: value for key, value in runtime.items() if key not in fleet_keys}
+    worker = {key: runtime[key] for key in WORKER_IDENTITY_KEYS}
+    workers = runtime["worker_inventory"]
+    try:
+        if canonical_sha256(identity) != runtime["runtime_identity_sha256"]:
+            raise RestoredAPIReadbackFailure("Restored API runtime identity digest does not match.")
+        if (not isinstance(workers, list) or not workers
+                or any(not isinstance(row, dict) or row != worker for row in workers)
+                or canonical_sha256(workers) != runtime["worker_inventory_sha256"]):
+            raise RestoredAPIReadbackFailure("Restored API worker inventory does not prove matching healthy identity.")
+        manifest_digest = canonical_sha256(runtime)
+    except (ValueError, TypeError, UnicodeError):
+        raise RestoredAPIReadbackFailure("Restored API runtime identity is not canonical.") from None
+    if manifest_digest != expected["runtime_manifest_sha256"]:
+        raise RestoredAPIReadbackFailure("Restored API runtime manifest differs from the reviewed candidate.")
+    return {
+        "runtime_schema_version": 3,
+        "runtime_identity": worker,
+        "runtime_manifest_sha256": manifest_digest,
+        "worker_inventory_sha256": runtime["worker_inventory_sha256"],
+        "worker_fleet_ready": True,
+        "blocked_worker_count": 0,
+    }
+
+
 def attest_restored_api_access(
     client: httpx.Client,
     token_a: str,
@@ -94,6 +146,8 @@ def attest_restored_api_access(
     source_revision: str,
     expected_issuer: str,
     expected_audience: str,
+    runtime_schema_version: int = 3,
+    expected_runtime: dict | None = None,
 ) -> dict:
     """Confirm owner-A restored probe and owner-B denial without making writes.
 
@@ -154,16 +208,28 @@ def attest_restored_api_access(
             "Managed restored owner token subjects or archived owner identity do not match."
         )
 
-    runtime = _json(
-        _get(client, "/api/v1/runtime-manifest", token_a, 200, "isolated runtime-manifest"),
-        "isolated runtime-manifest",
-    )
-    if (
-        runtime.get("schema_version") != 2
-        or runtime.get("environment") != "staging"
-        or runtime.get("source_revision") != source_revision
-    ):
-        raise RestoredAPIReadbackFailure("Isolated API runtime does not match the reviewed staging source.")
+    if type(runtime_schema_version) is not int or runtime_schema_version not in (2, 3):
+        raise RestoredAPIReadbackFailure("Unsupported restored API runtime schema.")
+    if runtime_schema_version == 3:
+        _validate_expected_runtime(expected_runtime, source_revision)
+        runtime = _json(
+            _get(client, "/api/v1/runtime-manifest/v3", token_a, 200, "isolated runtime-manifest v3"),
+            "isolated runtime-manifest v3",
+        )
+        runtime_proof = _verify_v3_runtime(runtime, expected_runtime)
+    else:
+        if expected_runtime is not None:
+            raise RestoredAPIReadbackFailure("A reviewed v3 candidate cannot use legacy readback.")
+        runtime = _json(
+            _get(client, "/api/v1/runtime-manifest", token_a, 200, "isolated legacy runtime-manifest"),
+            "isolated legacy runtime-manifest",
+        )
+        if (type(runtime.get("schema_version")) is not int
+                or runtime["schema_version"] != 2
+                or runtime.get("environment") != "staging"
+                or runtime.get("source_revision") != source_revision):
+            raise RestoredAPIReadbackFailure("Isolated legacy API runtime does not match the reviewed staging source.")
+        runtime_proof = {"runtime_schema_version": 2}
 
     try:
         require_distinct_owners(
@@ -233,6 +299,7 @@ def attest_restored_api_access(
     return {
         "status": "verified",
         "runtime_source_revision": source_revision,
+        **runtime_proof,
         "source_api_origin_sha256": hashlib.sha256(source.encode()).hexdigest(),
         "restored_api_origin_sha256": hashlib.sha256(restored.encode()).hexdigest(),
         "owner_a_document_sha256": document_sha256,

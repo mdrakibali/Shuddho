@@ -10,6 +10,23 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Validate governance App inputs
+      shell: bash
+      env:
+        RULESET_APP_CLIENT_ID: ${{ inputs.client-id }}
+        RULESET_APP_PRIVATE_KEY: ${{ inputs.private-key }}
+      run: |
+        set -euo pipefail
+        missing=0
+        if [[ -z "${RULESET_APP_CLIENT_ID//[[:space:]]/}" ]]; then
+          echo "::error::BLOCKED_OPERATOR: Configure V01_RULESET_APP_CLIENT_ID in the approved GitHub Actions environment."
+          missing=1
+        fi
+        if [[ -z "${RULESET_APP_PRIVATE_KEY//[[:space:]]/}" ]]; then
+          echo "::error::BLOCKED_OPERATOR: Configure V01_RULESET_APP_PRIVATE_KEY in the approved GitHub Actions environment."
+          missing=1
+        fi
+        exit "$missing"
     - name: Mint installation token for Shuddho ruleset audit
       id: installation
       uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
