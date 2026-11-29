@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 EXPECTED_BUCKET = "shuddho-coworker-staging"
+EXPECTED_REGION = "us-west-1"
 EXPECTED_TASK_QUEUE = "shuddho-documents-v1"
 EXPECTED_ENVIRONMENT = "staging"
 EXPECTED_AUTH_AUDIENCE = "authenticated"
@@ -217,8 +218,8 @@ def validate(env: dict[str, str]) -> dict:
         )
 
     region = env.get("AWS_DEFAULT_REGION", "")
-    if not region or _has_whitespace_or_control(region):
-        raise PreflightFailure("AWS_DEFAULT_REGION must be a non-empty region without whitespace or control characters.")
+    if region != EXPECTED_REGION:
+        raise PreflightFailure(f"AWS_DEFAULT_REGION must be {EXPECTED_REGION}.")
 
     return {
         "status": "passed",
