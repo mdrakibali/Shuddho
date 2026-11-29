@@ -520,7 +520,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       // Allow a manual review when the proposal provider is offline.
       setBriefDraft({ objective: item.text.slice(0, 4000), deliverables: ["Requested task output"],
         constraints: [], source_ids: item.selected_sources.map(source => String(source.resource_id)),
-        output_language: "auto" });
+        relevant_message_ids: [item.id], output_language: "auto" });
     } finally { setWorking(false); }
   }
 
