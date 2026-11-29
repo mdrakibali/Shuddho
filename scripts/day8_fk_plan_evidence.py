@@ -54,21 +54,31 @@ FINDINGS = (
 def connection_parameters(url: str) -> dict:
     error = "FK plan evidence requires a disposable loopback PostgreSQL test database"
     try:
+        # urlsplit silently strips some control characters. Never let a malformed
+        # operator-supplied URL select a different disposable database or port.
+        if re.search(r"[\x00-\x20\x7f]", url):
+            raise ValueError(error)
         parsed = urlsplit(url)
-        port = parsed.port or 5432
+        port = parsed.port
+        if port == 0 or parsed.netloc.rsplit("@", 1)[-1].endswith(":"):
+            raise ValueError(error)
+        port = 5432 if port is None else port
         database = unquote(parsed.path.removeprefix("/"))
+        username = unquote(parsed.username or "")
+        password = unquote(parsed.password) if parsed.password is not None else None
         if (
             parsed.scheme != "postgresql+psycopg"
             or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
             or "?" in url or "#" in url
-            or not parsed.username or parsed.password is None
+            or not username or password is None
+            or "\x00" in username or "\x00" in password
             or not re.fullmatch(r"(?:[a-z][a-z0-9_]*_test|day2_dual_0071_[0-9a-f]{20})", database)
         ):
             raise ValueError(error)
         host = "127.0.0.1" if parsed.hostname == "localhost" else parsed.hostname
         return {
             "host": host, "hostaddr": host, "port": port, "dbname": database,
-            "user": unquote(parsed.username), "password": unquote(parsed.password),
+            "user": username, "password": password,
             "connect_timeout": 5, "sslmode": "disable",
             "options": "-c statement_timeout=5000 -c lock_timeout=1000 -c search_path=pg_catalog",
         }

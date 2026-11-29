@@ -13,6 +13,15 @@ from scripts.day8_fk_plan_evidence import FINDINGS, connection_parameters, summa
     "postgresql+psycopg://u:p@localhost/staging_test?options=-c%20transaction_read_only=off",
     "postgresql+psycopg://u:p@127.0.0.2/staging_test",
     "sqlite:///staging_test",
+    "postgresql+psycopg://u:p@localhost:0/staging_test",
+    "postgresql+psycopg://u:p@localhost:/staging_test",
+    "postgresql+psycopg://u:p@[::1]:/staging_test",
+    "postgresql+psycopg://u:p@local\thost:5432/staging_test",
+    "postgresql+psycopg://u:p@localhost:5432/staging_\ntest",
+    "postgresql+psycopg://u:p@localhost:54\r32/staging_test",
+    " postgresql+psycopg://u:p@localhost/staging_test",
+    "postgresql+psycopg://u%00:p@localhost/staging_test",
+    "postgresql+psycopg://u:p%00@localhost/staging_test",
 ])
 def test_reject_unsafe_connections(url):
     with pytest.raises(ValueError, match="disposable loopback"):
@@ -27,6 +36,19 @@ def test_loopback_address_and_database_are_explicit():
     assert params["port"] == 5432
     assert params["connect_timeout"] == 5
     assert "statement_timeout" in params["options"]
+
+
+@pytest.mark.parametrize("host,port,expected_host,expected_port", [
+    ("localhost", "", "127.0.0.1", 5432),
+    ("127.0.0.1", ":15432", "127.0.0.1", 15432),
+    ("[::1]", "", "::1", 5432),
+    ("[::1]", ":15432", "::1", 15432),
+])
+def test_valid_disposable_target_preserves_port_and_encoded_credentials(host, port, expected_host, expected_port):
+    params = connection_parameters(f"postgresql+psycopg://u:p%40%20x@{host}{port}/staging_test")
+    assert params["host"] == params["hostaddr"] == expected_host
+    assert params["port"] == expected_port
+    assert params["password"] == "p@ x"
 
 
 def test_advisor_inventory_is_exactly_32_unique_named_constraints():
