@@ -740,3 +740,54 @@ def test_duplicate_memory_pins_fail_at_request_boundary(versions):
             schema.model_validate({"expected_sequence": 1, "memory_pins": pins, **extra})
     assert ConversationDispatchCreate(expected_sequence=1).memory_pins is None
     assert ConversationDispatchCreate(expected_sequence=1, memory_pins=[]).memory_pins == []
+
+
+def test_relevant_message_ids_schema_boundary():
+    ids = [str(uuid4()) for _ in range(13)]
+    payload = brief().model_dump(mode="json")
+    assert len(TaskBrief.model_validate({**payload, "relevant_message_ids": ids[:12]}).relevant_message_ids) == 12
+    for invalid in (ids, [ids[0], ids[0]], ["not-a-uuid"]):
+        with pytest.raises(ValidationError):
+            TaskBrief.model_validate({**payload, "relevant_message_ids": invalid})
+
+
+def test_relevant_message_refs_bind_preview_dispatch_and_worker(container):
+    from services.coworker.models import ConversationMessage
+    owner, conversation, messages, service, dispatch = setup(container, "message-refs")
+    first = append(messages, owner, conversation, "Maximum two pages.", "first")
+    latest = append(messages, owner, conversation, "Create a detailed sales report.", "latest")
+    foreign, other, other_messages, _, _ = setup(container, "foreign-message-refs")
+    outsider = append(other_messages, foreign, other, "Private instruction.", "private")
+
+    def reviewed(ids):
+        return TaskBrief.model_validate({**brief().model_dump(mode="json"), "relevant_message_ids": ids})
+
+    def preview(draft):
+        return service.validate(owner, conversation["id"], latest["id"], expected_sequence=2, brief=draft)
+
+    for invalid in ([outsider["id"]], [str(uuid4())]):
+        with pytest.raises(CoworkerError):
+            preview(reviewed(invalid))
+    draft = reviewed([first["id"], latest["id"]])
+    initial = preview(draft)
+    assert initial["canonical_digest"] != preview(reviewed([latest["id"]]))["canonical_digest"]
+    assert [ref["message_id"] for ref in initial["relevant_message_refs"]] == [first["id"], latest["id"]]
+    assert [ref["sequence"] for ref in initial["relevant_message_refs"]] == [1, 2]
+    with dispatch.sessions.begin() as db:
+        db.get(ConversationMessage, first["id"]).text = "Maximum three pages."
+    with pytest.raises(CoworkerError) as denied:
+        dispatch.dispatch(owner, conversation["id"], latest["id"], expected_sequence=2,
+                          reviewed_brief=draft, expected_digest=initial["canonical_digest"])
+    assert denied.value.code == "task_brief_digest_mismatch"
+    with dispatch.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun)) == 0
+        assert db.scalar(select(func.count()).select_from(AgentOutbox)) == 0
+    updated = preview(draft)
+    result, created = dispatch.dispatch(owner, conversation["id"], latest["id"], expected_sequence=2,
+                                        reviewed_brief=draft, expected_digest=updated["canonical_digest"])
+    assert created
+    assert container.agent.worker_run(result["run_id"])["reviewed_brief"]["relevant_message_refs"] == updated["relevant_message_refs"]
+    with dispatch.sessions.begin() as db:
+        db.delete(db.get(ConversationMessage, first["id"]))
+    with pytest.raises(CoworkerError):
+        container.agent.worker_run(result["run_id"])
