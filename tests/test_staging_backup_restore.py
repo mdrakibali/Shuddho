@@ -698,9 +698,29 @@ def test_isolated_restore_never_publishes_pass_without_authenticated_api_readbac
     assert not opened_clients and not calls and not evidence.exists()
 
     monkeypatch.setattr(backup, "preflight_restored_destination", check_private_target)
+    with pytest.raises(backup.BackupRestoreFailure, match="reviewed v3 candidate"):
+        backup.verify(
+            settings, state_path, "backup-123", "restore-456",
+            rollout_path, evidence, None,
+            authorization_path=tmp_path / "synthetic-decision.json", **file_paths,
+        )
+    assert not opened_clients and not calls and not evidence.exists()
+    prior = tmp_path / "prior.json"
+    candidate = {
+        "status": "passed",
+        "release_id": state["release_context"]["release_id"],
+        "source_revision": settings.source_revision,
+        "build_digest": "a" * 64, "runtime_identity_sha256": "b" * 64,
+        "runtime_manifest_sha256": "c" * 64,
+        "schema_revision": "0073_worker_runtime_identity",
+        "model_provider": "deepseek", "model_id": "deepseek-flash",
+        "task_queue": "shuddho-documents-v1",
+    }
+    prior.write_text(json.dumps(candidate))
+    prior.chmod(0o600)
     backup.verify(
         settings, state_path, "backup-123", "restore-456",
-        rollout_path, evidence, None,
+        rollout_path, evidence, prior,
         authorization_path=tmp_path / "synthetic-decision.json",
         **file_paths,
     )
@@ -708,6 +728,7 @@ def test_isolated_restore_never_publishes_pass_without_authenticated_api_readbac
     assert calls[0][2]["approved_restored_origin_sha256"] == approved_sha
     assert calls[0][2]["expected_owner_id"] == state["owner_id"]
     assert calls[0][2]["source_revision"] == settings.source_revision
+    assert calls[0][2]["expected_runtime"] == candidate
     saved = json.loads(evidence.read_text())
     assert saved["backup_restore"]["status"] == "passed"
     assert saved["archive_integrity"]["restored_api_access"]["status"] == "verified"

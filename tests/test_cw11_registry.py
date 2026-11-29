@@ -282,16 +282,20 @@ def test_worker_registration_fences_legacy_revision_and_allows_candidate_rollout
     )
     assert selected["publication_version"] == "research_registration_fence_v1"
 
-    # A separate task queue is not governed by this queue's reviewed selection.
-    unrelated = container.repository.register_worker(
-        task_queue="cw11-unrelated-queue",
-        source_revision=REV_A,
-    )
+    # The deployment-attested source revision is global, even for queues
+    # without a reviewed selection.
+    queue = "cw11-unrelated-queue"
+    before = container.repository.worker_inventory(task_queue=queue)
+    with pytest.raises(CoworkerError) as blocked:
+        container.repository.register_worker(task_queue=queue, source_revision=REV_A)
+    assert blocked.value.code == "worker_fleet_incompatible"
+    assert container.repository.worker_inventory(task_queue=queue) == before
+
+    unrelated = container.repository.register_worker(task_queue=queue, source_revision=REV_B)
+    assert container.repository.heartbeat_worker(unrelated) == "running"
     assert any(
-        row["id"] == unrelated and row["source_revision"] == REV_A
-        for row in container.repository.worker_inventory(
-            task_queue="cw11-unrelated-queue",
-        )
+        row["id"] == unrelated and row["source_revision"] == REV_B
+        for row in container.repository.worker_inventory(task_queue=queue)
     )
 
 

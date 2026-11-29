@@ -25,7 +25,9 @@ from scripts.staging_preseed_baseline import (
     read_original_attestation, require_same_source_resources,
 )
 from scripts.staging_object_backup import ObjectArchiveError, _inventory as private_object_inventory
-from scripts.staging_restored_api_access import RestoredAPIReadbackFailure, attest_restored_api_access
+from scripts.staging_restored_api_access import (
+    RestoredAPIReadbackFailure, _validate_expected_runtime, attest_restored_api_access,
+)
 from scripts.staging_release_evidence import (
     StagingReleaseEvidenceError,
     passed,
@@ -440,6 +442,16 @@ def verify(
             raise BackupRestoreFailure(
                 "Restored API destination does not match the protected Founder/C decision."
             ) from None
+        # The carried-forward execution/recovery receipt binds the exact
+        # runtime-manifest digest previously checked against the frozen release.
+        # A legacy or missing receipt cannot authorize v3 readback.
+        if (base_fields.get("status") != "passed"
+                or base_fields.get("release_id") != context["release_id"]):
+            raise BackupRestoreFailure("Restored API requires reviewed v3 candidate evidence from prior execution.")
+        try:
+            _validate_expected_runtime(base_fields, context["source_revision"])
+        except RestoredAPIReadbackFailure as exc:
+            raise BackupRestoreFailure(str(exc)) from None
         with httpx.Client(
             base_url=restored_api_origin,
             timeout=20,
@@ -461,6 +473,7 @@ def verify(
                 source_revision=context["source_revision"],
                 expected_issuer=settings.auth_issuer,
                 expected_audience=settings.auth_audience,
+                expected_runtime=base_fields,
             )
 
         base = dict(base_fields)
