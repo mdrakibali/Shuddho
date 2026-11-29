@@ -64,14 +64,15 @@ independently approved prior snapshot, not by deleting or skipping objects.
 
 The early `attest-original` command hashes the PostgreSQL dump and
 validates all 84+ table counts, row digests and structural schema SHA-256,
-migration ledger `0070`, checked-in schema graph to `0072_merge_0071_heads`
+migration ledger `0070`, checked-in schema graph through `0072_merge_0071_heads` to
+`0073_worker_runtime_identity`
 and explicit zero-object archive. It reads both **current source**
 fingerprints and full PostgreSQL inventory under a read-only repeatable-read
 transaction, lists the current private bucket, and refuses any drift before
 writing an exclusive mode-0600 `original-attestation.json` receipt.
 No owner API or synthetic operation is performed at this stage.
 
-After the authorized 0070→0072 migration and real task activity, a later
+After the separately authorized 0070→0073 migration and real task activity, a later
 `prepare` **rehashes all three original archives and validates the early
 attestation**, requiring the same source database/bucket identities. It
 does **not** compare the already-migrated live rows to the old 0070
