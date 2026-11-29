@@ -383,7 +383,8 @@ def test_task_brief_proposal_uses_only_the_latest_twelve_server_selected_turns(c
     ))
     assert result["state"] == "ready"
     assert [turn["sequence"] for turn in observed["history"]] == list(range(3, 15))
-    assert all(set(turn) == {"sequence", "text", "source_ids"} for turn in observed["history"])
+    assert all(set(turn) == {"message_id", "sequence", "text", "source_ids"} for turn in observed["history"])
+    assert result["brief"]["relevant_message_ids"] == [turn["message_id"] for turn in observed["history"]]
     assert observed["source_ids"] == []
 
 def test_task_brief_rejects_capacity_before_call_when_prompt_exceeds_workspace_budget(container):
