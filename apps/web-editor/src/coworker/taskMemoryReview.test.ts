@@ -25,8 +25,8 @@ test("reviewed digest compares exact memory ID, version and order", () => {
 
 test("selection cap respects a lower server limit and the schema ceiling", () => {
   assert.equal(memorySelectionLimit(2), 2);
-  assert.equal(memorySelectionLimit(100), 20);
-  assert.equal(memorySelectionLimit(undefined), 20);
+  assert.equal(memorySelectionLimit(100), 10);
+  assert.equal(memorySelectionLimit(undefined), 10);
   assert.equal(memorySelectionLimit(0), 0);
   assert.equal(memorySelectionLimit(-1), 0);
   assert.equal(memorySelectionLimit(2.5), 0);
@@ -39,4 +39,11 @@ test("current memory selection rejects missing, stale, expired or excess pins", 
   assert.equal(memorySelectionCurrent([pin], [], 1), false);
   assert.equal(memorySelectionCurrent([pin], [{ ...fact, version: 3 }], 1), false);
   assert.equal(memorySelectionCurrent([pin], [{ ...fact, active: false }], 1), false);
+});
+
+test("explicit selection permits ten but not eleven", () => {
+  const pins = Array.from({ length: 11 }, (_, i) => ({ fact_id: String(i), expected_version: 1 }));
+  const facts = pins.map(p => ({ id: p.fact_id, version: p.expected_version, active: true }));
+  assert.equal(memorySelectionCurrent(pins.slice(0, 10), facts, memorySelectionLimit(20)), true);
+  assert.equal(memorySelectionCurrent(pins, facts, memorySelectionLimit(20)), false);
 });
