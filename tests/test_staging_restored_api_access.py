@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from scripts import staging_restored_api_access as access
+from scripts import staging_release_freeze as freeze
 from services.coworker.runtime_identity import WORKER_IDENTITY_KEYS, canonical_sha256
 
 
@@ -28,8 +29,14 @@ def _runtime():
         "schema_version": 3, "environment": "staging", "source_revision": SHA,
         "build_digest": "b" * 64, "schema_revision": "0073_worker_runtime_identity",
         "model_provider": "deepseek", "model_id": "deepseek-flash",
-        "task_queue": "shuddho-documents-v1", "capabilities": {"coworker": True},
-        "reviewed_skills": {}, "action_providers": [],
+        "task_queue": "shuddho-documents-v1",
+        "capabilities": {key: key == "coworker" for key in freeze.API_RUNTIME_CAPABILITY_KEYS},
+        "reviewed_skills": {"research": {
+            "state": "unselected", "publication_version": None,
+            "publication_sha256": None, "review_sha256": None,
+            "source_revision": None, "task_workflow_version": None, "generation": None,
+        }},
+        "action_providers": [],
         "cohort": {"enforced": True, "configured_members": 2, "max_users": 2},
         "canonical_only_capabilities": {"suggestion_model_relevance": False},
     }
@@ -272,6 +279,9 @@ def test_restored_api_rejects_unapproved_managed_identity_provider_before_networ
     {"worker_inventory": []},
     {"worker_inventory": [{**_runtime()["worker_inventory"][0], "source_revision": "f" * 40}]},
     {"worker_inventory_sha256": "f" * 64},
+    {"capabilities": {**_runtime()["capabilities"], "coworker": False}},
+    {"worker_inventory": _runtime()["worker_inventory"] * 2,
+     "worker_inventory_sha256": canonical_sha256(_runtime()["worker_inventory"] * 2)},
 ])
 def test_restored_v3_rejects_mismatched_identity_or_inventory(monkeypatch, changes):
     with pytest.raises(access.RestoredAPIReadbackFailure):
@@ -287,3 +297,29 @@ def test_explicit_legacy_readback_is_not_v3_evidence(monkeypatch):
     proof = _probe(monkeypatch, legacy=True)
     assert proof["runtime_schema_version"] == 2
     assert "runtime_manifest_sha256" not in proof
+
+
+def test_restored_v3_recomputes_runtime_identity_even_if_expected_hash_is_spoofed():
+    runtime = _runtime()
+    runtime["capabilities"]["coworker"] = False
+    expected = _expected_runtime()
+    expected["runtime_manifest_sha256"] = canonical_sha256(runtime)
+    with pytest.raises(access.RestoredAPIReadbackFailure, match="identity digest"):
+        access._verify_v3_runtime(runtime, expected)
+
+
+def test_restored_v3_requires_candidate_before_network(monkeypatch):
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_RESTORED_API_READBACK", "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT", "true")
+    with httpx.Client(
+        base_url=RESTORE_API, follow_redirects=False,
+        transport=httpx.MockTransport(lambda _: pytest.fail("Unbound candidate reached network")),
+    ) as client:
+        with pytest.raises(access.RestoredAPIReadbackFailure, match="reviewed v3 candidate"):
+            access.attest_restored_api_access(
+                client, A, B, source_origin=SOURCE_API, restored_origin=RESTORE_API,
+                approved_restored_origin_sha256=hashlib.sha256(RESTORE_API.encode()).hexdigest(),
+                expected_owner_id=OWNER_A, document_id=DOC, task_id=TASK,
+                document_sha256=hashlib.sha256(DATA).hexdigest(), document_size=len(DATA),
+                source_revision=SHA, expected_issuer=ISSUER, expected_audience=AUDIENCE,
+            )
