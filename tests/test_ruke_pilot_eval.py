@@ -139,7 +139,7 @@ def _candidate_identity_base():
         "worker_source_revision": "a" * 40,
         "api_build_digest": "sha256:" + "1" * 64,
         "worker_build_digest": "sha256:" + "2" * 64,
-        "alembic_revision": "0070",
+        "alembic_revision": "0073_worker_runtime_identity",
         "provider_id": "deepseek",
         "model_id": "synthetic",
         "prompt_registry_sha256": "3" * 64,
@@ -1881,3 +1881,23 @@ def test_day9_conflicted_reviewer_roles_block_before_holdout(
     else:
         assert accessed == []
         assert "reviewer role conflict" in result["error"]
+
+
+@pytest.mark.parametrize("revision", ["0070", "0072_merge_0071_heads", "0074_unreviewed"])
+def test_day9_rejects_consistent_nonrelease_schema_before_corpus_read(monkeypatch, tmp_path, revision):
+    from scripts import ruke_pilot_eval as evaluator
+
+    value = manifest()
+    value["candidate_identity"]["alembic_revision"] = revision
+    readbacks = candidate_readbacks(value)
+    for role, receipt in readbacks.items():
+        value["candidate_identity"][f"{role}_readback_sha256"] = receipt["readback_sha256"]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("protected corpus must not be opened for a nonrelease schema")
+
+    monkeypatch.setattr(evaluator, "external_heldout", forbidden)
+    with pytest.raises(EvidenceError, match="Alembic schema revision"):
+        validate_candidate_readbacks(value, readbacks)
+    with pytest.raises(EvidenceError, match="Alembic schema revision"):
+        evaluator.validate_manifest(value, tmp_path / "unread.jsonl", custody_verified=True)

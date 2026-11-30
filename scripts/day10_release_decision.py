@@ -28,6 +28,7 @@ from scripts.ruke_pilot_eval import (  # noqa: E402
 )
 from scripts.staging_release_freeze import (  # noqa: E402
     EXPECTED_ROLLBACK,
+    EXPECTED_SCHEMA_REVISION,
     PA10_REQUIRED_FALSE,
     PA10_REQUIRED_TRUE,
     RUNTIME_CAPABILITY_KEYS,
@@ -840,7 +841,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
     ))
     schema = artifacts.get("schema")
     need("database_schema_api_worker_exact", proof_ok(schema, release, revision, rollout_hash)
-         and isinstance(schema.get("migration_revision"), str) and bool(schema["migration_revision"].strip())
+         and schema.get("migration_revision") == EXPECTED_SCHEMA_REVISION
          and schema.get("api_revision") == schema["migration_revision"]
          and schema.get("worker_revision") == schema["migration_revision"])
     worker = artifacts.get("worker")
