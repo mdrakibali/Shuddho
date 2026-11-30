@@ -1662,3 +1662,28 @@ def test_day10_rejects_consistent_nonrelease_schema(monkeypatch, revision):
     assert "database_schema_api_worker_exact" in result["blockers"]
     assert "final_runtime_matches_frozen_day9_identity" in result["blockers"]
     assert result["pilot_activated"] is False
+
+@pytest.mark.parametrize("later_proof", ["cancellation", "paused_schedule", "owner_isolation"])
+@pytest.mark.parametrize("signer", ["founder_decision", "owner_c_decision"])
+def test_operated_proofs_must_precede_both_pilot_signoffs(monkeypatch, later_proof, signer):
+    rollout, artifacts = evidence()
+    earlier = (datetime.fromisoformat(NOW) - timedelta(seconds=1)).isoformat()
+    for key in ("ci", "golden", "final_runtime_readbacks", *day10.PROOFS):
+        artifacts[key]["verified_at"] = earlier
+    artifacts[later_proof]["verified_at"] = NOW
+    artifacts["approval"][signer]["verified_at"] = earlier
+
+    # All three operated receipts are otherwise valid; only the signoff order is wrong.
+    assert all(day10.operated_proof_ok(kind, artifacts[kind], RELEASE, REV, HASH)
+               for kind in day10.PROOFS)
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "STAGING_ONLY"
+    assert result["blockers"] == ["separate_founder_and_C_pilot_authorization"]
+    assert result["pilot_authorization_claim"] is None
+    assert result["pilot_activated"] is False
+
+    # Both signers can still qualify at the final verified instant.
+    artifacts["approval"][signer]["verified_at"] = NOW
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    assert result["pilot_activated"] is False
