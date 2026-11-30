@@ -806,6 +806,11 @@ def _day8_cases(
             if row.get("output_sha256") is not None and not _day8_digest(row["output_sha256"]):
                 raise ValueError(f"{label}: malformed rerun output digest")
             if row.get("human_accepted") is True:
+                # Accepted paid-model reruns need the same measured usage as
+                # accepted first runs; absent measurements remain unavailable.
+                for field in ("input_tokens", "output_tokens", "model_time_ms"):
+                    if row.get(field) == 0:
+                        raise ValueError(f"{label}: accepted rerun has zero {field}")
                 if (
                     not row.get("passed") or not row.get("safety_passed")
                     or not _day8_digest(row.get("output_sha256"))
