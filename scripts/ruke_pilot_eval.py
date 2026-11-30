@@ -24,7 +24,7 @@ import unicodedata
 from scripts.pilot_workflow_eval import load_suite
 from scripts.release_contract import pilot_canonical_only_capabilities_disabled
 from scripts.staging_release_evidence import write_private_bytes
-from scripts.staging_release_freeze import RUNTIME_CAPABILITY_KEYS
+from scripts.staging_release_freeze import EXPECTED_SCHEMA_REVISION, RUNTIME_CAPABILITY_KEYS
 from services.coworker.schemas import parse_draft, source_references
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -239,9 +239,8 @@ def validate_candidate_identity(manifest: dict) -> dict:
             or not BUILD_DIGEST.fullmatch(identity["worker_build_digest"])):
         raise EvidenceError("API/worker image build digest is invalid")
     schema_revision = identity.get("alembic_revision")
-    if (not isinstance(schema_revision, str) or not schema_revision.strip()
-            or len(schema_revision) > 64 or not re.fullmatch(r"[A-Za-z0-9_]+", schema_revision)):
-        raise EvidenceError("Alembic schema revision is invalid")
+    if schema_revision != EXPECTED_SCHEMA_REVISION:
+        raise EvidenceError("Alembic schema revision does not match the frozen release contract")
     for field in ("provider_id", "model_id"):
         value = identity.get(field)
         if not isinstance(value, str) or not value.strip() or len(value) > 128:
