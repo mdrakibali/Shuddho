@@ -202,6 +202,10 @@ def emit_operational_event(
         if inspect.iscoroutinefunction(sink):
             return False
         acknowledgement = sink(event_name, properties)
+        if inspect.isgenerator(acknowledgement) or inspect.isasyncgen(acknowledgement):
+            # Lazy generator bodies may never have executed. Do not iterate
+            # or close them here: either action may execute sink code.
+            return False
         if inspect.isawaitable(acknowledgement):
             # An async callable wrapped by a sync function must not be
             # treated as a completed send. Close bare coroutines to avoid

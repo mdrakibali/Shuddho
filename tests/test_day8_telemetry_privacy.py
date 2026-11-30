@@ -375,3 +375,22 @@ def test_nested_payload_does_not_reach_sink(field):
     received = []
     assert emit_operational_event(raw, policy(), lambda *args: received.append(args)) is False
     assert received == []
+
+
+@pytest.mark.parametrize("kind", ["generator", "async_generator"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_lazy_sink_cannot_claim_synchronous_handoff(kind, wrapped):
+    executed = []
+
+    def generator_sink(*args):
+        executed.append(args)
+        yield True
+
+    async def async_generator_sink(*args):
+        executed.append(args)
+        yield True
+
+    lazy_sink = generator_sink if kind == "generator" else async_generator_sink
+    sink = (lambda *args: lazy_sink(*args)) if wrapped else lazy_sink
+    assert emit_operational_event(BASE, policy(), sink) is False
+    assert executed == []
