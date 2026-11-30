@@ -29,7 +29,7 @@ def proof():
             "evidence_ref": "https://evidence.example.test/receipt", "verified_at": NOW}
 
 
-def evidence():
+def evidence(schema_revision="0073_worker_runtime_identity"):
     # A schema-v2 release must enumerate every runtime capability (including false).
     capabilities = {key: key in {"coworker", "agent_runtime"}
                     for key in day10.RUNTIME_CAPABILITY_KEYS}
@@ -47,7 +47,7 @@ def evidence():
               "build_digest": "sha256:" + "2" * 64,
               "capabilities": dict(capabilities), "action_providers": [],
               "canonical_only_capabilities": {"suggestion_model_relevance": False}}
-    schema = {**proof(), "migration_revision": "0069", "api_revision": "0069", "worker_revision": "0069"}
+    schema = {**proof(), "migration_revision": schema_revision, "api_revision": schema_revision, "worker_revision": schema_revision}
     ci = {**proof(), "required_checks": {name: "success" for name in
           ("test-and-build", "Frontend tests and builds", "coworker", "browser-qualification",
            "PostgreSQL 18 staging compatibility", "governance-audit", "ci-merge-gate")},
@@ -1652,3 +1652,13 @@ def test_day10_cli_malformed_holdout_writes_private_nogo(tmp_path, field, bad, c
     assert day10.main(args) == 2
     assert output_path.read_bytes() == original
     assert "Traceback" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("revision", ["0070", "0072_merge_0071_heads", "0074_unreviewed"])
+def test_day10_rejects_consistent_nonrelease_schema(monkeypatch, revision):
+    rollout, artifacts = evidence(schema_revision=revision)
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "database_schema_api_worker_exact" in result["blockers"]
+    assert "final_runtime_matches_frozen_day9_identity" in result["blockers"]
+    assert result["pilot_activated"] is False
