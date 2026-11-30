@@ -916,6 +916,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
     recovery_qualified = (
         isinstance(first_run, dict)
         and timestamp(first_run.get("run_started_at")) is not None
+        and timestamp(first_run.get("generated_at")) is not None
         and isinstance(first_run.get("day10_recovery"), dict)
         and first_run["day10_recovery"] == recovery
         and recovery_ok(

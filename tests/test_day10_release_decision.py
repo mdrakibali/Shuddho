@@ -1723,3 +1723,13 @@ def test_day10_original_report_cannot_predate_embedded_recovery_verification(mon
     assert result["decision"] == "SOURCE_ONLY"
     assert "twenty_operated_recovery_scenarios" in result["blockers"]
     assert result["scorecard"]["recovery_passed"] is None
+
+@pytest.mark.parametrize("invalid_time", [None, "", "not-a-timestamp"])
+def test_day10_invalid_report_generation_cannot_qualify_recovery(monkeypatch, invalid_time):
+    rollout, artifacts = evidence()
+    artifacts["day9_first_run"]["generated_at"] = invalid_time
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "preserved_day9_first_run" in result["blockers"]
+    assert "twenty_operated_recovery_scenarios" in result["blockers"]
+    assert result["scorecard"]["recovery_passed"] is None
