@@ -133,8 +133,12 @@ def collect(url: str) -> dict:
     findings = []
     with psycopg.connect(**params) as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        revision = db.execute("SELECT version_num FROM shuddho_coworker.cw_alembic_version ORDER BY version_num").fetchall()
         version = db.execute("SHOW server_version_num").fetchone()[0]
+        if not isinstance(version, str) or not re.fullmatch(r"(?:17|18)[0-9]{4}", version):
+            raise ValueError("FK plan evidence requires PostgreSQL 17 or 18")
+        revision = db.execute("SELECT version_num FROM shuddho_coworker.cw_alembic_version ORDER BY version_num").fetchall()
+        if revision != [("0073_worker_runtime_identity",)]:
+            raise ValueError("FK plan evidence requires single schema head 0073_worker_runtime_identity")
         for table, constraint in FINDINGS:
             entry = {"table": table, "constraint": constraint}
             try:
