@@ -1064,6 +1064,58 @@ def _day8_synthetic_rerun(report, *, cost=500):
     }
 
 
+
+@pytest.mark.parametrize("profile", ["baseline", "candidate"])
+@pytest.mark.parametrize("field", ["input_tokens", "output_tokens", "model_time_ms"])
+def test_day8_accepted_rerun_rejects_zero_model_usage(profile, field):
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    arm = baseline if profile == "baseline" else candidate
+    rerun = _day8_synthetic_rerun(arm, cost=1)
+    rerun.update(
+        passed=True, human_accepted=True,
+        output_sha256=hashlib.sha256(b"synthetic-accepted-rerun").hexdigest(),
+        accepted_outcome_ref=f"review:{profile}:rerun:unique",
+        verified_artifact_refs=[f"artifact:{profile}:rerun:unique"],
+    )
+    rerun[field] = 0
+    arm["reruns"].append(rerun)
+    with pytest.raises(ValueError, match="accepted rerun has zero"):
+        compare_day8_development(baseline, candidate, suite)
+
+
+def test_day8_accepted_rerun_with_positive_model_usage_keeps_first_run_denominator():
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    rerun = _day8_synthetic_rerun(candidate, cost=1)
+    rerun.update(
+        passed=True, human_accepted=True,
+        output_sha256=hashlib.sha256(b"synthetic-accepted-rerun").hexdigest(),
+        accepted_outcome_ref="review:candidate:rerun:unique",
+        verified_artifact_refs=["artifact:candidate:rerun:unique"],
+    )
+    candidate["reruns"].append(rerun)
+    comparison = compare_day8_development(baseline, candidate, suite)
+    bounded = comparison["profile_summaries"]["bounded_context_compact_observations"]
+    assert comparison["status"] == "FROZEN_FOR_DAY9"
+    assert bounded["human_accepted"] == 40
+    assert bounded["rerun_attempts"] == 1
+    assert bounded["total_input_tokens"] == 4100
+    assert bounded["total_cost_microusd"] == 601
+
+
+def test_day8_failed_preinference_rerun_can_record_measured_zero_usage():
+    suite, baseline, candidate = _day8_complete_measurement_fixture()
+    rerun = _day8_synthetic_rerun(candidate, cost=0)
+    rerun.update(input_tokens=0, output_tokens=0, model_time_ms=0)
+    candidate["reruns"].append(rerun)
+    comparison = compare_day8_development(baseline, candidate, suite)
+    bounded = comparison["profile_summaries"]["bounded_context_compact_observations"]
+    assert comparison["status"] == "FROZEN_FOR_DAY9"
+    assert bounded["human_accepted"] == 40
+    assert bounded["rerun_attempts"] == 1
+    assert bounded["total_input_tokens"] == 4000
+    assert bounded["total_cost_microusd"] == 600
+
+
 def test_day8_rerun_cost_changes_least_cost_profile_without_changing_first_run_quality():
     suite, baseline, candidate = _day8_complete_measurement_fixture()
     candidate["reruns"].append(_day8_synthetic_rerun(candidate, cost=500))
