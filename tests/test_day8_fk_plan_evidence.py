@@ -1,6 +1,10 @@
+import sys
+from contextlib import nullcontext
+from types import SimpleNamespace
+
 import pytest
 
-from scripts.day8_fk_plan_evidence import FINDINGS, connection_parameters, summarize_plan
+from scripts.day8_fk_plan_evidence import FINDINGS, collect, connection_parameters, summarize_plan
 
 
 @pytest.mark.parametrize("url", [
@@ -77,3 +81,59 @@ def test_measured_plan_is_reduced_to_non_sensitive_metrics():
 def test_missing_or_invalid_measurement_is_not_zero(bad):
     with pytest.raises(ValueError, match="EXPLAIN"):
         summarize_plan(bad)
+
+
+@pytest.fixture
+def fake_fk_database(monkeypatch):
+    """Stub only the driver boundary; no database or external calls."""
+    def configure(version, revisions):
+        probes = []
+
+        class Database:
+            def execute(self, statement, params=None):
+                if statement.startswith("SET TRANSACTION"):
+                    return None
+                if statement == "SHOW server_version_num":
+                    return SimpleNamespace(fetchone=lambda: (version,))
+                if statement.startswith("SELECT version_num FROM "):
+                    return SimpleNamespace(fetchall=lambda: [(r,) for r in revisions])
+                probes.append(params)
+                return SimpleNamespace(fetchone=lambda: None)
+
+            def transaction(self):
+                return nullcontext()
+
+        monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(
+            connect=lambda **params: nullcontext(Database()),
+            sql=SimpleNamespace(), Error=type("DriverError", (Exception,), {}),
+        ))
+        return probes
+
+    return configure
+
+
+@pytest.mark.parametrize("version,revisions", [
+    ("170011", ["0070"]),
+    ("180001", ["0072_merge_0071_heads"]),
+    ("170011", []),
+    ("170011", ["0071", "0073_worker_runtime_identity"]),
+    ("160011", ["0073_worker_runtime_identity"]),
+    ("190001", ["0073_worker_runtime_identity"]),
+    ("unknown", ["0073_worker_runtime_identity"]),
+])
+def test_collect_rejects_wrong_database_identity_before_fk_probes(fake_fk_database, version, revisions):
+    probes = fake_fk_database(version, revisions)
+    with pytest.raises(ValueError, match="PostgreSQL 17 or 18|0073_worker_runtime_identity"):
+        collect("postgresql+psycopg://u:p@localhost/staging_test")
+    assert probes == []
+
+
+@pytest.mark.parametrize("version", ["170011", "180001"])
+def test_collect_accepts_supported_database_identity(fake_fk_database, version):
+    probes = fake_fk_database(version, ["0073_worker_runtime_identity"])
+    report = collect("postgresql+psycopg://u:p@localhost/staging_test")
+    assert report["postgres_version_num"] == version
+    assert report["schema_revisions"] == ["0073_worker_runtime_identity"]
+    assert len(probes) == report["finding_count"] == 32
+    assert report["measured_count"] == 0
+    assert report["index_changes_authorized"] is False
