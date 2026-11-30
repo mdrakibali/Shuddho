@@ -735,6 +735,7 @@ def separate_pilot_authorization_ok(
     approval: object, rollback: object, ci: object, golden: object,
     release: str, revision: str, digest: str, cohort_limit: object, *,
     rollout: dict, final_readbacks: object,
+    cancellation: object, paused_schedule: object, owner_isolation: object,
 ) -> bool:
     """Check two distinct, dated *claimed* owner decisions, never signer authenticity.
 
@@ -769,9 +770,10 @@ def separate_pilot_authorization_ok(
             or rollback.get("rollback_owner") != rollback_owner):
         return False
 
-    # Owner decisions must follow the exact-head CI, final golden and operated
-    # rollback verification. Datetimes are compared as UTC instants, not text.
-    release_proofs = (ci, golden, rollback, final_readbacks)
+    # Both owner decisions must follow CI, the final golden/readback, and
+    # every required operated proof. Compare UTC instants, not text.
+    release_proofs = (ci, golden, rollback, final_readbacks,
+                      cancellation, paused_schedule, owner_isolation)
     timestamps = [
         timestamp(row.get("verified_at")) if isinstance(row, dict) else None
         for row in release_proofs
@@ -925,6 +927,9 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
         approval, artifacts.get("rollback"), ci, golden,
         release, revision, rollout_hash, cohort_limit,
         rollout=rollout, final_readbacks=final_readbacks,
+        cancellation=artifacts.get("cancellation"),
+        paused_schedule=artifacts.get("paused_schedule"),
+        owner_isolation=artifacts.get("owner_isolation"),
     )
     if not approved:
         blockers.append("separate_founder_and_C_pilot_authorization")
