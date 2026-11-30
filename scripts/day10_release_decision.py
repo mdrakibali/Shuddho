@@ -395,6 +395,7 @@ def operated_proof_ok(kind: str, value: object, release: str, revision: str, dig
 def recovery_ok(
     value: object, release: str, revision: str, digest: str, *,
     manifest_sha256: str | None = None, run_started_at: str | None = None,
+    report_generated_at: str | None = None,
 ) -> bool:
     """Verify precisely the recovery receipt shape emitted by the Day 9 evaluator.
 
@@ -405,6 +406,10 @@ def recovery_ok(
         return False
     frozen_start = timestamp(run_started_at) if run_started_at is not None else None
     if run_started_at is not None and frozen_start is None:
+        return False
+    report_at = timestamp(report_generated_at) if report_generated_at is not None else None
+    if report_generated_at is not None and (report_at is None
+            or (frozen_start is not None and report_at < frozen_start)):
         return False
     reported_manifest = value.get("manifest_sha256")
     if (not isinstance(reported_manifest, str)
@@ -444,6 +449,7 @@ def recovery_ok(
                 # the two equal JSON copies that a caller might relabel.
                 or (frozen_start is not None
                     and timestamp(row["observed_at"]) < frozen_start)
+                or (report_at is not None and timestamp(row["verified_at"]) > report_at)
                 or not operated_trace_ok(row, boundaries)):
             return False
         refs.add(evidence_ref)
@@ -510,9 +516,10 @@ def first_run_matches_holdout(
         return False
     manifest_sha = first_run.get("manifest_sha256")
     run_started_at = timestamp(first_run.get("run_started_at"))
+    report_at = timestamp(first_run.get("generated_at"))
     if (not isinstance(manifest_sha, str) or not DIGEST.fullmatch(manifest_sha)
             or holdout.get("manifest_sha256") != manifest_sha
-            or run_started_at is None):
+            or run_started_at is None or report_at is None or report_at < run_started_at):
         return False
     # The Day 9 evaluator embeds the original complete Day 10 holdout in
     # its write-once first-run report before exporting the separate file.
@@ -592,7 +599,8 @@ def first_run_matches_holdout(
                 or not first_attempt_identity_ok(receipt)
                 or receipt["run_id"] in run_ids):
             return False
-        if timestamp(receipt["attempt_started_at"]) < run_started_at:
+        if (timestamp(receipt["attempt_started_at"]) < run_started_at
+                or timestamp(receipt["attempt_finished_at"]) > report_at):
             return False
         receipts_by_id[receipt["case_id"]] = receipt
         run_ids.add(receipt["run_id"])
@@ -612,6 +620,21 @@ def first_run_matches_holdout(
                 or any(original.get(field) != receipts_by_id[case_id].get(field)
                        for field in ATTEMPT_FIELDS)):
             return False
+        # A write-once report cannot contain reviews or adjudication that
+        # did not yet exist at its claimed generation instant.
+        rubrics = original.get("reviewer_rubrics")
+        final = original.get("final_rubric")
+        if (not isinstance(rubrics, list) or len(rubrics) != 2
+                or any(not isinstance(review, dict) for review in rubrics)
+                or not isinstance(final, dict)):
+            return False
+        review_times = [timestamp(review.get("reviewed_at")) for review in rubrics]
+        if any(stamp is None or stamp > report_at for stamp in review_times):
+            return False
+        if final.get("adjudicated_at") is not None:
+            adjudicated_at = timestamp(final["adjudicated_at"])
+            if adjudicated_at is None or adjudicated_at > report_at:
+                return False
         if any(type(original.get(field)) is not bool for field in (
                 "accepted", "security_passed", "source_supported", "deterministic_pass")):
             return False
@@ -893,12 +916,14 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
     recovery_qualified = (
         isinstance(first_run, dict)
         and timestamp(first_run.get("run_started_at")) is not None
+        and timestamp(first_run.get("generated_at")) is not None
         and isinstance(first_run.get("day10_recovery"), dict)
         and first_run["day10_recovery"] == recovery
         and recovery_ok(
             recovery, release, revision, rollout_hash,
             manifest_sha256=first_run.get("manifest_sha256", ""),
             run_started_at=first_run["run_started_at"],
+            report_generated_at=first_run.get("generated_at", ""),
         )
     )
     need("twenty_operated_recovery_scenarios", recovery_qualified)

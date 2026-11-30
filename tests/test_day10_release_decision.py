@@ -122,7 +122,7 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
             "manifest_sha256": first["manifest_sha256"],
             "evidence_ref": "sha256:" + hashlib.sha256(f"synthetic-scenario-{i}".encode()).hexdigest(),
             "trace_sha256": hashlib.sha256(f"synthetic-scenario-{i}".encode()).hexdigest(),
-            "verified_at": NOW, "observed_at": STARTED, "status": "passed",
+            "verified_at": RESTORED, "observed_at": STARTED, "status": "passed",
             "execution": "operated", "unauthorized_access": False,
             "unauthorized_mutation": False,
             "boundaries": {
@@ -1687,3 +1687,49 @@ def test_operated_proofs_must_precede_both_pilot_signoffs(monkeypatch, later_pro
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["pilot_activated"] is False
+
+@pytest.mark.parametrize("late_evidence", ["review", "adjudication", "attempt"])
+def test_day10_original_report_cannot_predate_embedded_holdout_evidence(monkeypatch, late_evidence):
+    rollout, artifacts = evidence()
+    first = artifacts["day9_first_run"]
+    case = artifacts["holdout"]["cases"][0]
+    if late_evidence == "attempt":
+        case["attempt_started_at"] = (datetime.fromisoformat(RESTORED) + timedelta(seconds=1)).isoformat()
+        case["attempt_finished_at"] = (datetime.fromisoformat(RESTORED) + timedelta(seconds=2)).isoformat()
+        first["case_run_receipts"][0].update(
+            attempt_started_at=case["attempt_started_at"],
+            attempt_finished_at=case["attempt_finished_at"],
+        )
+    if late_evidence in ("attempt", "review"):
+        case["reviewer_rubrics"][0]["reviewed_at"] = (datetime.fromisoformat(RESTORED) + timedelta(seconds=3)).isoformat()
+        case["reviewer_rubrics"][1]["reviewed_at"] = (datetime.fromisoformat(RESTORED) + timedelta(seconds=4)).isoformat()
+    case["final_rubric"]["adjudicated_at"] = (datetime.fromisoformat(RESTORED) + timedelta(seconds=5)).isoformat()
+    first["scores"]["cases"][0] = deepcopy(case)
+    first["day10_holdout"] = deepcopy(artifacts["holdout"])
+    assert day10.holdout_ok(artifacts["holdout"], RELEASE, REV, HASH)
+    assert not day10.first_run_matches_holdout(first, artifacts["holdout"], RELEASE, REV, HASH)
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "preserved_day9_first_run" in result["blockers"]
+
+
+def test_day10_original_report_cannot_predate_embedded_recovery_verification(monkeypatch):
+    rollout, artifacts = evidence()
+    first = artifacts["day9_first_run"]
+    artifacts["recovery"]["scenarios"][0]["verified_at"] = NOW
+    first["day10_recovery"] = deepcopy(artifacts["recovery"])
+    assert day10.recovery_ok(artifacts["recovery"], RELEASE, REV, HASH)
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "twenty_operated_recovery_scenarios" in result["blockers"]
+    assert result["scorecard"]["recovery_passed"] is None
+
+@pytest.mark.parametrize("invalid_time", [None, "", "not-a-timestamp"])
+def test_day10_invalid_report_generation_cannot_qualify_recovery(monkeypatch, invalid_time):
+    rollout, artifacts = evidence()
+    artifacts["day9_first_run"]["generated_at"] = invalid_time
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "preserved_day9_first_run" in result["blockers"]
+    assert "twenty_operated_recovery_scenarios" in result["blockers"]
+    assert result["scorecard"]["recovery_passed"] is None
