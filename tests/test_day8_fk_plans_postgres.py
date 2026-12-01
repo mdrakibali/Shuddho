@@ -4,6 +4,7 @@ The small synthetic seed is a collector smoke test, not a representative load.
 """
 import json
 import os
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -28,6 +29,8 @@ from services.coworker.conversation_repository import ConversationRepository
 from services.coworker.conversation_schemas import ConversationCreate, MessageCreate
 from services.coworker.database import session_factory
 from services.coworker.migrate import upgrade
+from services.coworker.models import BrowserPushDelivery, BrowserPushSubscription, Notification, Project, ProjectResource, utcnow
+from services.coworker.notification_repository import NotificationRepository
 from services.coworker.repository import Repository
 from services.coworker.schemas import TaskCreate
 from test_day2_dual_0071_postgres import _disposable_database
@@ -49,6 +52,7 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
         repository = Repository(session_factory(url), settings)
         conversations = ConversationRepository(repository.sessions, settings)
         synthetic_values = []
+        synthetic_resources = []
         try:
             for _ in range(2):
                 subject = "day8-fk-synthetic-" + uuid4().hex
@@ -58,6 +62,7 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
                 synthetic_values.extend((subject, owner))
                 conversation, _ = conversations.create(owner, ConversationCreate(title="Synthetic conversation"), str(uuid4()))
                 synthetic_values.append(conversation["id"])
+                synthetic_resources.append((owner, conversation["id"]))
                 for _ in range(25):
                     message, _ = conversations.append_message(owner, conversation["id"], MessageCreate(
                         text="Synthetic conversation marker", client_request_key=str(uuid4()),
@@ -76,11 +81,64 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
                 db.execute(text("UPDATE shuddho_coworker.cw_tasks SET agent_run_id = id, state = 'completed'"))
                 db.execute(text("ANALYZE shuddho_coworker.cw_tasks"))
                 db.execute(text("ANALYZE shuddho_coworker.cw_conversations"))
+                now = utcnow()
+                for owner, conversation_id in synthetic_resources:
+                    project_id = str(uuid4())
+                    db.add(Project(
+                        id=project_id, owner_id=owner, idempotency_key="day8-fk-project-" + uuid4().hex,
+                        fingerprint=uuid4().hex + uuid4().hex, name="Synthetic project",
+                        description="", revision=1, deleted=False, created_at=now, updated_at=now,
+                    ))
+                    db.flush()
+                    db.add(ProjectResource(
+                        project_id=project_id, owner_id=owner,
+                        resource_type="conversation", resource_id=conversation_id,
+                    ))
+                    workspace_id = db.scalar(text(
+                        "SELECT id FROM shuddho_coworker.cw_workspaces WHERE owner_id = :owner_id"
+                    ), {"owner_id": owner})
+                    assert workspace_id is not None
+                    subscription_id = str(uuid4())
+                    endpoint_hash = uuid4().hex + uuid4().hex
+                    db.add(BrowserPushSubscription(
+                        id=subscription_id, owner_id=owner, endpoint_hash=endpoint_hash,
+                        subscription_ciphertext="synthetic-push-ciphertext", expires_at=None,
+                        active=True, created_at=now, updated_at=now,
+                    ))
+                    for label, attempts, lease_until in (
+                        ("eligible", 0, None),
+                        ("exhausted", NotificationRepository.BROWSER_PUSH_MAX_ATTEMPTS, None),
+                        ("leased", 0, now + timedelta(days=1)),
+                    ):
+                        notification_id, delivery_id = str(uuid4()), str(uuid4())
+                        db.add(Notification(
+                            id=notification_id, owner_id=owner, workspace_id=workspace_id,
+                            automation_id=None, occurrence_id=None, source_kind=None, source_id=None,
+                            kind="automation_update", title="Synthetic push notification marker",
+                            message="Synthetic push body marker", state="delivered",
+                            visible_at=now, expires_at=now + timedelta(days=1), read_at=None, created_at=now,
+                        ))
+                        db.add(BrowserPushDelivery(
+                            id=delivery_id, owner_id=owner, notification_id=notification_id,
+                            subscription_id=subscription_id, state="pending", lease_until=lease_until,
+                            attempts=attempts, created_at=now,
+                        ))
+                        synthetic_values.extend((
+                            notification_id, delivery_id, label, "Synthetic push notification marker",
+                            "Synthetic push body marker",
+                        ))
+                    synthetic_values.extend((project_id, subscription_id, endpoint_hash, "synthetic-push-ciphertext"))
+                db.flush()
                 db.execute(text("ANALYZE shuddho_coworker.cw_conversation_messages"))
+                db.execute(text("ANALYZE shuddho_coworker.cw_project_resources"))
+                db.execute(text("ANALYZE shuddho_coworker.cw_browser_push_deliveries"))
+                db.execute(text("ANALYZE shuddho_coworker.cw_browser_push_subscriptions"))
+                db.execute(text("ANALYZE shuddho_coworker.cw_notifications"))
+                db.execute(text("ANALYZE shuddho_coworker.cw_accounts"))
         finally:
             repository.sessions.kw["bind"].dispose()
 
-        report = collect(url, application_workload=True, conversation_workload=True)
+        report = collect(url, application_workload=True, conversation_workload=True, project_push_workload=True)
         encoded = json.dumps(report, sort_keys=True, allow_nan=False)
         record_property("day8_fk_plan_evidence", encoded)
         assert report["finding_count"] == 32
@@ -104,6 +162,16 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
             case = conversation_workload["cases"][name]
             assert case["repeat_count"] == len(case["measurements"]) == 3
             assert all(row["actual_rows"] == expected for row in case["measurements"])
+        project_push = report["project_push_workload"]
+        assert project_push["status"] == "measured"
+        assert project_push["repeat_count"] == 6
+        assert project_push["browser_push_locking_clause_measured"] is False
+        project_links = project_push["cases"]["project_resource_links"]
+        assert project_links["repeat_count"] == len(project_links["measurements"]) == 3
+        assert all(row["actual_rows"] == 1 for row in project_links["measurements"])
+        pending = project_push["cases"]["browser_push_pending_candidates"]
+        assert pending["repeat_count"] == len(pending["measurements"]) == 3
+        assert all(row["actual_rows"] == 2 for row in pending["measurements"])
         unavailable = [row for row in report["findings"] if row["status"] != "measured"]
         assert unavailable  # Most fixture tables intentionally contain no rows.
         assert all("measurement" not in row for row in unavailable)
