@@ -39,7 +39,7 @@
 - Expected report key: `project_push_workload`
 
 - [x] **Step 1: Write failing tests** for exact project-resource SQL, pending-delivery joins/predicates/order/limit, bound parameters, three repetitions per case, redaction, missing contexts, invalid row counts and required CLI status.
-- [x] **Step 2: Verify RED** with an isolated harness: 2 failures, both expected (missing workload function; argparse rejects the new opt-in flag), exit 1. Exact repository tests remain pending exact-head CI.
+- [x] **Step 2: Verify RED** in two passes: initial 2 expected failures (missing workload function/CLI flag), then 7 expected query-fidelity failures when tests required active-project sampling and a bound lease timestamp. Exact repository CI remains the final verification.
 
 ### Task 2: Implement the read-only workload collector
 
@@ -54,7 +54,7 @@
 
 - [x] **Step 1: Implement the project-resource probe** using `project_id = %s AND owner_id = %s ORDER BY resource_type, resource_id`, three EXPLAIN measurements and a maximum of 1000 rows.
 - [x] **Step 2: Implement the Browser Push candidate probe** using the four production joins, pending/attempt/lease predicates, `created_at` order and limit 20; explicitly mark row locking as not measured.
-- [x] **Step 3: Run focused tests** — isolated extracted harness 12/12 passed; exact-head PG18 unit tests passed. The disposable integration redaction assertion is pending rerun after the fixture false-positive correction.
+- [x] **Step 3: Run focused tests** — isolated extracted harness 12/12 passed and `py_compile` passed after the active-project and bound-time changes. Exact-head PostgreSQL 18 and full CI are running; disposable integration is not yet accepted.
 
 ### Task 3: Add real disposable PostgreSQL smoke coverage
 
