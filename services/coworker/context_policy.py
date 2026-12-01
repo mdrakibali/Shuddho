@@ -307,6 +307,39 @@ def _explicit_axis_directives(
     return positive, negative, negation_starts
 
 
+# Explicit output-language preferences for the English/Bangla pilot. Do
+# not infer an output requirement from the language of a fact, its source,
+# or an unrelated topic that merely mentions a language.
+_OUTPUT_LANGUAGE_KEYS = frozenset({
+    "preferred_language", "output_language", "writing_language",
+    "report_language", "response_language", "release_language",
+})
+_OUTPUT_LANGUAGE_VALUE = re.compile(
+    r"(?:(?:the (?:project's )?(?:customer )?"
+    r"(?:reports?|output|responses?|deliverables?) (?:must|should) be in "
+    r"|(?:usually |always )?(?:write|respond|reply|draft|answer) in ))?"
+    r"(english|bangla|bengali|বাংলা|en(?:-[a-z0-9]{2,8})*|bn(?:-[a-z0-9]{2,8})*)[.]?"
+)
+
+
+def reviewed_language_memory_conflict(output_language: str, key: str, value: str) -> bool:
+    """Suppress only unambiguous conflicting output-language facts for this run."""
+    requested = normalized_text(output_language).split("-", 1)[0]
+    if requested not in {"en", "bn"}:
+        return False
+    if re.sub(r"[.-]", "_", normalized_text(key)) not in _OUTPUT_LANGUAGE_KEYS:
+        return False
+    match = _OUTPUT_LANGUAGE_VALUE.fullmatch(normalized_text(value))
+    if match is None:
+        return False
+    remembered = match.group(1)
+    if remembered == "english":
+        remembered = "en"
+    elif remembered in {"bangla", "bengali", "বাংলা"}:
+        remembered = "bn"
+    return remembered.split("-", 1)[0] != requested
+
+
 def memory_conflict(current_instruction: str, key: str, value: str) -> str | None:
     """Return the preference axis that the current instruction explicitly overrides."""
     memory_text = f"{key} {value}"

@@ -483,12 +483,24 @@ def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
         return False
     findings = first_run.get("unresolved_high_severity_failures")
     receipt = first_run.get("generation_identity_receipt_sha256")
+    comparison = first_run.get("comparison")
+    expected_cases = None
+    if isinstance(comparison, dict) and comparison.get("complete") is True:
+        rows = holdout.get("cases")
+        if (not isinstance(rows, list) or len(rows) != 40
+                or any(not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                       or not row["id"].strip() or row.get("language") not in ("bn", "en")
+                       for row in rows)):
+            return False
+        expected_cases = {row["id"]: row["language"] for row in rows}
+        if (len(expected_cases) != 40 or comparison.get("manifest_sha256") != first_run.get("manifest_sha256")):
+            return False
     return (
         isinstance(findings, list) and not findings
         and isinstance(receipt, str) and DIGEST.fullmatch(receipt) is not None
         and holdout.get("generation_identity_verified") is True
         and holdout.get("generation_identity_receipt_sha256") == receipt
-        and comparison_evidence_recorded(first_run.get("comparison"))
+        and comparison_evidence_recorded(comparison, expected_cases=expected_cases)
     )
 
 

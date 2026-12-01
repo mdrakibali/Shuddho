@@ -563,6 +563,63 @@ def test_private_object_blob_rejects_mutation_during_read(tmp_path, monkeypatch,
     assert target.puts == []
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "region"),
+    [
+        ("https://unapproved.example.test/storage/v1/s3", "us-west-1"),
+        ("https://different.storage.supabase.co/storage/v1/s3", "us-west-1"),
+        ("https://bsmbvjenpvcyfjzwtuax.storage.supabase.co/storage/v1/s3/", "us-west-1"),
+        ("https://bsmbvjenpvcyfjzwtuax.storage.supabase.co/storage/v1/s3", "us-east-1"),
+        ("https://bsmbvjenpvcyfjzwtuax.storage.supabase.co/storage/v1/s3", "US-WEST-1"),
+    ],
+    ids=["unapproved-host", "other-project", "noncanonical-path", "wrong-region", "region-case"],
+)
+def test_archive_cli_rejects_unapproved_source_before_storage_initialization(
+    monkeypatch, tmp_path, capsys, endpoint, region,
+):
+    from types import SimpleNamespace
+    from services.coworker.config import Settings
+
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_OBJECT_ARCHIVE", "true")
+    monkeypatch.setattr(Settings, "from_env", lambda: SimpleNamespace(
+        environment="staging", storage_backend="s3",
+        storage_bucket="shuddho-coworker-staging",
+        storage_endpoint=endpoint, storage_region=region,
+    ))
+    monkeypatch.setattr(backup, "make_storage", lambda _: pytest.fail("Storage was initialized"))
+    directory = tmp_path / "archive"
+    assert backup.main(["archive", "--directory", str(directory)]) == 1
+    output = json.loads(capsys.readouterr().out)
+    assert output["status"] == "failed"
+    assert "approved Supabase staging" in output["error"]
+    assert not directory.exists()
+
+
+def test_archive_cli_accepts_exact_reviewed_source(monkeypatch, tmp_path, capsys):
+    from types import SimpleNamespace
+    from services.coworker.config import Settings
+
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_OBJECT_ARCHIVE", "true")
+    settings = SimpleNamespace(
+        environment="staging", storage_backend="s3",
+        storage_bucket="shuddho-coworker-staging",
+        storage_endpoint="https://bsmbvjenpvcyfjzwtuax.storage.supabase.co/storage/v1/s3",
+        storage_region="us-west-1",
+    )
+    monkeypatch.setattr(Settings, "from_env", lambda: settings)
+    store = LocalObjectStore(tmp_path / "source")
+    monkeypatch.setattr(backup, "make_storage", lambda _: store)
+    directory = tmp_path / "archive"
+    assert backup.main([
+        "archive", "--directory", str(directory), "--allow-empty-baseline",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "baseline_archived", "object_count": 0,
+    }
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert manifest["source_storage_fingerprint"] == backup.storage_fingerprint(settings)
+
+
 @pytest.mark.parametrize("baseline", [False, True])
 def test_cli_restore_requires_protected_approval_before_storage_initialization(
     monkeypatch, tmp_path, capsys, baseline,

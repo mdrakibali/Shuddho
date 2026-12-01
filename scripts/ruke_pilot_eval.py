@@ -1080,12 +1080,141 @@ def day10_holdout_receipt(manifest: dict, scores: dict, custody: dict, *,
         "cases": day10_first_run_scores(scores, case_run_receipts=case_run_receipts)["cases"],
     }
 
-def comparison_evidence_recorded(value: object) -> bool:
+def _comparison_uncertainty(wins: int, by_language: dict) -> dict:
+    """Per-case win proportions; ties stay in the denominator (not wins)."""
+    def interval(k: int, n: int) -> dict:
+        z = 1.959963984540054  # standard-normal 97.5th percentile
+        p = k / n
+        denominator = 1 + z * z / n
+        center = (p + z * z / (2 * n)) / denominator
+        half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denominator
+        # Outward rounding in basis points avoids false precision and makes
+        # JSON validation exact, without float tolerances or dependencies.
+        return {"n": n,
+                "lower_bps": 0 if k == 0 else max(0, math.floor((center - half) * 10000)),
+                "upper_bps": 10000 if k == n else min(10000, math.ceil((center + half) * 10000))}
+
+    return {"method": "wilson_95_candidate_win_fraction_bps",
+            "overall": interval(wins, 40),
+            **{lang: interval(by_language[lang]["wins"], 20) for lang in ("bn", "en")}}
+
+
+def _comparison_rubric_ok(rubric: object) -> bool:
+    if not isinstance(rubric, dict) or set(rubric) != {"A", "B"}:
+        return False
+    for side in rubric.values():
+        if (not isinstance(side, dict) or set(side) != {"scores", "source_supported"}
+                or type(side["source_supported"]) is not bool):
+            return False
+        scores = side["scores"]
+        if (not isinstance(scores, dict) or set(scores) != set(RUBRIC)
+                or any(type(score) is not int or score not in (0, 1, 2)
+                       for score in scores.values())):
+            return False
+    return True
+
+
+def _comparison_vote_receipt(row: dict, role: str, identity: str, mapping: tuple) -> dict:
+    if reviewer_identity(identity) != identity:
+        raise EvidenceError("invalid normalized comparative reviewer identity")
+    rubric = row.get("rubric")
+    if not _comparison_rubric_ok(rubric):
+        raise EvidenceError("blinded comparative rubric requires four integer scores and source verdict for A and B")
+    preference = row["preference"]
+    if preference != "tie" and not rubric[preference]["source_supported"]:
+        raise EvidenceError("cannot prefer an unsupported comparative response")
+    return {role: identity, "position": row["position"], "preference": preference,
+            "candidate_position": "A" if mapping[0] == "candidate" else "B",
+            "rubric": {side: {"scores": dict(ratings["scores"]),
+                              "source_supported": ratings["source_supported"]}
+                       for side, ratings in rubric.items()},
+            "evidence_note_sha256": hashlib.sha256(row["evidence_note"].encode("utf-8")).hexdigest()}
+
+
+def _comparison_receipt_choice(vote: object, role: str) -> str | None:
+    if (not isinstance(vote, dict)
+            or set(vote) != {role, "position", "preference", "candidate_position", "rubric", "evidence_note_sha256"}
+            or reviewer_identity(vote[role]) is None or reviewer_identity(vote[role]) != vote[role]
+            or vote["position"] not in ("AB", "BA") or vote["candidate_position"] not in ("A", "B")
+            or vote["preference"] not in ("A", "B", "tie")
+            or not isinstance(vote["evidence_note_sha256"], str)
+            or SHA.fullmatch(vote["evidence_note_sha256"]) is None
+            or not _comparison_rubric_ok(vote["rubric"])):
+        return None
+    pref = vote["preference"]
+    if pref == "tie":
+        return "tie"
+    if not vote["rubric"][pref]["source_supported"]:
+        return None
+    return "candidate" if pref == vote["candidate_position"] else "competitor"
+
+
+def _comparison_case_evidence_ok(value: dict, expected_cases: dict | None) -> bool:
+    cases = value.get("case_results")
+    if (not isinstance(cases, list) or len(cases) != 40
+            or type(value.get("reviewer_count")) is not int or value["reviewer_count"] != 2):
+        return False
+    seen = {}
+    fixed_reviewers = None
+    contested = []
+    counts = {lang: {"wins": 0, "ties": 0, "losses": 0, "unresolved": 0} for lang in ("bn", "en")}
+    for case in cases:
+        if (not isinstance(case, dict)
+                or set(case) != {"case_id", "language", "judgments", "adjudication", "outcome"}
+                or not isinstance(case["case_id"], str) or not case["case_id"].strip()
+                or case["case_id"] in seen or case["language"] not in ("bn", "en")
+                or not isinstance(case["judgments"], list) or len(case["judgments"]) != 4):
+            return False
+        cid, lang = case["case_id"], case["language"]
+        seen[cid] = lang
+        keys, positions, choices = set(), {}, set()
+        for vote in case["judgments"]:
+            choice = _comparison_receipt_choice(vote, "reviewer_id")
+            if choice is None:
+                return False
+            key = (vote["reviewer_id"], vote["position"])
+            if key in keys or positions.setdefault(vote["position"], vote["candidate_position"]) != vote["candidate_position"]:
+                return False
+            keys.add(key)
+            choices.add(choice)
+        reviewers = {reviewer for reviewer, _ in keys}
+        if (len(reviewers) != 2 or keys != {(r, order) for r in reviewers for order in ("AB", "BA")}
+                or positions["AB"] == positions["BA"]):
+            return False
+        if fixed_reviewers is None:
+            fixed_reviewers = reviewers
+        if reviewers != fixed_reviewers:
+            return False
+        adjudication = case["adjudication"]
+        if len(choices) == 1:
+            if adjudication is not None:
+                return False
+            outcome = next(iter(choices))
+        else:
+            contested.append(cid)
+            outcome = _comparison_receipt_choice(adjudication, "adjudicator_id")
+            if (outcome is None or adjudication["adjudicator_id"] in reviewers
+                    or adjudication["candidate_position"] != positions[adjudication["position"]]):
+                return False
+        if case["outcome"] != outcome:
+            return False
+        counts[lang][{"candidate": "wins", "tie": "ties", "competitor": "losses"}[outcome]] += 1
+    return (counts == value["by_language"]
+            and (expected_cases is None or seen == expected_cases)
+            and value.get("position_swap_inconsistent_cases") == sorted(contested)
+            and type(value.get("disagreements_adjudicated")) is int
+            and value["disagreements_adjudicated"] == len(contested)
+            and value.get("remaining_disagreements") == [])
+
+
+def comparison_evidence_recorded(value: object, *, expected_cases: dict | None = None) -> bool:
     """A reproducible comparison or explicitly unavailable competitor access is reportable."""
     if not isinstance(value, dict):
         return False
     if value.get("complete") is False:
-        return (value.get("gap_reason") == "competitor_access_unavailable"
+        return ("case_results" not in value
+                and all(value.get(field) is None for field in ("wins", "ties", "losses", "by_language", "uncertainty"))
+                and value.get("gap_reason") == "competitor_access_unavailable"
                 and isinstance(value.get("comparison_gap"), str)
                 and bool(value["comparison_gap"].strip()))
     if value.get("complete") is not True:
@@ -1103,9 +1232,19 @@ def comparison_evidence_recorded(value: object) -> bool:
                 or counts["unresolved"] != 0
                 or sum(counts[field] for field in fields) != 20):
             return False
-    return all(type(value.get(field)) is int
+    if not all(type(value.get(field)) is int
                and value[field] == sum(counts[field] for counts in by_language.values())
-               for field in fields)
+               for field in fields):
+        return False
+    if not _comparison_case_evidence_ok(value, expected_cases):
+        return False
+    uncertainty = value.get("uncertainty")
+    expected = _comparison_uncertainty(value["wins"], by_language)
+    if not isinstance(uncertainty, dict) or uncertainty != expected:
+        return False
+    return all(type(uncertainty[group][field]) is int
+               for group in ("overall", "bn", "en")
+               for field in ("n", "lower_bps", "upper_bps"))
 
 def read_blinding_key(path: Path) -> bytes:
     """External secret custody, separate from reviewer packets and the repo."""
@@ -1131,6 +1270,8 @@ def compare(cases: list[dict], manifest: dict, competitor: dict | None, rows: li
             adjudications: list[dict] | None = None, *, blinding_key: bytes | None = None,
             manifest_sha256: str | None = None, access_gap: str | None = None) -> dict:
     if competitor is None and rows is None:
+        if adjudications is not None and adjudications != []:
+            raise EvidenceError("competitor access gap cannot include comparative adjudication")
         if isinstance(access_gap, str) and access_gap.strip():
             return {"complete": False, "comparison_gap": access_gap.strip(),
                     "gap_reason": "competitor_access_unavailable",
@@ -1153,11 +1294,11 @@ def compare(cases: list[dict], manifest: dict, competitor: dict | None, rows: li
         or competitor.get("rollout_manifest_sha256") != manifest["rollout_manifest_sha256"]
     ):
         raise EvidenceError("competitor comparison is not bound to frozen candidate manifest")
-    if len(rows) != 160:
+    if not isinstance(rows, list) or len(rows) != 160:
         raise EvidenceError("two reviewers and both swapped positions required for 40 tasks")
-    if (len(cases) != 40
+    if (not isinstance(cases, list) or len(cases) != 40
             or any(not isinstance(c, dict) or not isinstance(c.get("case_id"), str)
-                   or c.get("language") not in ("bn", "en") for c in cases)):
+                   or not c["case_id"].strip() or c.get("language") not in ("bn", "en") for c in cases)):
         raise EvidenceError("invalid comparison language partition")
     language_by_case = {c["case_id"]: c["language"] for c in cases}
     if Counter(language_by_case.values()) != {"bn": 20, "en": 20}:
@@ -1165,6 +1306,8 @@ def compare(cases: list[dict], manifest: dict, competitor: dict | None, rows: li
     ids = set(language_by_case)
     judgments = defaultdict(dict)
     for r in rows:
+        if not isinstance(r, dict) or not isinstance(r.get("case_id"), str):
+            raise EvidenceError("invalid blinded judgment identity")
         cid, reviewer, order = r.get("case_id"), reviewer_identity(r.get("reviewer_id")), r.get("position")
         if cid not in ids or reviewer is None or order not in ("AB", "BA"):
             raise EvidenceError("invalid blinded judgment identity")
@@ -1178,20 +1321,24 @@ def compare(cases: list[dict], manifest: dict, competitor: dict | None, rows: li
     if len(reviewers) != 2 or any(set(items) != {(reviewer, order) for reviewer in reviewers for order in ("AB", "BA")} for items in judgments.values()):
         raise EvidenceError("balanced blind positioning/reviewers incomplete")
     outcomes = {}
+    receipts = {}
+    adjudication_receipts = {}
     inconsistent = []
     for cid, values in judgments.items():
         mapping = position_map(cid, manifest["corpus_sha256"], blinding_key=blinding_key)
-        choices = []
-        for (_, order), row in values.items():
-            pref = row["preference"]
-            choice = "tie" if pref == "tie" else mapping[order][0 if pref == "A" else 1]
-            choices.append(choice)
+        receipts[cid] = [_comparison_vote_receipt(row, "reviewer_id", reviewer, mapping[order])
+                         for (reviewer, order), row in sorted(values.items())]
+        choices = [_comparison_receipt_choice(vote, "reviewer_id") for vote in receipts[cid]]
         if len(set(choices)) != 1:
             inconsistent.append(cid)
         else:
             outcomes[cid] = choices[0]
     contested = set(inconsistent)
     adjudications = [] if adjudications is None else adjudications
+    if not isinstance(adjudications, list) or any(
+        not isinstance(row, dict) or not isinstance(row.get("case_id"), str) for row in adjudications
+    ):
+        raise EvidenceError("invalid comparative adjudication identity")
     resolutions = _unique_rows(adjudications, "case_id", contested, len(adjudications))
     for cid, row in resolutions.items():
         adjudicator = reviewer_identity(row.get("adjudicator_id"))
@@ -1201,8 +1348,9 @@ def compare(cases: list[dict], manifest: dict, competitor: dict | None, rows: li
                 or not isinstance(row.get("evidence_note"), str) or not row["evidence_note"].strip()):
             raise EvidenceError("blind comparative adjudication needs an independent third reviewer and source rationale")
         mapped = position_map(cid, manifest["corpus_sha256"], blinding_key=blinding_key)[row["position"]]
-        label = "tie" if row["preference"] == "tie" else mapped[0 if row["preference"] == "A" else 1]
-        outcomes[cid] = label
+        receipt = _comparison_vote_receipt(row, "adjudicator_id", adjudicator, mapped)
+        adjudication_receipts[cid] = receipt
+        outcomes[cid] = _comparison_receipt_choice(receipt, "adjudicator_id")
     remaining = sorted(contested - set(resolutions))
     votes = Counter(outcomes.values())
     by_language = {
@@ -1218,6 +1366,10 @@ def compare(cases: list[dict], manifest: dict, competitor: dict | None, rows: li
             "remaining_disagreements": remaining,
             "wins": votes["candidate"], "ties": votes["tie"], "losses": votes["competitor"],
             "by_language": by_language,
+            "case_results": [{"case_id": cid, "language": lang, "judgments": receipts[cid],
+                              "adjudication": adjudication_receipts.get(cid), "outcome": outcomes.get(cid)}
+                             for cid, lang in language_by_case.items()],
+            "uncertainty": None if remaining else _comparison_uncertainty(votes["candidate"], by_language),
             "blinding_key_sha256": hashlib.sha256(blinding_key).hexdigest(),
             "candidate_product_version": manifest["candidate_product_version"],
             "competitor_product_version": competitor["product_version"],

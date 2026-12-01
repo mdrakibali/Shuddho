@@ -75,3 +75,40 @@ Verification of this documentation: 32 unique mapped constraints matched the col
 | Activated | No |
 
 Next: WP03 supplies the schema-matched disposable PostgreSQL 17 receipt; execute representative plans and compare measured alternatives before proposing any migration.
+
+
+## 1 December 2026 — WP05 Task C application-query smoke extension
+
+Task contract: measure the real prior-task lookup in `services/coworker/context.py:402–407` (owner and workspace equality, current-run exclusion including NULL, completed/needs-input states, descending update time, limit 12) rather than treating the existing child-key equality probe as its proxy. Reuse the existing read-only collector, database identity checks, savepoints and isolated migration fixture. Base `6bbb38a3274c9462f0cd61da311597281b40e5e8`; branch `codex/wp05-task-context-plan-20261201`; tests `9866dacde35f534a38d20a6b4e77a7bed082349f`, `d4c58f407e35255f7ad360db863476481b8758be`; source `9abffc27f329c3278a9a2651fc86c2c3c90dff2d`. No migration, CI configuration, grants or application behavior changed.
+
+On the separately confirmed disposable, schema-matched PostgreSQL 17 database, optionally run:
+
+```bash
+uv run --extra coworker python -m scripts.day8_fk_plan_evidence --help
+uv run --extra coworker python -m scripts.day8_fk_plan_evidence --disposable-confirmed --application-workload
+```
+
+The opt-in report adds `task_context_workload` without altering the existing 32-finding denominator or default report. It samples one task-linked non-null run ID with owner/workspace, then records three ordered EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) measurements of the application query shape within the same read-only repeatable-read snapshot. Reports contain only reduced measurements, not bound keys or text. Absent sample, invalid/inconsistent result or statement failure is explicitly unavailable; an opted-in unavailable probe forces incomplete CLI exit 2, even if all 32 equality probes were measured. The first measurement is retained rather than discarded as warm-up. Three repetitions on one sample do not estimate p95, representative cache state, or workload frequency. The sampled run ID is a query parameter, not proof of an actual runtime execution.
+
+Test-first isolated local command `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q test_workload.py`: RED 6 failures (probe absent), exit 1; GREEN 9 passed (including 3 CLI cases), exit 0; compilation passed. These are extracted probe/CLI functions with synthetic driver stubs, not a full checkout or actual PostgreSQL execution. Readback fingerprints matched both tested functions. The existing real database smoke now seeds two synthetic owners with two completed tasks each and synthetic task-linked IDs; the prior-task query should return exactly one row for each of the three measurements. The unchanged CI job runs this integration on PostgreSQL 18; it is not the required representative PG17 workload. No benchmark outcome or index benefit claimed before actual execution/readback.
+
+Status: source implemented, repository CI/review pending. Staging read-only readback still PG17.11/schema 0070, zero agent runs/artifacts. Representative PG17 data distribution, write/storage/lock/concurrency cost, separately reviewed index decision and release freeze remain BLOCKED_OPERATOR. No index proposed or applied, no hosted mutation, provider call, telemetry, holdout access or activation. Next: independently approved disposable PG17 workload and repeat actual application shapes for remaining findings; do not treat smoke as qualification.
+
+
+## 1 December 2026 — WP05 Task C conversation-message workload smoke
+
+Task contract: extend the existing collector without changing the 32-FK inventory, default output or existing task-context flag. Measure the actual message-row query shapes in `ConversationRepository.messages` (`services/coworker/conversation_repository.py:152–157`) and reply history (`services/coworker/conversation_replies.py:273–275`). Base `3d425bd266ddee19f808acc0440fb81800bafb78`, branch `codex/wp05-conversation-plans-20261201`. Test commits `dbd0eed706b7ef0753cfe15564c46941a46264c3`, `7851241297735008dffbf2bc5e58a18689124567`; source `185a8c4b117eed0d2f843e11999b44ddf324ec49`. No application behavior, migration, CI configuration, authorization, grant or runtime flag changed.
+
+On the separately confirmed disposable schema-0073 PostgreSQL 17 database:
+
+```bash
+uv run --extra coworker python -m scripts.day8_fk_plan_evidence --help
+uv run --extra coworker python -m scripts.day8_fk_plan_evidence --disposable-confirmed --application-workload --conversation-workload
+uv run --extra coworker pytest tests/test_day8_fk_plan_evidence.py tests/test_day8_fk_plans_postgres.py -q -rs
+```
+
+The opt-in `conversation_workload` report selects one active, nonempty conversation and uses its owner and conversation ID as bound parameters, with no IDs, text or raw plans emitted. Four separately named cases have three ordered EXPLAIN ANALYZE BUFFERS measurements each: first page (cursor 0, limit 100); late page (cursor max(0, sequence-10), limit 20); exhausted page (cursor sequence, limit 100); and bounded reply history (sequence <= current sequence, descending order, limit 13). The query shapes cover the child-row reads, not the entire application request, ownership precheck, provider call or network latency. Row counts must be integral, consistent within a snapshot and within their limits; the exhausted page must return zero. No sample, invalid evidence or query failure is unavailable, not zero. A savepoint isolates this opt-in workload from the existing task-context/FK probes. A requested unavailable workload makes CLI exit 2 even when all 32 FK probes are measured.
+
+RED: isolated extracted source/driver-stub command `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q test_conversation_probe.py --tb=line` produced 15 failures (11 missing probe, 4 missing CLI flag), exit 1. GREEN: same test module, 15 passed/0 skipped, exit 0; `python -m py_compile probe.py test_conversation_probe.py` exit 0. Remote function-length/FNV fingerprints matched the local tested plan summarizer (1482/2215530034), probe (1919/603857397), and CLI (1359/522787696). These are function-level local tests, not a full checkout. The existing real disposable smoke integration now seeds two owners with 25 synthetic messages each; expected returned counts are 25, 10, 0, 13, repeated three times. Its exact-head PG18 CI execution is pending at this source checkpoint. Previous PR #998 PG18 FK suite passed 49 tests; the prior merge gate failed independent current-head review. No independent review of this new source yet.
+
+Fresh Supabase metadata readback: PG17.11, schema 0070, zero agent runs and artifacts. The connected staging database is not an authorized measurement target. One sampled conversation and four cursor shapes do not establish selectivity distribution, representative cache/latency, p95, index benefit, write/storage or lock costs. WP03 disposable PG17 receipt and representative synthetic workload remain required. Source implemented; exact-head CI and review pending; no index recommendation or live DDL, hosted mutations, telemetry, provider calls, holdout access, paid provisioning or activation. SOURCE_ONLY / NO-GO. Next: project-resource owner-scoped retrieval and browser-push pending-delivery lookup, followed by actual representative PG17 measurements when authorized.

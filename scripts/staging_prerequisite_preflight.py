@@ -28,6 +28,16 @@ REQUIRED_SECRETS = (
 )
 
 
+# Hosted processes consume the boto3 environment pair, not PA-10 aliases.
+HOSTED_REQUIRED_SECRETS = (
+    "SHUDDHO_TEMPORAL_ADDRESS",
+    "SHUDDHO_TEMPORAL_NAMESPACE",
+    "SHUDDHO_TEMPORAL_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+)
+
+
 class PreflightFailure(RuntimeError):
     pass
 
@@ -161,8 +171,19 @@ def _validate_postgresql_url(value: str) -> None:
         raise PreflightFailure(message)
 
 
-def validate(env: dict[str, str]) -> dict:
-    for name in REQUIRED_SECRETS:
+def validate(env: dict[str, str], *, credential_scope: str = "actions") -> dict:
+    if credential_scope == "actions":
+        required = REQUIRED_SECRETS
+    elif credential_scope == "hosted":
+        required = HOSTED_REQUIRED_SECRETS
+        # boto3 accepts both token names. The reviewed staging contract uses
+        # only the server-side SigV4 pair, not temporary session credentials.
+        for name in ("AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN"):
+            if env.get(name, ""):
+                raise PreflightFailure(f"{name} must be unset for hosted staging SigV4 credentials.")
+    else:
+        raise PreflightFailure("Unknown credential scope; use actions or hosted.")
+    for name in required:
         _require_present(env, name)
 
     # Runtime Settings consume these values verbatim (TLS only lowercases).
@@ -223,8 +244,9 @@ def validate(env: dict[str, str]) -> dict:
 
     return {
         "status": "passed",
+        "credential_scope": credential_scope,
         "checks": {
-            **{name: "present" for name in REQUIRED_SECRETS},
+            **{name: "present" for name in required},
             "environment": EXPECTED_ENVIRONMENT,
             "database_url": "valid_postgresql_url",
             "auth_issuer": "pinned_supabase_staging_issuer",
@@ -253,13 +275,17 @@ def main() -> None:
             "shape without provisioning infrastructure or contacting providers."
         )
     )
+    parser.add_argument(
+        "--credential-scope", choices=("actions", "hosted"), default="actions",
+        help="Check PA-10 operator aliases (default) or actual hosted runtime environment names.",
+    )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
     try:
-        result = validate(dict(os.environ))
+        result = validate(dict(os.environ), credential_scope=args.credential_scope)
     except PreflightFailure as error:
-        payload = {"status": "blocked_external", "error": str(error)}
+        payload = {"status": "blocked_external", "credential_scope": args.credential_scope, "error": str(error)}
         print(json.dumps(payload, indent=2))
         if args.output:
             args.output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

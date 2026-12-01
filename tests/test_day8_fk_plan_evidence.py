@@ -1,9 +1,11 @@
+import json
 import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
+from scripts import day8_fk_plan_evidence as evidence
 from scripts.day8_fk_plan_evidence import FINDINGS, collect, connection_parameters, summarize_plan
 
 
@@ -137,3 +139,166 @@ def test_collect_accepts_supported_database_identity(fake_fk_database, version):
     assert len(probes) == report["finding_count"] == 32
     assert report["measured_count"] == 0
     assert report["index_changes_authorized"] is False
+
+
+class TaskContextDatabase:
+    def __init__(self, sample=("private-owner", "private-workspace", "private-run"), rows=(1, 1, 1)):
+        self.sample = sample
+        self.rows = iter(rows)
+        self.calls = []
+
+    def execute(self, statement, params=None):
+        self.calls.append((statement, params))
+        if len(self.calls) == 1:
+            return SimpleNamespace(fetchone=lambda: self.sample)
+        count = next(self.rows)
+        return SimpleNamespace(fetchone=lambda: ([{
+            "Planning Time": 0.1, "Execution Time": 0.3,
+            "Plan": {"Node Type": "Limit", "Actual Rows": count, "Actual Loops": 1,
+                     "Shared Hit Blocks": 2, "Shared Read Blocks": 0,
+                     "Filter": "private-owner private-workspace private-run"},
+        }],))
+
+
+def test_task_context_repeats_real_query_and_redacts_bindings():
+    db = TaskContextDatabase()
+    report = evidence.measure_task_context(db)
+    assert report["status"] == "measured"
+    assert report["query_id"] == "task_context_prior_tasks_v1"
+    assert report["repeat_count"] == len(report["measurements"]) == 3
+    assert all(row["actual_rows"] == 1 for row in report["measurements"])
+    assert len(db.calls) == 4
+    for statement, params in db.calls[1:]:
+        assert "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)" in statement
+        assert "owner_id = %s AND workspace_id = %s" in statement
+        assert "agent_run_id IS NULL OR agent_run_id <> %s" in statement
+        assert "state IN ('completed', 'needs_input')" in statement
+        assert "ORDER BY updated_at DESC LIMIT 12" in statement
+        assert params == db.sample
+    assert not any(value in json.dumps(report) for value in db.sample)
+
+
+def test_task_context_no_sample_is_unavailable_not_zero():
+    db = TaskContextDatabase(sample=None)
+    report = evidence.measure_task_context(db)
+    assert report["status"] == "unavailable_no_run_context"
+    assert report["repeat_count"] == 0
+    assert "measurements" not in report
+    assert len(db.calls) == 1
+
+
+def test_task_context_measured_zero_is_valid():
+    report = evidence.measure_task_context(TaskContextDatabase(rows=(0, 0, 0)))
+    assert report["status"] == "measured"
+    assert [row["actual_rows"] for row in report["measurements"]] == [0, 0, 0]
+
+
+@pytest.mark.parametrize("rows", [(1, 2, 1), (13, 13, 13), (0.5, 0.5, 0.5)])
+def test_task_context_rejects_inconsistent_or_impossible_row_counts(rows):
+    with pytest.raises(ValueError, match="task context row counts"):
+        evidence.measure_task_context(TaskContextDatabase(rows=rows))
+
+
+@pytest.mark.parametrize("status,expected", [("measured", 0), ("unavailable_no_run_context", 2),
+                                             ("unavailable_query_error", 2)])
+def test_cli_requires_requested_application_probe(monkeypatch, capsys, status, expected):
+    def collect_stub(url, *, application_workload=False, conversation_workload=False):
+        assert conversation_workload is False
+        assert url == "synthetic-test-url"
+        assert application_workload is True
+        return {"finding_count": 32, "measured_count": 32,
+                "task_context_workload": {"status": status}}
+
+    monkeypatch.setenv("SHUDDHO_TEST_POSTGRES_URL", "synthetic-test-url")
+    monkeypatch.setattr(evidence, "collect", collect_stub)
+    monkeypatch.setattr(sys, "argv", ["day8_fk_plan_evidence", "--disposable-confirmed",
+                                      "--application-workload"])
+    assert evidence.main() == expected
+    assert json.loads(capsys.readouterr().out)["task_context_workload"]["status"] == status
+
+
+class ConversationPlanDatabase:
+    def __init__(self, sample=("private-owner", "private-conversation", 25),
+                 rows=(25, 25, 25, 10, 10, 10, 0, 0, 0, 13, 13, 13)):
+        self.sample = sample
+        self.rows = iter(rows)
+        self.calls = []
+
+    def execute(self, statement, params=None):
+        self.calls.append((statement, params))
+        if len(self.calls) == 1:
+            return SimpleNamespace(fetchone=lambda: self.sample)
+        return SimpleNamespace(fetchone=lambda: ([{
+            "Planning Time": 0.1, "Execution Time": 0.3,
+            "Plan": {"Node Type": "Limit", "Actual Rows": next(self.rows), "Actual Loops": 1,
+                     "Shared Hit Blocks": 2, "Shared Read Blocks": 0,
+                     "Filter": "private-owner private-conversation"},
+        }],))
+
+
+def test_conversation_workload_real_query_shapes_and_redaction():
+    db = ConversationPlanDatabase()
+    report = evidence.measure_conversation_workload(db)
+    assert report["status"] == "measured"
+    assert report["query_id"] == "conversation_message_reads_v1"
+    assert report["repeat_count"] == 12
+    assert "deleted IS FALSE" in db.calls[0][0]
+    assert "message_sequence > 0" in db.calls[0][0]
+    assert len(db.calls) == 13
+    cases = report["cases"]
+    assert list(cases) == ["first_page", "late_page", "exhausted_page", "reply_history"]
+    for i, (case, count, tail) in enumerate(zip(cases, (25, 10, 0, 13), ((0, 100), (15, 20), (25, 100), (25,)))):
+        assert cases[case]["repeat_count"] == 3
+        assert [m["actual_rows"] for m in cases[case]["measurements"]] == [count] * 3
+        for statement, params in db.calls[1 + 3*i:4 + 3*i]:
+            assert "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)" in statement
+            assert "owner_id = %s AND conversation_id = %s" in statement
+            assert params == (*db.sample[:2], *tail)
+            if case == "reply_history":
+                assert "sequence <= %s ORDER BY sequence DESC LIMIT 13" in statement
+            else:
+                assert "sequence > %s ORDER BY sequence ASC LIMIT %s" in statement
+    assert not any(value in json.dumps(report) for value in db.sample[:2])
+
+
+def test_conversation_workload_absent_sample_is_unavailable():
+    db = ConversationPlanDatabase(sample=None)
+    report = evidence.measure_conversation_workload(db)
+    assert report["status"] == "unavailable_no_conversation_context"
+    assert report["repeat_count"] == 0
+    assert "cases" not in report
+    assert len(db.calls) == 1
+
+
+@pytest.mark.parametrize("rows", [
+    (25, 24, 25), (101, 101, 101), (0.5, 0.5, 0.5),
+    (25, 25, 25, 10, 10, 10, 1, 1, 1),
+    (25, 25, 25, 10, 10, 10, 0, 0, 0, 14, 14, 14),
+])
+def test_conversation_workload_rejects_invalid_counts(rows):
+    with pytest.raises(ValueError, match="conversation workload row counts"):
+        evidence.measure_conversation_workload(ConversationPlanDatabase(rows=rows))
+
+
+@pytest.mark.parametrize("sequence", [0, -1, True, 2.5])
+def test_conversation_workload_rejects_invalid_sequence(sequence):
+    with pytest.raises(ValueError, match="conversation sequence"):
+        evidence.measure_conversation_workload(ConversationPlanDatabase(sample=("owner", "conversation", sequence)))
+
+
+@pytest.mark.parametrize("status,expected", [("measured", 0), ("unavailable_no_conversation_context", 2),
+                                             ("unavailable_query_error", 2), ("unavailable_invalid_plan", 2)])
+def test_cli_requires_requested_conversation_workload(monkeypatch, capsys, status, expected):
+    def collect_stub(url, *, application_workload=False, conversation_workload=False):
+        assert url == "synthetic-test-url"
+        assert application_workload is False
+        assert conversation_workload is True
+        return {"finding_count": 32, "measured_count": 32,
+                "conversation_workload": {"status": status}}
+
+    monkeypatch.setenv("SHUDDHO_TEST_POSTGRES_URL", "synthetic-test-url")
+    monkeypatch.setattr(evidence, "collect", collect_stub)
+    monkeypatch.setattr(sys, "argv", ["day8_fk_plan_evidence", "--disposable-confirmed",
+                                      "--conversation-workload"])
+    assert evidence.main() == expected
+    assert json.loads(capsys.readouterr().out)["conversation_workload"]["status"] == status

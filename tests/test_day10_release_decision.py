@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from scripts import day10_release_decision as day10
-from scripts.ruke_pilot_eval import OPERATED
+from scripts.ruke_pilot_eval import OPERATED, RUBRIC, compare, position_map
 
 REV = "a" * 40
 HASH = "b" * 64
@@ -1583,16 +1583,66 @@ def test_day10_missing_original_day9_gate_evidence_fails_closed(monkeypatch, fie
 
 def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkeypatch):
     rollout, artifacts = evidence()
-    artifacts["day9_first_run"]["comparison"] = {
-        "complete": True, "wins": 30, "ties": 5, "losses": 5,
-        "by_language": {
-            "bn": {"wins": 15, "ties": 2, "losses": 3, "unresolved": 0},
-            "en": {"wins": 15, "ties": 3, "losses": 2, "unresolved": 0},
-        },
-    }
+    cases = [{"case_id": row["id"], "language": row["language"]}
+             for row in artifacts["holdout"]["cases"]]
+    first = artifacts["day9_first_run"]
+    frozen = {"corpus_sha256": "b" * 64, "source_set_sha256": "c" * 64,
+              "time_limit_seconds": 60, "candidate_product_version": "synthetic",
+              "release_id": RELEASE, "rollout_manifest_sha256": HASH}
+    competitor = {"product": "synthetic", "product_version": "test", "model": "test",
+                  "run_started_at": STARTED, "source_set_sha256": "c" * 64,
+                  "time_limit_seconds": 60, "release_id": RELEASE,
+                  "rollout_manifest_sha256": HASH, "manifest_sha256": first["manifest_sha256"]}
+    key = b"m" * 32
+    votes = []
+    seen = {"bn": 0, "en": 0}
+    for case in cases:
+        cid, lang = case["case_id"], case["language"]
+        index = seen[lang]
+        seen[lang] += 1
+        choice = "candidate" if index < 15 else "tie" if index < (17 if lang == "bn" else 18) else "competitor"
+        for order, sides in position_map(cid, frozen["corpus_sha256"], blinding_key=key).items():
+            preference = "tie" if choice == "tie" else "A" if sides[0] == choice else "B"
+            for reviewer in ("D1", "D2"):
+                votes.append({"case_id": cid, "position": order, "reviewer_id": reviewer,
+                              "preference": preference, "evidence_note": "Synthetic comparative rationale",
+                              "rubric": {side: {"scores": dict.fromkeys(RUBRIC, 2),
+                                                "source_supported": True} for side in ("A", "B")}})
+    first["comparison"] = compare(cases, frozen, competitor, votes, blinding_key=key,
+                                  manifest_sha256=first["manifest_sha256"])
+    assert (first["comparison"]["wins"], first["comparison"]["ties"], first["comparison"]["losses"]) == (30, 5, 5)
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["blockers"] == []
+    # The immutable first-run comparison may not omit or inflate uncertainty.
+    comparison = artifacts["day9_first_run"]["comparison"]
+    uncertainty = comparison.pop("uncertainty")
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day9_original_evidence_gate" in result["blockers"]
+    comparison["uncertainty"] = uncertainty
+    # A count-consistent report still fails without the original comparative votes.
+    rows = comparison.pop("case_results")
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day9_original_evidence_gate" in result["blockers"]
+    comparison["case_results"] = rows
+    original_id = rows[0]["case_id"]
+    rows[0]["case_id"] = "substituted-case"
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day9_original_evidence_gate" in result["blockers"]
+    rows[0]["case_id"] = original_id
+    comparison["manifest_sha256"] = "0" * 64
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day9_original_evidence_gate" in result["blockers"]
+    comparison["manifest_sha256"] = first["manifest_sha256"]
+    uncertainty["overall"]["lower_bps"] = 7500
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day9_original_evidence_gate" in result["blockers"]
+    assert result["pilot_activated"] is False
 
 
 @pytest.mark.parametrize("role", ["developer_id", "corpus_author_id"])
