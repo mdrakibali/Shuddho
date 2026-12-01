@@ -657,7 +657,11 @@ def test_day8_cli_exit_code_fails_on_blocked_comparison(tmp_path, monkeypatch):
     report_file = tmp_path / "comparison.json"
     baseline_file.write_text(json.dumps(baseline), encoding="utf-8")
     candidate_file.write_text(json.dumps(candidate), encoding="utf-8")
-    monkeypatch.setattr("scripts.pilot_workflow_eval.load_suite", lambda: suite)
+    def development_suite(*, development_only=False):
+        assert development_only is True
+        return suite
+
+    monkeypatch.setattr("scripts.pilot_workflow_eval.load_suite", development_suite)
     monkeypatch.setattr("sys.argv", [
         "core_agent_observability",
         "--day8-baseline", str(baseline_file),
