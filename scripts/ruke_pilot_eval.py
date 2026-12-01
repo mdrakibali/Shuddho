@@ -2079,6 +2079,11 @@ def main(argv=None) -> int:
                 raise EvidenceError("checkout revision changed before evidence publication")
         outputs = {}
         if args.report:
+            if args.action == "prepare-blind":
+                if args.report.exists() or args.packet_receipt.exists():
+                    raise EvidenceError("blind packet and D-only receipt paths must both be new files")
+                if immutable_sha256(obj) != packet_receipt["packet_sha256"]:
+                    raise EvidenceError("blind packet bytes differ from D-only receipt before write")
             digest = immutable_write(args.report, obj)
             outputs.update({"report": str(args.report), "sha256": digest})
             if args.action == "prepare-blind":
