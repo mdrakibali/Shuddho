@@ -1,3 +1,7 @@
+## 1 December 2026 — WP05 Task D project-resource and Browser Push candidate-read plans (Asia/Dhaka)
+
+Base `22955382227a92abddd26a66a4983c35ea021d87`; branch `codex/wp05-project-push-plan-20261201`; collector `37ee20fd5843153044c2c45ae733372f81bd91b3`; final fixture correction `48f53537383338c75b8ba12cb692106f85795e02`; draft PR #1006 (closed/unmerged). Added opt-in `--project-push-workload`: 3 EXPLAIN runs for project+owner resource-link query and 3 for pending Browser Push candidate joins. Read-only; row-lock clause omitted and explicitly not measured; project resource hydration not measured. PG18.7/schema-0073 first smoke observed project 1 row and push candidates 2 rows, but failed only on a false-positive redaction fixture label (exhausted vs exhausted_page); corrected. Exact-head rerun pending. Full Python CI reported 60 failures/5,286 passed/125 skipped, from `prepare_blind(competitor_identity=...)` TypeErrors in unchanged base-branch `tests/test_ruke_pilot_eval.py`; frontend passed, coworker/browser jobs cancelled. No independent review, no staging/production DB, no DDL/index/telemetry/deploy. Representative PG17 qualification and external WP05 gates remain blocked. SOURCE_ONLY / NO-GO. See [task evidence](DAY8_DISPOSABLE_FK_PLAN_EVIDENCE_2026-11-28.md#1-december-2026--wp05-task-d-project-resource-and-browser-push-candidate-read-plans).
+
 
 ## 1 December 2026 — WP05 Task C conversation-message plan smoke (Asia/Dhaka)
 
