@@ -52,17 +52,17 @@
 - Add CLI flag `--project-push-workload`.
 - Preserve all existing optional workload behavior and make the CLI exit 2 if the requested paired workload is unavailable.
 
-- [ ] **Step 1: Implement the project-resource probe** using `project_id = %s AND owner_id = %s ORDER BY resource_type, resource_id`, three EXPLAIN measurements and a maximum of 1000 rows.
-- [ ] **Step 2: Implement the Browser Push candidate probe** using the four production joins, pending/attempt/lease predicates, `created_at` order and limit 20; explicitly mark row locking as not measured.
-- [ ] **Step 3: Run focused tests** and confirm all new cases pass.
+- [x] **Step 1: Implement the project-resource probe** using `project_id = %s AND owner_id = %s ORDER BY resource_type, resource_id`, three EXPLAIN measurements and a maximum of 1000 rows.
+- [x] **Step 2: Implement the Browser Push candidate probe** using the four production joins, pending/attempt/lease predicates, `created_at` order and limit 20; explicitly mark row locking as not measured.
+- [x] **Step 3: Run focused tests** — isolated extracted harness 12/12 passed; exact-head PG18 unit tests passed. The disposable integration redaction assertion is pending rerun after the fixture false-positive correction.
 
 ### Task 3: Add real disposable PostgreSQL smoke coverage
 
 **Files:**
 - Modify: `tests/test_day8_fk_plans_postgres.py`
 
-- [ ] **Step 1: Seed** one synthetic project-resource link and one pending delivery for each of two synthetic owners, with matching notification, workspace and browser subscription rows.
-- [ ] **Step 2: Analyze the affected tables** and request the new opt-in collector workload.
+- [x] **Step 1: Seed** two synthetic project-resource links and eligible, exhausted and future-leased deliveries for each of two synthetic owners, with matching notification, workspace and browser subscription rows.
+- [x] **Step 2: Analyze the affected tables** and request the new opt-in collector workload.
 - [ ] **Step 3: Assert** project-link row count 1 and pending-candidate row count 2, each repeated three times; assert no synthetic identifiers or notification/subscription values leak.
 - [ ] **Step 4: Run the disposable PostgreSQL integration test** on the exact PR head.
 
@@ -72,6 +72,6 @@
 - Modify: `docs/coworker-roadmap/DAY8_DISPOSABLE_FK_PLAN_EVIDENCE_2026-11-28.md`
 - Modify: `docs/coworker-roadmap/PROGRESS.md`
 
-- [ ] **Step 1:** Record the measured SQL scope, red/green evidence, integration status and explicit lock/hydration limitations.
+- [x] **Step 1:** Record the measured SQL scope, red/green evidence, first integration status and explicit lock/hydration limitations.
 - [ ] **Step 2:** Run `py_compile`, the focused unit tests, the full repository CI on the exact PR head and review-thread checks.
 - [ ] **Step 3:** Keep the PR draft and report SOURCE_ONLY / NO-GO unless independent review, representative disposable-PG17 evidence and existing WP05 external gates are satisfied.
