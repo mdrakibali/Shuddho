@@ -1228,7 +1228,7 @@ def prepare_blind(cases: list[dict], manifest: dict, candidate: list[dict], comp
             "positions": positions,
         })
     packet_bytes = (json.dumps(packet, ensure_ascii=False, sort_keys=True,
-                               indent=2, allow_nan=False) + "\\n").encode("utf-8")
+                               indent=2, allow_nan=False) + "\n").encode("utf-8")
     receipt = {
         "schema_version": 1,
         "manifest_sha256": manifest_sha256,
@@ -1242,7 +1242,7 @@ def prepare_blind(cases: list[dict], manifest: dict, candidate: list[dict], comp
 
 def immutable_sha256(value: object) -> str:
     content = (json.dumps(value, ensure_ascii=False, sort_keys=True,
-                          indent=2, allow_nan=False) + "\\n").encode("utf-8")
+                          indent=2, allow_nan=False) + "\n").encode("utf-8")
     return hashlib.sha256(content).hexdigest()
 
 
