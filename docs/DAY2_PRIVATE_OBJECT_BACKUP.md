@@ -114,6 +114,8 @@ empty target* and enable the existing
 uv run --locked --extra coworker python -m scripts.staging_object_backup restore \\
   --archive-directory /secure/private-backups/preseed-empty-objects \\
   --output /secure/private-backups/preseed-empty-restore.json \\
+  --authorization /secure/day2/founder-c-authorization.json \\
+  --rollout /secure/release/cohort-rollout.json \\
   --allow-empty-baseline
 ```
 
@@ -138,8 +140,19 @@ SHUDDHO_STAGING_ALLOW_OBJECT_RESTORE=true
 
 uv run --locked --extra coworker python -m scripts.staging_object_backup restore \
   --archive-directory /secure/private-backups/staging-source-objects \
-  --output /secure/private-backups/object-restore-receipt.json
+  --output /secure/private-backups/object-restore-receipt.json \
+  --authorization /secure/day2/founder-c-authorization.json \
+  --rollout /secure/release/cohort-rollout.json
 ```
+
+Both restore modes require the actual private Founder/C decision (mode 0600)
+and exact reviewed rollout manifest. Set `SHUDDHO_SOURCE_REVISION` to the
+reviewed immutable 40-character source SHA in the protected target environment.
+Before constructing the S3 client, the CLI verifies the recorded decision's
+release, approval window and exact target endpoint/bucket/region fingerprint.
+A different but unapproved empty bucket is not a valid destination. This
+pre-write check does not independently prove human consent, database isolation
+or API binding; reviewer D and the full restore verifier remain mandatory.
 
 The tool refuses the original source storage fingerprint and any nonempty
 target. Before the first PUT it verifies the entire manifest schema, key/file

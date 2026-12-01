@@ -17,7 +17,10 @@ from pathlib import Path
 import re
 import uuid
 
-from scripts.staging_release_evidence import StagingReleaseEvidenceError, write_private_json
+from scripts.staging_day2_authorization import (
+    AuthorizationEvidenceFailure, preflight_object_restore_destination, read_private_authorization,
+)
+from scripts.staging_release_evidence import StagingReleaseEvidenceError, release_context, write_private_json
 from services.coworker.storage import S3ObjectStore, make_storage, validate_key
 
 
@@ -437,6 +440,8 @@ def main(argv: list[str] | None = None) -> int:
     restore.add_argument("--archive-directory", type=Path, required=True)
     restore.add_argument("--output", type=Path, required=True)
     restore.add_argument("--allow-empty-baseline", action="store_true")
+    restore.add_argument("--authorization", type=Path, help="Protected Founder/C decision (mode 0600)")
+    restore.add_argument("--rollout", type=Path, help="Exact reviewed rollout manifest")
     args = parser.parse_args(argv)
 
     try:
@@ -451,6 +456,8 @@ def main(argv: list[str] | None = None) -> int:
                     "SHUDDHO_STAGING_ALLOW_BACKUP_RESTORE_EXERCISE", ""
                 ).lower() != "true")):
             raise ObjectArchiveError("Explicit private object archive/restore staging guards are required.")
+        if args.command == "restore" and (args.authorization is None or args.rollout is None):
+            raise ObjectArchiveError("Protected restore authorization and exact rollout manifest are required.")
         settings = Settings.from_env()
         if settings.environment != "staging" or settings.storage_backend != "s3":
             raise ObjectArchiveError("Private object archive/restore requires a reviewed staging S3 environment.")
@@ -460,8 +467,17 @@ def main(argv: list[str] | None = None) -> int:
         endpoint = urlparse(settings.storage_endpoint or "")
         if endpoint.scheme != "https" or not endpoint.hostname:
             raise ObjectArchiveError("Private S3 source/target endpoint must use HTTPS.")
-        store = make_storage(settings)
         fingerprint = storage_fingerprint(settings)
+        if args.command == "restore":
+            # The destination must be the specific recorded isolated bucket,
+            # not merely a different fingerprint. Do not initialize S3 until
+            # the protected release-bound authorization has been checked.
+            context = release_context(settings, args.rollout)
+            preflight_object_restore_destination(
+                read_private_authorization(args.authorization),
+                **context, target_storage_fingerprint=fingerprint,
+            )
+        store = make_storage(settings)
         if args.command == "archive":
             report = archive_store(
                 store, fingerprint, args.directory, allow_empty_baseline=args.allow_empty_baseline,
@@ -475,7 +491,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"status": report["status"], "object_count": report["object_count"],
                               "receipt": str(args.output)}))
         return 0
-    except (ObjectArchiveError, StagingReleaseEvidenceError) as error:
+    except (ObjectArchiveError, StagingReleaseEvidenceError, AuthorizationEvidenceFailure) as error:
         print(json.dumps({"status": "failed", "error": str(error)}))
         return 1
     except Exception:
