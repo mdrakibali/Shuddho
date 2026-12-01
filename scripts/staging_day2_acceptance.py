@@ -7,6 +7,7 @@ model call, storage retrieval, PostgreSQL backup, or isolated restore.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -17,6 +18,7 @@ from scripts.staging_day2_authorization import (
     AuthorizationEvidenceFailure, read_private_authorization,
     reconcile_authorization,
 )
+from scripts.staging_day2_execution import EXPECTED_STAGING_API_ORIGIN
 from services.coworker.reviewed_skill_registry import WORKER_HEARTBEAT_TTL_SECONDS
 from services.coworker.runtime_identity import WORKER_IDENTITY_KEYS
 from scripts.staging_release_freeze import EXPECTED_SCHEMA_REVISION
@@ -393,6 +395,12 @@ def validate_evidence(
         restored_api.get("owner_a_document_bytes"),
         "archive_integrity.restored_api_access.owner_a_document_bytes",
     )
+    if restored_api["source_api_origin_sha256"] != hashlib.sha256(
+        EXPECTED_STAGING_API_ORIGIN.encode("utf-8")
+    ).hexdigest():
+        raise Day2AcceptanceFailure(
+            "archive_integrity.restored_api_access does not identify the approved staging source API."
+        )
     if (restored_api["source_api_origin_sha256"] == restored_api["restored_api_origin_sha256"]
             or restored_api["owner_a_document_sha256"] != integrity["probe_object_sha256"]
             or probe_bytes != readback_bytes):
