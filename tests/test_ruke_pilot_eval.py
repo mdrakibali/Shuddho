@@ -12,7 +12,7 @@ import pytest
 from scripts.staging_release_freeze import RUNTIME_CAPABILITY_KEYS
 from scripts.day10_release_decision import holdout_ok, recovery_ok
 from scripts.ruke_pilot_eval import (
-    OPERATED, RUBRIC, EvidenceError, compare, comparison_evidence_recorded, external_heldout,
+    OPERATED, RUBRIC, EvidenceError, blind_packet_matches_receipt, compare, comparison_evidence_recorded, external_heldout,
     candidate_ledger, canonical_sha256, custody_receipt_ok, day10_first_run_scores,
     day10_holdout_receipt, generation_identity_ok, immutable_write, main,
     position_map, prepare_blind, registry_cases, read_blinding_key, score_reviews, source_checks_ok,
@@ -2386,3 +2386,41 @@ def test_comparison_evidence_recorded_rejects_substituted_output_provenance():
     changed = deepcopy(result)
     changed["packet_receipt_sha256"] = "not-a-digest"
     assert not comparison_evidence_recorded(changed)
+
+
+def test_blind_packet_validator_rejects_changed_response_bytes_and_position_order():
+    bundle = comparison_bundle()
+    assert blind_packet_matches_receipt(bundle["packet"], bundle["receipt"])
+    changed_response = deepcopy(bundle["packet"])
+    changed_response[0]["response_a"]["answer"] = "substituted response"
+    assert not blind_packet_matches_receipt(changed_response, bundle["receipt"])
+    changed_position = deepcopy(bundle["packet"])
+    changed_position[0]["position"] = "BA"
+    assert not blind_packet_matches_receipt(changed_position, bundle["receipt"])
+
+
+def test_prepare_blind_rejects_missing_or_nonobject_competitor_responses():
+    frozen = manifest()
+    digest = "a" * 64
+    candidate = [
+        {"case_id": row["case_id"], "output": {"answer": "candidate"},
+         "manifest_sha256": digest}
+        for row in tasks()
+    ]
+    competitor_outputs = [
+        {"case_id": row["case_id"], "output": {"answer": "competitor"},
+         "manifest_sha256": digest}
+        for row in tasks()
+    ]
+    competitor_identity = comparator()
+    competitor_identity.update(
+        manifest_sha256=digest, release_id=frozen["release_id"],
+        rollout_manifest_sha256=frozen["rollout_manifest_sha256"],
+    )
+    competitor_outputs[0]["output"] = None
+    with pytest.raises(EvidenceError, match="response object"):
+        prepare_blind(
+            tasks(), frozen, candidate, competitor_outputs, blinding_key=BLIND_KEY,
+            manifest_sha256=digest, competitor_identity=competitor_identity,
+            candidate_outputs_sha256="b" * 64, competitor_outputs_sha256="c" * 64,
+        )
