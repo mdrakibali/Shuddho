@@ -30,6 +30,46 @@ provider identity, correct storage ownership or live owner isolation. The
 operator must still inspect the actual hosted credentials and API/worker
 bindings privately before sending tokens or provisioning resources.
 
+#### Distinguish operator and hosted credential readiness
+
+Run the existing preflight in the approved private environment; do not retrieve
+hosted secret values into chat, a CI log or a repository artifact. The default
+`--credential-scope actions` checks the GitHub Actions PA-10 operator credential
+aliases (including `RENDER_API_KEY`). Its success does not certify hosted
+process credentials.
+
+After fresh operator approval and authorized access to the candidate, run
+the same preflight independently **inside each staging service's actual
+runtime environment**, from the repository root:
+
+```bash
+python -m scripts.staging_prerequisite_preflight --credential-scope hosted
+```
+
+The hosted scope requires `SHUDDHO_COWORKER_DATABASE_URL` (the pinned runtime
+role/session pooler with verified TLS), `SHUDDHO_TEMPORAL_ADDRESS`,
+`SHUDDHO_TEMPORAL_NAMESPACE`, `SHUDDHO_TEMPORAL_API_KEY`, and the actual
+boto3 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` pair. It does not require
+or accept the Actions-only S3 aliases as substitutes, and rejects nonempty
+`AWS_SESSION_TOKEN` or legacy `AWS_SECURITY_TOKEN`. Do not copy Render
+operator credentials into application services. Preserve the exact issuer,
+audience, bucket, endpoint, `AWS_DEFAULT_REGION=us-west-1`, TLS and task queue.
+Use only the separately approved Supabase server-side S3 SigV4 pair; the
+presence check cannot establish credential provenance or validity.
+
+Record each service's scope-tagged presence/shape result and exit status
+without secret values or hashes. The optional `--output` writes only the
+same non-secret receipt; store it in the protected evidence directory.
+Exit 1 means a prerequisite is missing or invalid, not permission to change
+settings. Even two successful hosted-scope checks are static evidence only.
+After separate billing, deployment and migration approvals, independently
+verify the persistent worker, exact API/worker candidate, build digest, schema
+revision, model and queue with the existing v3 runtime freeze/readback and
+the authorized storage and Temporal exercises. Never substitute a cron job,
+a sleeping web service, a public endpoint or a static receipt for real worker
+qualification. Until the required operator approvals and hosted evidence are
+available, Task C remains `BLOCKED_OPERATOR`.
+
 The Day 2 private-PDF operator (`scripts/staging_day2_execution.py`) independently
 requires the reviewed `https://shuddho-api-staging.onrender.com` API origin,
 those exact approved Auth/S3 destinations, and locally validates **both**
