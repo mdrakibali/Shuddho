@@ -57,12 +57,12 @@ Never put access tokens or database/S3 secrets in shell transcripts, receipts
 or GitHub. The required nonsecret settings include:
 
 ```bash
-SHUDDHO_COWORKER_ENV=staging
-SHUDDHO_COWORKER_STORAGE=s3
-SHUDDHO_COWORKER_BUCKET=shuddho-coworker-staging
-SHUDDHO_COWORKER_S3_ENDPOINT=https://bsmbvjenpvcyfjzwtuax.storage.supabase.co/storage/v1/s3
-AWS_DEFAULT_REGION=us-west-1
-SHUDDHO_STAGING_ALLOW_OBJECT_ARCHIVE=true
+export SHUDDHO_COWORKER_ENV=staging
+export SHUDDHO_COWORKER_STORAGE=s3
+export SHUDDHO_COWORKER_BUCKET=shuddho-coworker-staging
+export SHUDDHO_COWORKER_S3_ENDPOINT=https://bsmbvjenpvcyfjzwtuax.storage.supabase.co/storage/v1/s3
+export AWS_DEFAULT_REGION=us-west-1
+export SHUDDHO_STAGING_ALLOW_OBJECT_ARCHIVE=true
 
 uv run --locked --extra coworker python -m scripts.staging_object_backup archive \
   --directory /secure/private-backups/staging-source-objects
@@ -93,8 +93,8 @@ approved secure source credentials and `SHUDDHO_STAGING_ALLOW_OBJECT_ARCHIVE=tru
 run:
 
 ```bash
-uv run --locked --extra coworker python -m scripts.staging_object_backup archive \\
-  --directory /secure/private-backups/preseed-empty-objects \\
+uv run --locked --extra coworker python -m scripts.staging_object_backup archive \
+  --directory /secure/private-backups/preseed-empty-objects \
   --allow-empty-baseline
 ```
 
@@ -111,11 +111,11 @@ empty target* and enable the existing
 `SHUDDHO_STAGING_ALLOW_BACKUP_RESTORE_EXERCISE=true` guards:
 
 ```bash
-uv run --locked --extra coworker python -m scripts.staging_object_backup restore \\
-  --archive-directory /secure/private-backups/preseed-empty-objects \\
-  --output /secure/private-backups/preseed-empty-restore.json \\
-  --authorization /secure/day2/founder-c-authorization.json \\
-  --rollout /secure/release/cohort-rollout.json \\
+uv run --locked --extra coworker python -m scripts.staging_object_backup restore \
+  --archive-directory /secure/private-backups/preseed-empty-objects \
+  --output /secure/private-backups/preseed-empty-restore.json \
+  --authorization /secure/day2/founder-c-authorization.json \
+  --rollout /secure/release/cohort-rollout.json \
   --allow-empty-baseline
 ```
 
@@ -135,8 +135,8 @@ and load the corresponding target settings from the secure environment.
 Keep all production flags OFF. Set *both* guards after approval:
 
 ```bash
-SHUDDHO_STAGING_ALLOW_BACKUP_RESTORE_EXERCISE=true
-SHUDDHO_STAGING_ALLOW_OBJECT_RESTORE=true
+export SHUDDHO_STAGING_ALLOW_BACKUP_RESTORE_EXERCISE=true
+export SHUDDHO_STAGING_ALLOW_OBJECT_RESTORE=true
 
 uv run --locked --extra coworker python -m scripts.staging_object_backup restore \
   --archive-directory /secure/private-backups/staging-source-objects \
@@ -174,7 +174,9 @@ does **not** automatically promote a Day 2 acceptance gate.
 ## Tests that do not contact S3 or modify staging
 
 ```bash
-uv run --locked --extra coworker pytest -q tests/test_staging_object_backup.py
+uv run --locked --extra coworker pytest -q \
+  tests/test_staging_object_backup.py \
+  tests/test_staging_restore_destination_authorization.py
 ```
 
 Tests use only disposable `LocalObjectStore` directories. They check
