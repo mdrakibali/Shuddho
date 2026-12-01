@@ -1583,7 +1583,7 @@ def test_day10_missing_original_day9_gate_evidence_fails_closed(monkeypatch, fie
 
 def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkeypatch):
     rollout, artifacts = evidence()
-    cases = [{"case_id": row["id"], "language": row["language"]}
+    cases = [{"case_id": row["id"], "language": row["language"], "max_output_bytes": 32768}
              for row in artifacts["holdout"]["cases"]]
     first = artifacts["day9_first_run"]
     frozen = {"corpus_sha256": "b" * 64, "source_set_sha256": "c" * 64,
