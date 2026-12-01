@@ -2533,8 +2533,8 @@ def test_prepare_blind_cli_writes_separate_exact_packet_and_private_receipt(
     ]
     candidate_path = external_dir / "candidate-outputs.jsonl"
     competitor_path = external_dir / "competitor-outputs.jsonl"
-    candidate_path.write_text("".join(json.dumps(row) + "\\n" for row in candidate_rows), encoding="utf-8")
-    competitor_path.write_text("".join(json.dumps(row) + "\\n" for row in competitor_rows), encoding="utf-8")
+    candidate_path.write_text("".join(json.dumps(row) + "\n" for row in candidate_rows), encoding="utf-8")
+    competitor_path.write_text("".join(json.dumps(row) + "\n" for row in competitor_rows), encoding="utf-8")
     competitor_identity = comparator()
     competitor_identity.update(
         manifest_sha256=manifest_digest, release_id=frozen["release_id"],
