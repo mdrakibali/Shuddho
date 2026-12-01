@@ -8,7 +8,10 @@ from uuid import UUID, uuid4
 from sqlalchemy import func, select, update
 
 from .config import Settings
-from .context_policy import filter_sensitive, is_stale, memory_conflict, relevance_score
+from .context_policy import (
+    filter_sensitive, is_stale, memory_conflict, relevance_score,
+    reviewed_language_memory_conflict,
+)
 from .conversation_context import require_admitted_conversation_run_sources
 from .errors import CoworkerError
 from .agent_schemas import AgentMemoryProposal
@@ -449,7 +452,12 @@ class MemoryRepository:
                     max_age_seconds=self.settings.max_memory_context_age_seconds,
                 ):
                     continue
-                if any(
+                if (
+                    isinstance(reviewed, dict)
+                    and reviewed_language_memory_conflict(
+                        reviewed.get("output_language", "auto"), row.key, row.value,
+                    )
+                ) or any(
                     memory_conflict(instruction, row.key, row.value) is not None
                     for instruction in current_instructions
                 ):
