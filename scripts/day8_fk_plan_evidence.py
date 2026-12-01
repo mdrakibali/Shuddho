@@ -202,10 +202,10 @@ def measure_project_push_workload(db) -> dict:
         "JOIN shuddho_coworker.cw_browser_push_subscriptions AS s ON s.id = d.subscription_id "
         "JOIN shuddho_coworker.cw_notifications AS n ON n.id = d.notification_id "
         "JOIN shuddho_coworker.cw_accounts AS a ON a.id = d.owner_id "
-        "WHERE d.state = 'pending' AND d.attempts < %s "
+        "WHERE d.state = %s AND d.attempts < %s "
         "AND (d.lease_until IS NULL OR d.lease_until < CURRENT_TIMESTAMP) "
         "ORDER BY d.created_at LIMIT 1",
-        (max_attempts,),
+        ("pending", max_attempts),
     ).fetchone()
     if push_sample is None:
         return {**result, "status": "unavailable_no_pending_delivery_context"}
@@ -232,12 +232,12 @@ def measure_project_push_workload(db) -> dict:
         "JOIN shuddho_coworker.cw_browser_push_subscriptions AS s ON s.id = d.subscription_id "
         "JOIN shuddho_coworker.cw_notifications AS n ON n.id = d.notification_id "
         "JOIN shuddho_coworker.cw_accounts AS a ON a.id = d.owner_id "
-        "WHERE d.state = 'pending' AND d.attempts < %s "
+        "WHERE d.state = %s AND d.attempts < %s "
         "AND (d.lease_until IS NULL OR d.lease_until < %s) "
         "ORDER BY d.created_at LIMIT %s"
     )
     push_measurements = [
-        summarize_plan(db.execute(push_statement, (max_attempts, now, 20)).fetchone()[0])
+        summarize_plan(db.execute(push_statement, ("pending", max_attempts, now, 20)).fetchone()[0])
         for _ in range(3)
     ]
     push_counts = [row["actual_rows"] for row in push_measurements]
