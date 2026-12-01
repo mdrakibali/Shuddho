@@ -1619,7 +1619,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     )
     packet_sha256 = packet_receipt["packet_sha256"]
     packet_receipt_sha256 = hashlib.sha256((
-        json.dumps(packet_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\\n"
+        json.dumps(packet_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
     ).encode("utf-8")).hexdigest()
     packet_by_position = {(row["case_id"], row["position"]): row for row in packet}
     votes = []
