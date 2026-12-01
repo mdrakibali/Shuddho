@@ -351,20 +351,20 @@ def test_project_push_workload_measures_real_owner_scoped_and_pending_query_shap
     assert "JOIN shuddho_coworker.cw_browser_push_subscriptions" in push_sample
     assert "JOIN shuddho_coworker.cw_notifications" in push_sample
     assert "JOIN shuddho_coworker.cw_accounts" in push_sample
-    assert "d.state = 'pending'" in push_sample
+    assert "d.state = %s" in push_sample
     assert "d.attempts < %s" in push_sample
     assert "(d.lease_until IS NULL OR d.lease_until < CURRENT_TIMESTAMP)" in push_sample
-    assert db.calls[1][1] == (3,)
+    assert db.calls[1][1] == ("pending", 3)
     assert "ORDER BY d.created_at LIMIT 1" in push_sample
 
     for statement, params in db.calls[5:8]:
         assert "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)" in statement
-        assert "d.state = 'pending'" in statement
+        assert "d.state = %s" in statement
         assert "d.attempts < %s" in statement
         assert "(d.lease_until IS NULL OR d.lease_until < %s)" in statement
         assert "ORDER BY d.created_at LIMIT %s" in statement
         assert "FOR UPDATE" not in statement
-        assert params == (3, "synthetic-now", 20)
+        assert params == ("pending", 3, "synthetic-now", 20)
 
     cases = report["cases"]
     assert list(cases) == ["project_resource_links", "browser_push_pending_candidates"]
