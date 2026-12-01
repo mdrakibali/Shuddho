@@ -258,6 +258,11 @@ def comparator():
     }
 
 
+def blind_rubric():
+    return {side: {"scores": dict.fromkeys(RUBRIC, 2), "source_supported": True}
+            for side in ("A", "B")}
+
+
 def blind_votes(cases=None):
     cases = cases or tasks()
     m = manifest()
@@ -269,7 +274,8 @@ def blind_votes(cases=None):
             chosen = "A" if mapping[0] == "candidate" else "B"
             for reviewer in ("D1", "D2"):
                 rows.append({"case_id": cid, "position": position, "reviewer_id": reviewer,
-                             "preference": chosen, "evidence_note": "Factual support"})
+                             "preference": chosen, "evidence_note": "Factual support",
+                             "rubric": blind_rubric()})
     return rows
 
 
@@ -884,7 +890,7 @@ def test_blind_votes_reject_casefolded_duplicate_reviewer_and_adjudicator_alias(
     cid = tasks()[0]["case_id"]
     for fake in ("D1 ", "d1", "D２"):
         resolution = [{"case_id": cid, "adjudicator_id": fake, "position": "AB",
-                       "preference": "tie", "evidence_note": "Synthetic rationale"}]
+                       "preference": "tie", "evidence_note": "Synthetic rationale", "rubric": blind_rubric()}]
         with pytest.raises(EvidenceError, match="independent third"):
             compare(tasks(), manifest(), comparator(), votes, resolution, blinding_key=BLIND_KEY)
 
@@ -979,7 +985,7 @@ def test_blind_comparison_reports_language_outcomes_after_adjudication():
     }
     resolved = compare(cases, m, comparator(), rows, [
         {"case_id": first_bn, "adjudicator_id": "D3", "position": "AB",
-         "preference": "tie", "evidence_note": "Independent synthetic adjudication"},
+         "preference": "tie", "evidence_note": "Independent synthetic adjudication", "rubric": blind_rubric()},
     ], blinding_key=BLIND_KEY)
     assert resolved["complete"]
     assert resolved["by_language"] == {
@@ -1016,16 +1022,7 @@ def test_blind_comparison_reports_language_outcomes_after_adjudication():
     }},
 ])
 def test_completed_comparison_requires_exact_language_totals(change):
-    report = {"complete": True, "wins": 40, "ties": 0, "losses": 0,
-              "by_language": {
-                  lang: {"wins": 20, "ties": 0, "losses": 0, "unresolved": 0}
-                  for lang in ("bn", "en")
-              }, "uncertainty": {
-                  "method": "wilson_95_candidate_win_fraction_bps",
-                  "overall": {"n": 40, "lower_bps": 9123, "upper_bps": 10000},
-                  "bn": {"n": 20, "lower_bps": 8388, "upper_bps": 10000},
-                  "en": {"n": 20, "lower_bps": 8388, "upper_bps": 10000},
-              }}
+    report = compare(tasks(), manifest(), comparator(), blind_votes(), blinding_key=BLIND_KEY)
     assert comparison_evidence_recorded(report)
     assert not comparison_evidence_recorded({**report, **change})
 
@@ -1092,6 +1089,138 @@ def test_comparison_uncertainty_distinguishes_asymmetric_language_results():
     assert not comparison_evidence_recorded(result)
 
 
+@pytest.mark.parametrize("change", [
+    None, {}, {"A": {"scores": dict.fromkeys(RUBRIC, 2), "source_supported": True}},
+    {"A": {"scores": dict.fromkeys(RUBRIC, True), "source_supported": True}},
+    {"B": {"scores": dict.fromkeys(RUBRIC, 3), "source_supported": True}},
+    {"B": {"scores": dict.fromkeys(RUBRIC, 1.0), "source_supported": True}},
+    {"B": {"scores": dict.fromkeys(RUBRIC, 2), "source_supported": "true"}},
+    {"B": {"scores": {"language_quality": 2}, "source_supported": True}},
+    {"C": {"scores": dict.fromkeys(RUBRIC, 2), "source_supported": True}},
+])
+def test_comparison_requires_exact_blinded_rubric(change):
+    rows = blind_votes()
+    rows[0]["rubric"] = change if change is None or not change else {**blind_rubric(), **change}
+    if change and set(change) == {"A"} and change["A"]["scores"] == dict.fromkeys(RUBRIC, 2):
+        rows[0]["rubric"] = change
+    with pytest.raises(EvidenceError, match="rubric"):
+        compare(tasks(), manifest(), comparator(), rows, blinding_key=BLIND_KEY)
+
+
+def test_comparison_cannot_prefer_unsupported_response():
+    rows = blind_votes()
+    rows[0]["rubric"][rows[0]["preference"]]["source_supported"] = False
+    with pytest.raises(EvidenceError, match="unsupported"):
+        compare(tasks(), manifest(), comparator(), rows, blinding_key=BLIND_KEY)
+
+
+def test_comparison_preserves_private_case_rubrics_and_original_votes():
+    cases, rows = tasks(), blind_votes()
+    cid = cases[0]["case_id"]
+    rows[0]["rubric"]["A"]["scores"]["language_quality"] = 1
+    rows[0]["preference"] = "tie"
+    adjudication = {"case_id": cid, "adjudicator_id": "D3", "position": "AB",
+                    "preference": "tie", "evidence_note": "private adjudication",
+                    "rubric": blind_rubric()}
+    partial = compare(cases, manifest(), comparator(), rows, blinding_key=BLIND_KEY)
+    assert partial["case_results"][0]["outcome"] is None
+    assert partial["case_results"][0]["adjudication"] is None
+    result = compare(cases, manifest(), comparator(), rows, [adjudication], blinding_key=BLIND_KEY)
+    case = next(item for item in result["case_results"] if item["case_id"] == cid)
+    assert len(result["case_results"]) == 40
+    assert len(case["judgments"]) == 4
+    original = next(v for v in case["judgments"] if v["reviewer_id"] == "d1" and v["position"] == "AB")
+    assert original["rubric"] == rows[0]["rubric"]
+    assert original["preference"] == "tie"
+    assert original["evidence_note_sha256"] == hashlib.sha256(b"Factual support").hexdigest()
+    assert case["outcome"] == "tie"
+    assert case["adjudication"]["adjudicator_id"] == "d3"
+    assert case["adjudication"]["evidence_note_sha256"] == hashlib.sha256(b"private adjudication").hexdigest()
+    assert "Factual support" not in json.dumps(result)
+    assert "private adjudication" not in json.dumps(result)
+    assert comparison_evidence_recorded(result)
+    rows[0]["rubric"]["A"]["scores"]["language_quality"] = 0
+    assert original["rubric"]["A"]["scores"]["language_quality"] == 1
+
+
+@pytest.mark.parametrize("mutation", [
+    "missing", "duplicate_case", "missing_vote", "duplicate_vote", "bad_score",
+    "bad_note_hash", "wrong_mapping", "outcome", "fake_adjudication", "unknown_language",
+    "unsupported_winner", "wrong_reviewer", "bad_case_id",
+])
+def test_completed_comparison_rejects_unreproducible_case_evidence(mutation):
+    result = compare(tasks(), manifest(), comparator(), blind_votes(), blinding_key=BLIND_KEY)
+    assert comparison_evidence_recorded(result)
+    cases = result["case_results"]
+    case = cases[0]
+    vote = case["judgments"][0]
+    if mutation == "missing":
+        result.pop("case_results")
+    elif mutation == "duplicate_case":
+        cases[1] = deepcopy(case)
+    elif mutation == "missing_vote":
+        case["judgments"].pop()
+    elif mutation == "duplicate_vote":
+        case["judgments"][1] = deepcopy(vote)
+    elif mutation == "bad_score":
+        vote["rubric"]["A"]["scores"]["language_quality"] = True
+    elif mutation == "bad_note_hash":
+        vote["evidence_note_sha256"] = "private note"
+    elif mutation == "wrong_mapping":
+        vote["candidate_position"] = "B" if vote["candidate_position"] == "A" else "A"
+    elif mutation == "outcome":
+        case["outcome"] = "tie"
+    elif mutation == "fake_adjudication":
+        case["adjudication"] = {**vote, "adjudicator_id": "d3"}
+    elif mutation == "unknown_language":
+        case["language"] = ["bn"]
+    elif mutation == "unsupported_winner":
+        vote["rubric"][vote["preference"]]["source_supported"] = False
+    elif mutation == "wrong_reviewer":
+        vote["reviewer_id"] = "d4"
+    elif mutation == "bad_case_id":
+        case["case_id"] = []
+    assert not comparison_evidence_recorded(result)
+
+
+def test_comparison_requires_rubric_for_independent_adjudication():
+    rows = blind_votes()
+    rows[0]["preference"] = "tie"
+    resolution = {"case_id": tasks()[0]["case_id"], "adjudicator_id": "D3",
+                  "position": "AB", "preference": "tie", "evidence_note": "private note"}
+    with pytest.raises(EvidenceError, match="rubric"):
+        compare(tasks(), manifest(), comparator(), rows, [resolution], blinding_key=BLIND_KEY)
+
+
+def test_comparison_rejects_identity_that_normalizes_to_invalid_receipt():
+    rows = blind_votes()
+    for row in rows:
+        if row["reviewer_id"] == "D1":
+            row["reviewer_id"] = "\u00a8"
+    with pytest.raises(EvidenceError, match="identity"):
+        compare(tasks(), manifest(), comparator(), rows, blinding_key=BLIND_KEY)
+
+
+@pytest.mark.parametrize("field", ["wins", "ties", "losses", "by_language"])
+def test_access_gap_cannot_claim_outcome_evidence(field):
+    gap = compare(tasks(), manifest(), None, None, access_gap="No licensed access")
+    gap[field] = 0 if field != "by_language" else {}
+    assert not comparison_evidence_recorded(gap)
+
+
+def test_access_gap_cannot_hide_adjudication():
+    with pytest.raises(EvidenceError, match="adjudication"):
+        compare(tasks(), manifest(), None, None, [{"case_id": tasks()[0]["case_id"]}],
+                access_gap="No licensed access")
+
+
+def test_access_gap_must_not_contain_fabricated_case_results():
+    gap = compare(tasks(), manifest(), None, None, access_gap="No licensed access")
+    assert comparison_evidence_recorded(gap)
+    gap["case_results"] = []
+    assert not comparison_evidence_recorded(gap)
+
+
 def test_access_gap_must_not_contain_fabricated_uncertainty():
     gap = compare(tasks(), manifest(), None, None, access_gap="No licensed access")
     assert comparison_evidence_recorded(gap)
@@ -1131,7 +1260,7 @@ def test_blind_comparative_disagreement_requires_independent_adjudicator():
     assert not unresolved["complete"] and unresolved["remaining_disagreements"] == [cid]
     resolution = {"case_id": cid, "adjudicator_id": "D3", "position": "AB",
                   "preference": ("A" if position_map(cid, manifest()["corpus_sha256"], blinding_key=BLIND_KEY)["AB"][0] == "candidate" else "B"),
-                  "evidence_note": "Separate evaluation of source-grounded factual claims"}
+                  "evidence_note": "Separate evaluation of source-grounded factual claims", "rubric": blind_rubric()}
     accepted = compare(tasks(), manifest(), comparator(), judgments, [resolution], blinding_key=BLIND_KEY)
     assert accepted["complete"] and accepted["disagreements_adjudicated"] == 1
     assert accepted["wins"] == 40
