@@ -1178,17 +1178,29 @@ def test_comparison_cannot_prefer_unsupported_response():
 
 
 def test_comparison_preserves_private_case_rubrics_and_original_votes():
-    cases, rows = tasks(), blind_votes()
+    cases = tasks()
+    bundle = comparison_bundle(cases)
+    rows = blind_votes(cases, bundle)
     cid = cases[0]["case_id"]
     rows[0]["rubric"]["A"]["scores"]["language_quality"] = 1
     rows[0]["preference"] = "tie"
+    packet_row = next(row for row in bundle["packet"]
+                      if row["case_id"] == cid and row["position"] == "AB")
     adjudication = {"case_id": cid, "adjudicator_id": "D3", "position": "AB",
                     "preference": "tie", "evidence_note": "private adjudication",
-                    "rubric": blind_rubric()}
-    partial = compare_with_blind(cases, manifest(), comparator(), rows, blinding_key=BLIND_KEY)
+                    "rubric": blind_rubric(),
+                    "packet_sha256": bundle["receipt"]["packet_sha256"],
+                    "response_a_sha256": packet_row["response_a_sha256"],
+                    "response_b_sha256": packet_row["response_b_sha256"]}
+    partial = compare_with_blind(
+        cases, manifest(), comparator(), rows, blinding_key=BLIND_KEY, bundle=bundle,
+    )
     assert partial["case_results"][0]["outcome"] is None
     assert partial["case_results"][0]["adjudication"] is None
-    result = compare_with_blind(cases, manifest(), comparator(), rows, [adjudication], blinding_key=BLIND_KEY)
+    result = compare_with_blind(
+        cases, manifest(), comparator(), rows, [adjudication], blinding_key=BLIND_KEY,
+        bundle=bundle,
+    )
     case = next(item for item in result["case_results"] if item["case_id"] == cid)
     assert len(result["case_results"]) == 40
     assert len(case["judgments"]) == 4
