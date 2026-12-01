@@ -21,7 +21,7 @@
 
 | Level | Status | Exact revision / evidence |
 | --- | --- | --- |
-| Implemented | Yes, PR draft | Source commit `0a0dd2b25089947afcb7688f72e92562889591d5`; contract update `241b7cf4a23863e332393a3f93f8519f14ddd007` |
+| Implemented | Merged to main | PR #1008, merge commit `99b437721efe838e38bce7a8c09563eb6135c5be`; source commit `0a0dd2b25089947afcb7688f72e92562889591d5` |
 | Repository-verified | Targeted pass | [CI #46682542312](https://github.com/rumman52/Shuddho/actions/runs/46682542312): Day 2 603 passed / zero skips; Day 6 85 passed / zero skips |
 | Staging-verified | Not applicable / not performed | No hosted staging mutation or restore operation |
 | Production-qualified | No | No production operation or release claim |
@@ -29,6 +29,6 @@
 
 - **Test pass/fail/skip counts:** RED 5 failed / 598 passed on #46680834394. GREEN Day 2 603 passed / zero skipped and Day 6 85 passed / zero skipped on #46682542312. General Python job: 60 failed / 5,279 passed / 125 skipped / 6 warnings; all 60 failures are in `tests/test_ruke_pilot_eval.py` due `prepare_blind()` rejecting `competitor_identity`. Base-main run #46679306889 independently shows the same TypeError with 60 failed / 5,274 passed / 125 skipped.
 - **Exact-head CI links:** [#46682542312](https://github.com/rumman52/Shuddho/actions/runs/46682542312); targeted source evidence [#46680834394](https://github.com/rumman52/Shuddho/actions/runs/46680834394).
-- **Review findings and resolution:** No independent reviewer approval recorded; PR remains draft. Do not merge while the full CI/merge gate is red.
-- **Residual risks:** Full general suite baseline remains red; independent review pending; no hosted staging or production qualification. Expired objects remain governed by the existing retention/cleanup policy, which is outside this task.
-- **Next exact action:** Resolve the unrelated Ruke pilot evaluation baseline failure, rerun exact-head CI, obtain independent review, then reassess merge eligibility. Keep PR #1008 draft until all required checks and review gates pass.
+- **Review findings and resolution:** GitHub returned no review records for PR #1008. The PR was merged at `99b437721efe838e38bce7a8c09563eb6135c5be` without recorded independent review; treat this as source merge only, not release approval. Post-merge main CI #46682620500 failed governance, Day 8 PostgreSQL, Day 9 Coworker and general Python jobs; browser/frontend passed.
+- **Residual risks:** Full general suite and post-merge main CI remain red; independent review is absent; no hosted staging or production qualification. Expired objects remain governed by the existing retention/cleanup policy, which is outside this task.
+- **Next exact action:** Resolve the unrelated Ruke pilot evaluation baseline and post-merge main CI failures, obtain independent review of the merged source, and rerun main CI before any release qualification. PR #1008 is already merged; do not infer activation or production readiness.
