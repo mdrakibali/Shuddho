@@ -1241,10 +1241,12 @@ def prepare_blind(cases: list[dict], manifest: dict, candidate: list[dict], comp
 
 
 def immutable_sha256(value: object) -> str:
-    content = (json.dumps(value, ensure_ascii=False, sort_keys=True,
-                          indent=2, allow_nan=False) + "\n").encode("utf-8")
+    try:
+        content = (json.dumps(value, ensure_ascii=False, sort_keys=True,
+                              indent=2, allow_nan=False) + "\n").encode("utf-8")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise EvidenceError("artifact is not canonical JSON") from exc
     return hashlib.sha256(content).hexdigest()
-
 
 def blind_packet_matches_receipt(packet: object, receipt: object) -> bool:
     if (not isinstance(packet, list) or len(packet) != 80 or not isinstance(receipt, dict)
@@ -1253,8 +1255,12 @@ def blind_packet_matches_receipt(packet: object, receipt: object) -> bool:
             or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 1
             or any(not isinstance(receipt.get(field), str) or SHA.fullmatch(receipt[field]) is None
                    for field in ("manifest_sha256", "candidate_outputs_sha256",
-                                 "competitor_outputs_sha256", "packet_sha256"))
-            or immutable_sha256(packet) != receipt["packet_sha256"]):
+                                 "competitor_outputs_sha256", "packet_sha256"))):
+        return False
+    try:
+        if immutable_sha256(packet) != receipt["packet_sha256"]:
+            return False
+    except EvidenceError:
         return False
     bindings = receipt.get("case_bindings")
     if not isinstance(bindings, list) or len(bindings) != 40:
@@ -1286,7 +1292,8 @@ def blind_packet_matches_receipt(packet: object, receipt: object) -> bool:
         if (not isinstance(row, dict)
                 or set(row) != {"case_id", "position", "response_a", "response_b",
                                 "response_a_sha256", "response_b_sha256"}
-                or row.get("case_id") not in by_case or row.get("position") not in ("AB", "BA")
+                or not isinstance(row.get("case_id"), str) or row["case_id"] not in by_case
+                or row.get("position") not in ("AB", "BA")
                 or (row["case_id"], row["position"]) in seen
                 or not isinstance(row.get("response_a"), dict)
                 or not isinstance(row.get("response_b"), dict)):
@@ -1304,7 +1311,6 @@ def blind_packet_matches_receipt(packet: object, receipt: object) -> bool:
         seen.add((row["case_id"], row["position"]))
     return len(seen) == 80
 
-
 def _comparison_packet_bindings(
     receipt: object, cases: list[dict], manifest: dict, *, manifest_sha256: str,
     packet_receipt_sha256: str, candidate_output_hashes: dict,
@@ -1315,13 +1321,22 @@ def _comparison_packet_bindings(
             or set(receipt) != {"schema_version", "manifest_sha256", "candidate_outputs_sha256",
                                 "competitor_outputs_sha256", "packet_sha256", "case_bindings"}
             or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 1
+            or not isinstance(manifest_sha256, str) or SHA.fullmatch(manifest_sha256) is None
+            or not isinstance(candidate_outputs_sha256, str) or SHA.fullmatch(candidate_outputs_sha256) is None
+            or not isinstance(competitor_outputs_sha256, str) or SHA.fullmatch(competitor_outputs_sha256) is None
             or receipt.get("manifest_sha256") != manifest_sha256
             or receipt.get("candidate_outputs_sha256") != candidate_outputs_sha256
             or receipt.get("competitor_outputs_sha256") != competitor_outputs_sha256
             or not isinstance(packet_receipt_sha256, str) or SHA.fullmatch(packet_receipt_sha256) is None
-            or immutable_sha256(receipt) != packet_receipt_sha256
             or not isinstance(receipt.get("packet_sha256"), str) or SHA.fullmatch(receipt["packet_sha256"]) is None):
         raise EvidenceError("D-only blind packet receipt is missing or not bound to exact files")
+    try:
+        if immutable_sha256(receipt) != packet_receipt_sha256:
+            raise EvidenceError("D-only blind packet receipt digest differs from its exact file bytes")
+    except EvidenceError as exc:
+        if "exact file bytes" in str(exc):
+            raise
+        raise EvidenceError("D-only blind packet receipt is not canonical JSON") from exc
     ids = {case["case_id"] for case in cases}
     if (not isinstance(candidate_output_hashes, dict) or set(candidate_output_hashes) != ids
             or not isinstance(competitor_output_hashes, dict) or set(competitor_output_hashes) != ids
@@ -1336,7 +1351,8 @@ def _comparison_packet_bindings(
         if (not isinstance(row, dict)
                 or set(row) != {"case_id", "candidate_output_sha256",
                                 "competitor_output_sha256", "positions"}
-                or row.get("case_id") not in ids or row["case_id"] in indexed
+                or not isinstance(row.get("case_id"), str)
+                or row["case_id"] not in ids or row["case_id"] in indexed
                 or row.get("candidate_output_sha256") != candidate_output_hashes[row["case_id"]]
                 or row.get("competitor_output_sha256") != competitor_output_hashes[row["case_id"]]):
             raise EvidenceError("D-only packet receipt output hash differs from original JSONL")
@@ -1359,7 +1375,6 @@ def _comparison_packet_bindings(
     if set(indexed) != ids:
         raise EvidenceError("D-only packet receipt case partition differs from frozen holdout")
     return indexed
-
 
 def _comparison_vote_receipt(row: dict, role: str, identity: str, mapping: tuple,
                              packet_sha256: str, expected_position: dict) -> dict:
@@ -1414,6 +1429,11 @@ def _comparison_case_evidence_ok(
     expected_candidate_output_hashes: dict | None,
 ) -> bool:
     cases = value.get("case_results")
+    if (expected_candidate_output_hashes is not None
+            and (not isinstance(expected_candidate_output_hashes, dict)
+                 or any(not isinstance(digest, str) or SHA.fullmatch(digest) is None
+                        for digest in expected_candidate_output_hashes.values()))):
+        return False
     if (not isinstance(cases, list) or len(cases) != 40
             or type(value.get("reviewer_count")) is not int or value["reviewer_count"] != 2):
         return False
