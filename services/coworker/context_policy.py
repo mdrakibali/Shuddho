@@ -311,7 +311,7 @@ def _explicit_axis_directives(
 # not infer an output requirement from the language of a fact, its source,
 # or an unrelated topic that merely mentions a language.
 _OUTPUT_LANGUAGE_KEYS = frozenset({
-    "language", "preferred_language", "output_language", "writing_language",
+    "preferred_language", "output_language", "writing_language",
     "report_language", "response_language", "release_language",
 })
 _OUTPUT_LANGUAGE_VALUE = re.compile(
