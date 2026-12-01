@@ -148,13 +148,50 @@ def measure_task_context(db) -> dict:
             "measurements": measurements}
 
 
-def collect(url: str, *, application_workload: bool = False) -> dict:
+def measure_conversation_workload(db) -> dict:
+    """Measure message pagination and bounded reply history on one active conversation."""
+    result = {"query_id": "conversation_message_reads_v1", "repeat_count": 0}
+    sample = db.execute(
+        "SELECT owner_id, id, message_sequence FROM shuddho_coworker.cw_conversations "
+        "WHERE deleted IS FALSE AND message_sequence > 0 ORDER BY id LIMIT 1"
+    ).fetchone()
+    if sample is None:
+        return {**result, "status": "unavailable_no_conversation_context"}
+    owner, conversation, sequence = sample
+    if type(sequence) is not int or sequence <= 0:
+        raise ValueError("Invalid conversation sequence")
+    prefix = (
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * "
+        "FROM shuddho_coworker.cw_conversation_messages "
+        "WHERE owner_id = %s AND conversation_id = %s AND "
+    )
+    page = prefix + "sequence > %s ORDER BY sequence ASC LIMIT %s"
+    history = prefix + "sequence <= %s ORDER BY sequence DESC LIMIT 13"
+    cases = {}
+    for name, statement, tail, maximum in (
+        ("first_page", page, (0, 100), 100),
+        ("late_page", page, (max(0, sequence - 10), 20), 10),
+        ("exhausted_page", page, (sequence, 100), 0),
+        ("reply_history", history, (sequence,), 13),
+    ):
+        measurements = [summarize_plan(db.execute(statement, (owner, conversation, *tail)).fetchone()[0])
+                        for _ in range(3)]
+        counts = [row["actual_rows"] for row in measurements]
+        if any(count != int(count) or count > maximum for count in counts) or len(set(counts)) != 1:
+            raise ValueError("Inconsistent or impossible conversation workload row counts")
+        cases[name] = {"repeat_count": len(measurements), "measurements": measurements}
+    return {**result, "status": "measured", "repeat_count": sum(c["repeat_count"] for c in cases.values()),
+            "cases": cases}
+
+
+def collect(url: str, *, application_workload: bool = False, conversation_workload: bool = False) -> dict:
     params = connection_parameters(url)  # Reject unsafe endpoints before importing or connecting.
     import psycopg
     from psycopg import sql
 
     findings = []
     workload = None
+    conversation_report = None
     with psycopg.connect(**params) as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         version = db.execute("SHOW server_version_num").fetchone()[0]
@@ -215,6 +252,15 @@ def collect(url: str, *, application_workload: bool = False) -> dict:
                 workload = {**unavailable, "status": "unavailable_query_error", "sqlstate": exc.sqlstate}
             except ValueError:
                 workload = {**unavailable, "status": "unavailable_invalid_plan"}
+        if conversation_workload:
+            unavailable = {"query_id": "conversation_message_reads_v1", "repeat_count": 0}
+            try:
+                with db.transaction():
+                    conversation_report = measure_conversation_workload(db)
+            except psycopg.Error as exc:
+                conversation_report = {**unavailable, "status": "unavailable_query_error", "sqlstate": exc.sqlstate}
+            except ValueError:
+                conversation_report = {**unavailable, "status": "unavailable_invalid_plan"}
     report = {
         "schema_version": 1,
         "advisor_snapshot_utc": "2026-11-27T19:54:21Z",
@@ -228,6 +274,8 @@ def collect(url: str, *, application_workload: bool = False) -> dict:
     }
     if application_workload:
         report["task_context_workload"] = workload
+    if conversation_workload:
+        report["conversation_workload"] = conversation_report
     return report
 
 
@@ -236,10 +284,13 @@ def main() -> int:
     parser.add_argument("--disposable-confirmed", action="store_true", required=True)
     parser.add_argument("--application-workload", action="store_true",
                         help="Also measure the owner-scoped prior-task query three times")
+    parser.add_argument("--conversation-workload", action="store_true",
+                        help="Measure conversation pagination and bounded reply history")
     args = parser.parse_args()
     try:
         result = collect(os.environ.get("SHUDDHO_TEST_POSTGRES_URL", ""),
-                         application_workload=args.application_workload)
+                         application_workload=args.application_workload,
+                         conversation_workload=args.conversation_workload)
     except Exception:
         # Never echo a connection URL, database error, or bound key.
         print("FK plan collection failed; inspect the disposable test environment.", file=sys.stderr)
@@ -248,6 +299,8 @@ def main() -> int:
     complete = result["measured_count"] == result["finding_count"]
     if args.application_workload:
         complete = complete and result["task_context_workload"]["status"] == "measured"
+    if args.conversation_workload:
+        complete = complete and result["conversation_workload"]["status"] == "measured"
     return 0 if complete else 2
 
 
