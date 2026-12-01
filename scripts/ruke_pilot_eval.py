@@ -1082,12 +1082,30 @@ def day10_holdout_receipt(manifest: dict, scores: dict, custody: dict, *,
 
 def comparison_evidence_recorded(value: object) -> bool:
     """A reproducible comparison or explicitly unavailable competitor access is reportable."""
-    return (isinstance(value, dict) and (
-        value.get("complete") is True
-        or (value.get("gap_reason") == "competitor_access_unavailable"
-            and isinstance(value.get("comparison_gap"), str)
-            and bool(value["comparison_gap"].strip()))
-    ))
+    if not isinstance(value, dict):
+        return False
+    if value.get("complete") is False:
+        return (value.get("gap_reason") == "competitor_access_unavailable"
+                and isinstance(value.get("comparison_gap"), str)
+                and bool(value["comparison_gap"].strip()))
+    if value.get("complete") is not True:
+        return False
+    # A completed report must account for all twenty cases in each language.
+    # Booleans, floats, negative counts and unresolved cases are not outcomes.
+    fields = ("wins", "ties", "losses")
+    by_language = value.get("by_language")
+    if not isinstance(by_language, dict) or set(by_language) != {"bn", "en"}:
+        return False
+    for counts in by_language.values():
+        if (not isinstance(counts, dict) or set(counts) != {*fields, "unresolved"}
+                or any(type(counts[field]) is not int or counts[field] < 0
+                       for field in (*fields, "unresolved"))
+                or counts["unresolved"] != 0
+                or sum(counts[field] for field in fields) != 20):
+            return False
+    return all(type(value.get(field)) is int
+               and value[field] == sum(counts[field] for counts in by_language.values())
+               for field in fields)
 
 def read_blinding_key(path: Path) -> bytes:
     """External secret custody, separate from reviewer packets and the repo."""
@@ -1137,7 +1155,14 @@ def compare(cases: list[dict], manifest: dict, competitor: dict | None, rows: li
         raise EvidenceError("competitor comparison is not bound to frozen candidate manifest")
     if len(rows) != 160:
         raise EvidenceError("two reviewers and both swapped positions required for 40 tasks")
-    ids = {c["case_id"] for c in cases}
+    if (len(cases) != 40
+            or any(not isinstance(c, dict) or not isinstance(c.get("case_id"), str)
+                   or c.get("language") not in ("bn", "en") for c in cases)):
+        raise EvidenceError("invalid comparison language partition")
+    language_by_case = {c["case_id"]: c["language"] for c in cases}
+    if Counter(language_by_case.values()) != {"bn": 20, "en": 20}:
+        raise EvidenceError("invalid comparison language partition")
+    ids = set(language_by_case)
     judgments = defaultdict(dict)
     for r in rows:
         cid, reviewer, order = r.get("case_id"), reviewer_identity(r.get("reviewer_id")), r.get("position")
@@ -1152,7 +1177,7 @@ def compare(cases: list[dict], manifest: dict, competitor: dict | None, rows: li
     reviewers = {key[0] for v in judgments.values() for key in v}
     if len(reviewers) != 2 or any(set(items) != {(reviewer, order) for reviewer in reviewers for order in ("AB", "BA")} for items in judgments.values()):
         raise EvidenceError("balanced blind positioning/reviewers incomplete")
-    votes = Counter()
+    outcomes = {}
     inconsistent = []
     for cid, values in judgments.items():
         mapping = position_map(cid, manifest["corpus_sha256"], blinding_key=blinding_key)
@@ -1164,7 +1189,7 @@ def compare(cases: list[dict], manifest: dict, competitor: dict | None, rows: li
         if len(set(choices)) != 1:
             inconsistent.append(cid)
         else:
-            votes[choices[0]] += 1
+            outcomes[cid] = choices[0]
     contested = set(inconsistent)
     adjudications = [] if adjudications is None else adjudications
     resolutions = _unique_rows(adjudications, "case_id", contested, len(adjudications))
@@ -1177,13 +1202,22 @@ def compare(cases: list[dict], manifest: dict, competitor: dict | None, rows: li
             raise EvidenceError("blind comparative adjudication needs an independent third reviewer and source rationale")
         mapped = position_map(cid, manifest["corpus_sha256"], blinding_key=blinding_key)[row["position"]]
         label = "tie" if row["preference"] == "tie" else mapped[0 if row["preference"] == "A" else 1]
-        votes[label] += 1
+        outcomes[cid] = label
     remaining = sorted(contested - set(resolutions))
+    votes = Counter(outcomes.values())
+    by_language = {
+        lang: {"wins": 0, "ties": 0, "losses": 0, "unresolved": 0}
+        for lang in ("bn", "en")
+    }
+    outcome_field = {"candidate": "wins", "tie": "ties", "competitor": "losses"}
+    for cid, lang in language_by_case.items():
+        by_language[lang][outcome_field.get(outcomes.get(cid), "unresolved")] += 1
     return {"complete": len(remaining) == 0, "reviewer_count": len(reviewers),
             "position_swap_inconsistent_cases": sorted(inconsistent),
             "disagreements_adjudicated": len(resolutions),
             "remaining_disagreements": remaining,
             "wins": votes["candidate"], "ties": votes["tie"], "losses": votes["competitor"],
+            "by_language": by_language,
             "blinding_key_sha256": hashlib.sha256(blinding_key).hexdigest(),
             "candidate_product_version": manifest["candidate_product_version"],
             "competitor_product_version": competitor["product_version"],
