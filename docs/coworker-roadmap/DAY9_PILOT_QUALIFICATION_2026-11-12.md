@@ -112,7 +112,7 @@ uv run --extra coworker python -m scripts.ruke_pilot_eval prepare-blind \
   --candidate /secure/d/day9/candidate-outputs.jsonl \
   --competitor-outputs /secure/d/day9/competitor-outputs.jsonl \
   --blinding-key /secure/d/day9/blind.key \
-  --report /secure/d/day9/first-blind-packet.json
+  --report /secure/d/day9/first-blind-packet.json \
   --packet-receipt /secure/d/day9/first-blind-packet.receipt.json
 ```
 
@@ -201,7 +201,7 @@ uv run --extra coworker python -m scripts.ruke_pilot_eval prepare-blind \
   --competitor-outputs /secure/d/day9/competitor-outputs.jsonl \
   --blinding-key /secure/d/day9/blind.key \
   --evidence /secure/d/day9/custody-and-generation-evidence.json \
-  --report /secure/d/day9/blind-review-packet.json
+  --report /secure/d/day9/blind-review-packet.json \
   --packet-receipt /secure/d/day9/blind-review-packet.receipt.json
 
 # Evaluate after the independent reviewers and all 20 operated receipts are complete.
