@@ -63,8 +63,8 @@
 
 - [x] **Step 1: Seed** two synthetic project-resource links and eligible, exhausted and future-leased deliveries for each of two synthetic owners, with matching notification, workspace and browser subscription rows.
 - [x] **Step 2: Analyze the affected tables** and request the new opt-in collector workload.
-- [ ] **Step 3: Assert** project-link row count 1 and pending-candidate row count 2, each repeated three times; assert no synthetic identifiers or notification/subscription values leak.
-- [ ] **Step 4: Run the disposable PostgreSQL integration test** on the exact PR head.
+- [x] **Step 3: Assert** project-link row count 1 and pending-candidate row count 2, each repeated three times; assert no synthetic identifiers or notification/subscription values leak. Exact PG18 artifact confirms all six row-count assertions and redaction pass.
+- [x] **Step 4: Run the disposable PostgreSQL integration test** on the exact PR head — PostgreSQL 18.7/schema-0073 step passed in workflow run 46686558806.
 
 ### Task 4: Record the evidence contract and checkpoint
 
@@ -73,5 +73,5 @@
 - Modify: `docs/coworker-roadmap/PROGRESS.md`
 
 - [x] **Step 1:** Record the measured SQL scope, red/green evidence, first integration status and explicit lock/hydration limitations.
-- [ ] **Step 2:** Run `py_compile`, the focused unit tests, the full repository CI on the exact PR head and review-thread checks.
-- [ ] **Step 3:** Keep the PR draft and report SOURCE_ONLY / NO-GO unless independent review, representative disposable-PG17 evidence and existing WP05 external gates are satisfied.
+- [x] **Step 2:** Run `py_compile`, focused tests, full exact-head CI and review-thread checks. Extracted harness 12/12 and py_compile passed; exact CI: 5,291 passed, 60 failed, 125 skipped, with the 60 failures in unchanged base-branch `tests/test_ruke_pilot_eval.py` (`prepare_blind` unexpected `competitor_identity`); coworker source-preflight has the same unrelated failure. Review threads: 0.
+- [x] **Step 3:** Keep the PR draft and report SOURCE_ONLY / NO-GO; independent review, representative disposable-PG17 evidence and existing WP05 external gates remain outstanding.
