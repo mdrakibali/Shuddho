@@ -38,8 +38,8 @@
 - Expected opt-in collector argument and CLI flag: `project_push_workload: bool = False`, `--project-push-workload`
 - Expected report key: `project_push_workload`
 
-- [ ] **Step 1: Write failing tests** for exact project-resource SQL, pending-delivery joins/predicates/order/limit, bound parameters, three repetitions per case, redaction, missing contexts, invalid row counts and required CLI status.
-- [ ] **Step 2: Run the focused tests** and confirm failure is due to the missing workload function/flag, not a fixture or import error.
+- [x] **Step 1: Write failing tests** for exact project-resource SQL, pending-delivery joins/predicates/order/limit, bound parameters, three repetitions per case, redaction, missing contexts, invalid row counts and required CLI status.
+- [x] **Step 2: Verify RED** with an isolated harness: 2 failures, both expected (missing workload function; argparse rejects the new opt-in flag), exit 1. Exact repository tests remain pending exact-head CI.
 
 ### Task 2: Implement the read-only workload collector
 
