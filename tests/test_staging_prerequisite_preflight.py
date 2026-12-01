@@ -277,3 +277,88 @@ def test_preflight_rejects_region_outside_approved_staging_project(region):
     env["AWS_DEFAULT_REGION"] = region
     with pytest.raises(preflight.PreflightFailure, match="AWS_DEFAULT_REGION"):
         preflight.validate(env)
+
+
+def hosted_env() -> dict[str, str]:
+    env = valid_env()
+    for name in ("RENDER_API_KEY", "SHUDDHO_STAGING_S3_ACCESS_KEY_ID",
+                 "SHUDDHO_STAGING_S3_SECRET_ACCESS_KEY"):
+        del env[name]
+    env.update(AWS_ACCESS_KEY_ID="synthetic-hosted-access",
+               AWS_SECRET_ACCESS_KEY="synthetic-hosted-secret")
+    return env
+
+
+def test_hosted_preflight_accepts_runtime_credentials_without_operator_secrets():
+    result = preflight.validate(hosted_env(), credential_scope="hosted")
+    assert result["status"] == "passed"
+    assert result["credential_scope"] == "hosted"
+    assert result["checks"]["AWS_ACCESS_KEY_ID"] == "present"
+    assert result["checks"]["AWS_SECRET_ACCESS_KEY"] == "present"
+    assert "RENDER_API_KEY" not in result["checks"]
+    assert "synthetic-hosted" not in str(result)
+
+
+@pytest.mark.parametrize("name", ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"])
+def test_hosted_preflight_requires_actual_runtime_pair_not_actions_aliases(name):
+    env = valid_env()
+    env.update(AWS_ACCESS_KEY_ID="synthetic-hosted-access",
+               AWS_SECRET_ACCESS_KEY="synthetic-hosted-secret")
+    env[name] = ""
+    with pytest.raises(preflight.PreflightFailure, match=name):
+        preflight.validate(env, credential_scope="hosted")
+
+
+@pytest.mark.parametrize("name", ["AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN"])
+def test_hosted_preflight_rejects_unreviewed_session_token_mode(name):
+    env = hosted_env()
+    env[name] = "synthetic-unreviewed-token"
+    with pytest.raises(preflight.PreflightFailure, match=name) as error:
+        preflight.validate(env, credential_scope="hosted")
+    assert env[name] not in str(error.value)
+
+
+def test_actions_preflight_does_not_certify_hosted_credentials():
+    result = preflight.validate(valid_env())
+    assert result["credential_scope"] == "actions"
+    assert "AWS_ACCESS_KEY_ID" not in result["checks"]
+
+
+def test_hosted_preflight_preserves_exact_storage_and_temporal_contract():
+    env = hosted_env()
+    env["AWS_DEFAULT_REGION"] = "us-east-1"
+    with pytest.raises(preflight.PreflightFailure, match="AWS_DEFAULT_REGION"):
+        preflight.validate(env, credential_scope="hosted")
+    env = hosted_env()
+    env["SHUDDHO_TEMPORAL_TASK_QUEUE"] = "unapproved-queue"
+    with pytest.raises(preflight.PreflightFailure, match="SHUDDHO_TEMPORAL_TASK_QUEUE"):
+        preflight.validate(env, credential_scope="hosted")
+
+
+def test_preflight_rejects_unknown_credential_scope():
+    with pytest.raises(preflight.PreflightFailure, match="credential scope"):
+        preflight.validate(valid_env(), credential_scope="other")
+
+
+def test_hosted_preflight_cli_receipt_contains_presence_only(monkeypatch, tmp_path, capsys):
+    import json
+    import sys
+
+    env = hosted_env()
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    for name in ("RENDER_API_KEY", "SHUDDHO_STAGING_S3_ACCESS_KEY_ID",
+                 "SHUDDHO_STAGING_S3_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+                 "AWS_SECURITY_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    receipt = tmp_path / "preflight.json"
+    monkeypatch.setattr(sys, "argv", [
+        "preflight", "--credential-scope", "hosted", "--output", str(receipt),
+    ])
+    preflight.main()
+    payload = json.loads(receipt.read_text())
+    assert payload["credential_scope"] == "hosted"
+    assert payload["status"] == "passed"
+    assert json.loads(capsys.readouterr().out) == payload
+    assert "synthetic-hosted" not in receipt.read_text()
+    assert "fixture-secret" not in receipt.read_text()
