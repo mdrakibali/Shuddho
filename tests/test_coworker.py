@@ -3984,3 +3984,105 @@ def test_uploaded_source_content_is_owner_scoped_and_integrity_checked(signed_cl
     invalid = client.get(path, headers=owner_headers)
     assert invalid.status_code == 503
     assert invalid.json()["error"]["code"] == "document_invalid"
+
+
+def test_expired_uploaded_source_cannot_be_downloaded_or_admitted(signed_client, container):
+    from services.coworker.models import DocumentVersion
+
+    client, headers = signed_client
+    raw = b"Task D synthetic source expires before admission."
+    uploaded = client.post(
+        "/api/v1/documents",
+        headers=headers(),
+        json={"filename": "expiring-source.txt", "byte_size": len(raw),
+              "sha256": hashlib.sha256(raw).hexdigest()},
+    ).json()
+    route = f'/api/v1/documents/{uploaded["id"]}'
+    assert client.put(route + "/content", headers=headers(), content=raw).status_code == 200
+    with container.repository.sessions.begin() as db:
+        db.get(DocumentVersion, uploaded["version_id"]).expires_at = utcnow() - timedelta(seconds=1)
+
+    response = client.get(route + "/content", headers=headers())
+    assert response.status_code == 410
+    assert response.json()["error"]["code"] == "upload_expired"
+    with pytest.raises(CoworkerError) as rejected:
+        new_task(container, document_ids=[uploaded["id"]])
+    assert rejected.value.code == "source_expired"
+
+
+def test_worker_rejects_source_expiry_after_task_admission(signed_client, container):
+    from services.coworker.models import DocumentVersion
+
+    client, headers = signed_client
+    raw = b"Task D synthetic source expires while queued."
+    uploaded = client.post(
+        "/api/v1/documents",
+        headers=headers(),
+        json={"filename": "queued-source.txt", "byte_size": len(raw),
+              "sha256": hashlib.sha256(raw).hexdigest()},
+    ).json()
+    route = f'/api/v1/documents/{uploaded["id"]}'
+    assert client.put(route + "/content", headers=headers(), content=raw).status_code == 200
+    task = new_task(container, document_ids=[uploaded["id"]])
+    with container.repository.sessions.begin() as db:
+        db.get(DocumentVersion, uploaded["version_id"]).expires_at = utcnow() - timedelta(seconds=1)
+
+    with pytest.raises(CoworkerError) as rejected:
+        container.repository.worker_task(task["id"])
+    assert rejected.value.code == "source_expired"
+
+
+@pytest.mark.parametrize(
+    ("invalidation", "expected_code"),
+    [("expiry", "source_expired"), ("revocation", "not_found"), ("deletion", "not_found")],
+)
+def test_completion_revalidates_pinned_source_after_worker_snapshot(
+    signed_client, container, monkeypatch, invalidation, expected_code,
+):
+    from services.coworker.models import Document, DocumentVersion
+
+    client, headers = signed_client
+    raw = b"Task D synthetic source invalidated before finalization."
+    uploaded = client.post(
+        "/api/v1/documents",
+        headers=headers(),
+        json={"filename": "finalization-source.txt", "byte_size": len(raw),
+              "sha256": hashlib.sha256(raw).hexdigest()},
+    ).json()
+    route = f'/api/v1/documents/{uploaded["id"]}'
+    assert client.put(route + "/content", headers=headers(), content=raw).status_code == 200
+    task = new_task(container, document_ids=[uploaded["id"]])
+    with container.repository.sessions.begin() as db:
+        db.get(Task, task["id"]).state = "running"
+
+    original_worker_task = container.repository.worker_task
+    invalidated = False
+
+    def worker_task_then_invalidate(task_id, check_live=True):
+        nonlocal invalidated
+        snapshot = original_worker_task(task_id, check_live)
+        if task_id == task["id"] and check_live is False and not invalidated:
+            with container.repository.sessions.begin() as db:
+                version = db.get(DocumentVersion, uploaded["version_id"])
+                if invalidation == "expiry":
+                    version.expires_at = utcnow() - timedelta(seconds=1)
+                elif invalidation == "revocation":
+                    version.state = "revoked"
+                else:
+                    db.get(Document, uploaded["id"]).deleted = True
+            invalidated = True
+        return snapshot
+
+    monkeypatch.setattr(container.repository, "worker_task", worker_task_then_invalidate)
+    artifact = {
+        "filename": "report.txt", "content_type": "text/plain",
+        "object_key": "synthetic/task-d/report.txt", "sha256": "a" * 64,
+        "byte_size": 4,
+    }
+    with pytest.raises(CoworkerError) as rejected:
+        container.repository.complete(task["id"], [artifact])
+    assert rejected.value.code == expected_code
+
+    with container.repository.sessions() as db:
+        assert db.get(Task, task["id"]).state == "running"
+        assert db.scalars(select(Artifact).where(Artifact.task_id == task["id"])).all() == []
