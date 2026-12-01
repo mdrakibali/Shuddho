@@ -308,6 +308,7 @@ def comparison_bundle(cases=None, frozen=None):
     return {
         "packet": packet, "receipt": receipt,
         "receipt_sha256": _immutable_digest_for_test(receipt),
+        "candidate": candidate, "competitor_outputs": competitor_outputs,
         "candidate_output_hashes": candidate_hashes,
         "competitor_output_hashes": competitor_hashes,
         "candidate_outputs_sha256": "b" * 64,
