@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import uuid
 
+from scripts.staging_prerequisite_preflight import EXPECTED_BUCKET, EXPECTED_REGION, EXPECTED_S3_ENDPOINT
 from scripts.staging_release_evidence import StagingReleaseEvidenceError, write_private_json
 from services.coworker.storage import S3ObjectStore, make_storage, validate_key
 
@@ -454,8 +455,16 @@ def main(argv: list[str] | None = None) -> int:
         settings = Settings.from_env()
         if settings.environment != "staging" or settings.storage_backend != "s3":
             raise ObjectArchiveError("Private object archive/restore requires a reviewed staging S3 environment.")
-        if args.command == "archive" and settings.storage_bucket != "shuddho-coworker-staging":
-            raise ObjectArchiveError("Only the named private staging bucket can be archived.")
+        if args.command == "archive":
+            if settings.storage_bucket != EXPECTED_BUCKET:
+                raise ObjectArchiveError("Only the named private staging bucket can be archived.")
+            # Match the reviewed source preflight before any credentialed S3 client.
+            # Restore targets are separately authorized and may use a different configuration.
+            if (settings.storage_endpoint != EXPECTED_S3_ENDPOINT
+                    or settings.storage_region != EXPECTED_REGION):
+                raise ObjectArchiveError(
+                    "Archive requires the approved Supabase staging S3 endpoint and region."
+                )
         from urllib.parse import urlparse
         endpoint = urlparse(settings.storage_endpoint or "")
         if endpoint.scheme != "https" or not endpoint.hostname:
