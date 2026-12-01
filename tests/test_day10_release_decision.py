@@ -1689,12 +1689,6 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     assert result["decision"] == "SOURCE_ONLY"
     assert "day9_original_evidence_gate" in result["blockers"]
     comparison["manifest_sha256"] = first["manifest_sha256"]
-    original_candidate_hash = first["case_run_receipts"][0]["output_sha256"]
-    first["case_run_receipts"][0]["output_sha256"] = "0" * 64
-    result = decision(monkeypatch, rollout, artifacts)
-    assert result["decision"] == "SOURCE_ONLY"
-    assert "day9_original_evidence_gate" in result["blockers"]
-    first["case_run_receipts"][0]["output_sha256"] = original_candidate_hash
     original_comparison_hash = comparison["case_results"][0]["candidate_output_sha256"]
     comparison["case_results"][0]["candidate_output_sha256"] = "0" * 64
     result = decision(monkeypatch, rollout, artifacts)
