@@ -290,7 +290,7 @@ def test_conversation_workload_rejects_invalid_sequence(sequence):
 @pytest.mark.parametrize("status,expected", [("measured", 0), ("unavailable_no_conversation_context", 2),
                                              ("unavailable_query_error", 2), ("unavailable_invalid_plan", 2)])
 def test_cli_requires_requested_conversation_workload(monkeypatch, capsys, status, expected):
-    def collect_stub(url, *, application_workload=False, conversation_workload=False):
+    def collect_stub(url, *, application_workload=False, conversation_workload=False, project_push_workload=False):
         assert url == "synthetic-test-url"
         assert application_workload is False
         assert conversation_workload is True
