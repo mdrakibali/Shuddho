@@ -118,6 +118,7 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
                             message="Synthetic push body marker", state="delivered",
                             visible_at=now, expires_at=now + timedelta(days=1), read_at=None, created_at=now,
                         ))
+                        db.flush()  # Persist the notification parent before its delivery FK.
                         db.add(BrowserPushDelivery(
                             id=delivery_id, owner_id=owner, notification_id=notification_id,
                             subscription_id=subscription_id, state="pending", lease_until=lease_until,
