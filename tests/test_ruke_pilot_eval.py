@@ -1072,6 +1072,26 @@ def test_completed_comparison_rejects_missing_or_forged_uncertainty(change):
     assert not comparison_evidence_recorded(result)
 
 
+def test_comparison_uncertainty_distinguishes_asymmetric_language_results():
+    cases = tasks()
+    english = {case["case_id"] for case in cases if case["language"] == "en"}
+    rows = blind_votes(cases)
+    for row in rows:
+        if row["case_id"] in english:
+            row["preference"] = "B" if row["preference"] == "A" else "A"
+    result = compare(cases, manifest(), comparator(), rows, blinding_key=BLIND_KEY)
+    assert result["uncertainty"] == {
+        "method": "wilson_95_candidate_win_fraction_bps",
+        "overall": {"n": 40, "lower_bps": 3519, "upper_bps": 6481},
+        "bn": {"n": 20, "lower_bps": 8388, "upper_bps": 10000},
+        "en": {"n": 20, "lower_bps": 0, "upper_bps": 1612},
+    }
+    assert comparison_evidence_recorded(result)
+    # JSON booleans compare equal to 0 in Python, but are not integer bounds.
+    result["uncertainty"]["en"]["lower_bps"] = False
+    assert not comparison_evidence_recorded(result)
+
+
 def test_access_gap_must_not_contain_fabricated_uncertainty():
     gap = compare(tasks(), manifest(), None, None, access_gap="No licensed access")
     assert comparison_evidence_recorded(gap)
