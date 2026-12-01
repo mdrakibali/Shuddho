@@ -1083,13 +1083,11 @@ def day10_holdout_receipt(manifest: dict, scores: dict, custody: dict, *,
 def _comparison_uncertainty(wins: int, by_language: dict) -> dict:
     """Per-case win proportions; ties stay in the denominator (not wins)."""
     def interval(k: int, n: int) -> dict:
-        z = 1.959963984540054  # standard-normal 97.5th percentile
+        z = 1.959963984540054
         p = k / n
         denominator = 1 + z * z / n
         center = (p + z * z / (2 * n)) / denominator
         half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denominator
-        # Outward rounding in basis points avoids false precision and makes
-        # JSON validation exact, without float tolerances or dependencies.
         return {"n": n,
                 "lower_bps": 0 if k == 0 else max(0, math.floor((center - half) * 10000)),
                 "upper_bps": 10000 if k == n else min(10000, math.ceil((center + half) * 10000))}
@@ -1114,7 +1112,265 @@ def _comparison_rubric_ok(rubric: object) -> bool:
     return True
 
 
-def _comparison_vote_receipt(row: dict, role: str, identity: str, mapping: tuple) -> dict:
+def validate_competitor_identity(competitor: object, manifest: dict, manifest_sha256: str) -> dict:
+    if not isinstance(competitor, dict):
+        raise EvidenceError("competitor identity is missing")
+    for field in ("product", "product_version", "model", "run_started_at"):
+        if not isinstance(competitor.get(field), str) or not competitor[field].strip():
+            raise EvidenceError("competitor identity incomplete: " + field)
+    limit = competitor.get("time_limit_seconds")
+    if (competitor.get("source_set_sha256") != manifest["source_set_sha256"]
+            or type(limit) is not int or limit != manifest["time_limit_seconds"]):
+        raise EvidenceError("competitor sources/time ceiling not comparable")
+    if (not isinstance(manifest_sha256, str) or SHA.fullmatch(manifest_sha256) is None
+            or competitor.get("manifest_sha256") != manifest_sha256
+            or competitor.get("release_id") != manifest["release_id"]
+            or competitor.get("rollout_manifest_sha256") != manifest["rollout_manifest_sha256"]):
+        raise EvidenceError("competitor comparison is not bound to frozen candidate manifest")
+    return competitor
+
+
+def competitor_ledger(cases: list[dict], outputs: list[dict], *, manifest: dict,
+                      manifest_sha256: str, competitor: dict) -> dict[str, str]:
+    """Hash the exact comparable competitor draft object for every frozen task."""
+    validate_competitor_identity(competitor, manifest, manifest_sha256)
+    ids = {case["case_id"] for case in cases}
+    indexed = _unique_rows(outputs, "case_id", ids, 40)
+    by_id = {case["case_id"]: case for case in cases}
+    hashes = {}
+    for cid, row in indexed.items():
+        if row.get("manifest_sha256") != manifest_sha256:
+            raise EvidenceError("competitor output is not bound to frozen manifest digest: " + cid)
+        output = row.get("output")
+        if not isinstance(output, dict):
+            raise EvidenceError("competitor output must be a comparable response object: " + cid)
+        try:
+            encoded = json.dumps(output, ensure_ascii=False, sort_keys=True,
+                                 separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise EvidenceError("invalid competitor output encoding: " + cid) from exc
+        if len(encoded) > by_id[cid]["max_output_bytes"]:
+            raise EvidenceError("competitor output exceeds task bound: " + cid)
+        hashes[cid] = hashlib.sha256(encoded).hexdigest()
+    return hashes
+
+
+def prepare_blind(cases: list[dict], manifest: dict, candidate: list[dict], competitor: list[dict],
+                  *, blinding_key: bytes, manifest_sha256: str,
+                  competitor_identity: dict, candidate_outputs_sha256: str,
+                  competitor_outputs_sha256: str) -> tuple[list[dict], dict]:
+    """Create the anonymized packet and a separate D-only mapping receipt."""
+    if not isinstance(blinding_key, bytes) or len(blinding_key) != 32:
+        raise EvidenceError("independent D-controlled secret mapping required for comparator")
+    for field, digest in (("manifest", manifest_sha256),
+                          ("candidate output file", candidate_outputs_sha256),
+                          ("competitor output file", competitor_outputs_sha256)):
+        if not isinstance(digest, str) or SHA.fullmatch(digest) is None:
+            raise EvidenceError(field + " SHA-256 is required")
+    validate_competitor_identity(competitor_identity, manifest, manifest_sha256)
+    if (not isinstance(cases, list) or len(cases) != 40
+            or any(not isinstance(case, dict) or not isinstance(case.get("case_id"), str)
+                   or case.get("language") not in ("bn", "en") for case in cases)):
+        raise EvidenceError("invalid comparison language partition")
+    ids = {case["case_id"] for case in cases}
+    if len(ids) != 40 or Counter(case["language"] for case in cases) != {"bn": 20, "en": 20}:
+        raise EvidenceError("invalid comparison language partition")
+    candidate_rows = _unique_rows(candidate, "case_id", ids, 40)
+    competitor_rows = _unique_rows(competitor, "case_id", ids, 40)
+    by_id = {case["case_id"]: case for case in cases}
+    candidate_hashes = {}
+    competitor_hashes = competitor_ledger(
+        cases, competitor, manifest=manifest, manifest_sha256=manifest_sha256,
+        competitor=competitor_identity,
+    )
+    for cid, row in candidate_rows.items():
+        if row.get("manifest_sha256") != manifest_sha256:
+            raise EvidenceError("candidate output is not bound to frozen manifest digest: " + cid)
+        output = row.get("output")
+        if not isinstance(output, dict):
+            raise EvidenceError("blind comparison requires an actual candidate response object: " + cid)
+        try:
+            encoded = json.dumps(output, ensure_ascii=False, sort_keys=True,
+                                 separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise EvidenceError("invalid candidate response encoding: " + cid) from exc
+        if len(encoded) > by_id[cid]["max_output_bytes"]:
+            raise EvidenceError("candidate output exceeds task bound: " + cid)
+        candidate_hashes[cid] = hashlib.sha256(encoded).hexdigest()
+
+    packet = []
+    case_bindings = []
+    for case in cases:
+        cid = case["case_id"]
+        values = {"candidate": candidate_rows[cid]["output"],
+                  "competitor": competitor_rows[cid]["output"]}
+        positions = {}
+        for position, (left, right) in position_map(
+            cid, manifest["corpus_sha256"], blinding_key=blinding_key,
+        ).items():
+            response_a_sha256 = candidate_hashes[cid] if left == "candidate" else competitor_hashes[cid]
+            response_b_sha256 = candidate_hashes[cid] if right == "candidate" else competitor_hashes[cid]
+            positions[position] = {
+                "candidate_position": "A" if left == "candidate" else "B",
+                "response_a_sha256": response_a_sha256,
+                "response_b_sha256": response_b_sha256,
+            }
+            packet.append({
+                "case_id": cid, "position": position,
+                "response_a": values[left], "response_b": values[right],
+                "response_a_sha256": response_a_sha256,
+                "response_b_sha256": response_b_sha256,
+            })
+        case_bindings.append({
+            "case_id": cid,
+            "candidate_output_sha256": candidate_hashes[cid],
+            "competitor_output_sha256": competitor_hashes[cid],
+            "positions": positions,
+        })
+    packet_bytes = (json.dumps(packet, ensure_ascii=False, sort_keys=True,
+                               indent=2, allow_nan=False) + "\\n").encode("utf-8")
+    receipt = {
+        "schema_version": 1,
+        "manifest_sha256": manifest_sha256,
+        "candidate_outputs_sha256": candidate_outputs_sha256,
+        "competitor_outputs_sha256": competitor_outputs_sha256,
+        "packet_sha256": hashlib.sha256(packet_bytes).hexdigest(),
+        "case_bindings": case_bindings,
+    }
+    return packet, receipt
+
+
+def immutable_sha256(value: object) -> str:
+    content = (json.dumps(value, ensure_ascii=False, sort_keys=True,
+                          indent=2, allow_nan=False) + "\\n").encode("utf-8")
+    return hashlib.sha256(content).hexdigest()
+
+
+def blind_packet_matches_receipt(packet: object, receipt: object) -> bool:
+    if (not isinstance(packet, list) or len(packet) != 80 or not isinstance(receipt, dict)
+            or set(receipt) != {"schema_version", "manifest_sha256", "candidate_outputs_sha256",
+                                "competitor_outputs_sha256", "packet_sha256", "case_bindings"}
+            or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 1
+            or any(not isinstance(receipt.get(field), str) or SHA.fullmatch(receipt[field]) is None
+                   for field in ("manifest_sha256", "candidate_outputs_sha256",
+                                 "competitor_outputs_sha256", "packet_sha256"))
+            or immutable_sha256(packet) != receipt["packet_sha256"]):
+        return False
+    bindings = receipt.get("case_bindings")
+    if not isinstance(bindings, list) or len(bindings) != 40:
+        return False
+    by_case = {}
+    for binding in bindings:
+        if (not isinstance(binding, dict)
+                or set(binding) != {"case_id", "candidate_output_sha256",
+                                    "competitor_output_sha256", "positions"}
+                or not isinstance(binding.get("case_id"), str) or not binding["case_id"].strip()
+                or binding["case_id"] in by_case
+                or any(not isinstance(binding.get(field), str) or SHA.fullmatch(binding[field]) is None
+                       for field in ("candidate_output_sha256", "competitor_output_sha256"))):
+            return False
+        positions = binding["positions"]
+        if not isinstance(positions, dict) or set(positions) != {"AB", "BA"}:
+            return False
+        for position in ("AB", "BA"):
+            item = positions[position]
+            if (not isinstance(item, dict)
+                    or set(item) != {"candidate_position", "response_a_sha256", "response_b_sha256"}
+                    or item.get("candidate_position") not in ("A", "B")
+                    or any(not isinstance(item.get(field), str) or SHA.fullmatch(item[field]) is None
+                           for field in ("response_a_sha256", "response_b_sha256"))):
+                return False
+        by_case[binding["case_id"]] = binding
+    seen = set()
+    for row in packet:
+        if (not isinstance(row, dict)
+                or set(row) != {"case_id", "position", "response_a", "response_b",
+                                "response_a_sha256", "response_b_sha256"}
+                or row.get("case_id") not in by_case or row.get("position") not in ("AB", "BA")
+                or (row["case_id"], row["position"]) in seen
+                or not isinstance(row.get("response_a"), dict)
+                or not isinstance(row.get("response_b"), dict)):
+            return False
+        try:
+            a_hash, b_hash = canonical_sha256(row["response_a"]), canonical_sha256(row["response_b"])
+        except EvidenceError:
+            return False
+        if row.get("response_a_sha256") != a_hash or row.get("response_b_sha256") != b_hash:
+            return False
+        expected = by_case[row["case_id"]]["positions"][row["position"]]
+        if (row["response_a_sha256"] != expected["response_a_sha256"]
+                or row["response_b_sha256"] != expected["response_b_sha256"]):
+            return False
+        seen.add((row["case_id"], row["position"]))
+    return len(seen) == 80
+
+
+def _comparison_packet_bindings(
+    receipt: object, cases: list[dict], manifest: dict, *, manifest_sha256: str,
+    packet_receipt_sha256: str, candidate_output_hashes: dict,
+    competitor_output_hashes: dict, candidate_outputs_sha256: str,
+    competitor_outputs_sha256: str,
+) -> dict[str, dict]:
+    if (not isinstance(receipt, dict)
+            or set(receipt) != {"schema_version", "manifest_sha256", "candidate_outputs_sha256",
+                                "competitor_outputs_sha256", "packet_sha256", "case_bindings"}
+            or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 1
+            or receipt.get("manifest_sha256") != manifest_sha256
+            or receipt.get("candidate_outputs_sha256") != candidate_outputs_sha256
+            or receipt.get("competitor_outputs_sha256") != competitor_outputs_sha256
+            or not isinstance(packet_receipt_sha256, str) or SHA.fullmatch(packet_receipt_sha256) is None
+            or not isinstance(receipt.get("packet_sha256"), str) or SHA.fullmatch(receipt["packet_sha256"]) is None):
+        raise EvidenceError("D-only blind packet receipt is missing or not bound to exact files")
+    ids = {case["case_id"] for case in cases}
+    if (not isinstance(candidate_output_hashes, dict) or set(candidate_output_hashes) != ids
+            or not isinstance(competitor_output_hashes, dict) or set(competitor_output_hashes) != ids
+            or any(not isinstance(digest, str) or SHA.fullmatch(digest) is None
+                   for digest in (*candidate_output_hashes.values(), *competitor_output_hashes.values()))):
+        raise EvidenceError("candidate/competitor output hash ledger is incomplete")
+    rows = receipt.get("case_bindings")
+    if not isinstance(rows, list) or len(rows) != 40:
+        raise EvidenceError("D-only packet receipt must bind exactly 40 cases")
+    indexed = {}
+    for row in rows:
+        if (not isinstance(row, dict)
+                or set(row) != {"case_id", "candidate_output_sha256",
+                                "competitor_output_sha256", "positions"}
+                or row.get("case_id") not in ids or row["case_id"] in indexed
+                or row.get("candidate_output_sha256") != candidate_output_hashes[row["case_id"]]
+                or row.get("competitor_output_sha256") != competitor_output_hashes[row["case_id"]]):
+            raise EvidenceError("D-only packet receipt output hash differs from original JSONL: " + str(row.get("case_id") if isinstance(row, dict) else "unknown"))
+        positions = row["positions"]
+        expected_map = position_map(row["case_id"], manifest["corpus_sha256"], blinding_key=BLIND_KEY_FOR_VALIDATION)
+        # The mapping itself is verified by compare() with the D-controlled key below.
+        if not isinstance(positions, dict) or set(positions) != {"AB", "BA"}:
+            raise EvidenceError("D-only packet receipt position mapping is incomplete")
+        for position in ("AB", "BA"):
+            item = positions[position]
+            if (not isinstance(item, dict)
+                    or set(item) != {"candidate_position", "response_a_sha256", "response_b_sha256"}
+                    or item.get("candidate_position") not in ("A", "B")
+                    or not isinstance(item.get("response_a_sha256"), str)
+                    or SHA.fullmatch(item["response_a_sha256"]) is None
+                    or not isinstance(item.get("response_b_sha256"), str)
+                    or SHA.fullmatch(item["response_b_sha256"]) is None):
+                raise EvidenceError("D-only packet receipt has malformed response hash mapping")
+            candidate_position = item["candidate_position"]
+            expected_a = row["candidate_output_sha256"] if candidate_position == "A" else row["competitor_output_sha256"]
+            expected_b = row["candidate_output_sha256"] if candidate_position == "B" else row["competitor_output_sha256"]
+            if item["response_a_sha256"] != expected_a or item["response_b_sha256"] != expected_b:
+                raise EvidenceError("D-only packet receipt response hashes do not match output identities")
+        if (positions["AB"]["candidate_position"] == positions["BA"]["candidate_position"]
+                or positions["AB"]["response_a_sha256"] != positions["BA"]["response_b_sha256"]
+                or positions["AB"]["response_b_sha256"] != positions["BA"]["response_a_sha256"]):
+            raise EvidenceError("D-only packet receipt did not swap the exact responses")
+        indexed[row["case_id"]] = row
+    if set(indexed) != ids:
+        raise EvidenceError("D-only packet receipt case partition differs from frozen holdout")
+    return indexed
+
+
+def _comparison_vote_receipt(row: dict, role: str, identity: str, mapping: tuple,
+                             packet_sha256: str, expected_position: dict) -> dict:
     if reviewer_identity(identity) != identity:
         raise EvidenceError("invalid normalized comparative reviewer identity")
     rubric = row.get("rubric")
@@ -1123,8 +1379,16 @@ def _comparison_vote_receipt(row: dict, role: str, identity: str, mapping: tuple
     preference = row["preference"]
     if preference != "tie" and not rubric[preference]["source_supported"]:
         raise EvidenceError("cannot prefer an unsupported comparative response")
+    if (row.get("packet_sha256") != packet_sha256
+            or row.get("response_a_sha256") != expected_position["response_a_sha256"]
+            or row.get("response_b_sha256") != expected_position["response_b_sha256"]
+            or expected_position["candidate_position"] != ("A" if mapping[0] == "candidate" else "B")):
+        raise EvidenceError("comparative judgment is not bound to the exact packet response hashes")
     return {role: identity, "position": row["position"], "preference": preference,
-            "candidate_position": "A" if mapping[0] == "candidate" else "B",
+            "candidate_position": expected_position["candidate_position"],
+            "packet_sha256": packet_sha256,
+            "response_a_sha256": expected_position["response_a_sha256"],
+            "response_b_sha256": expected_position["response_b_sha256"],
             "rubric": {side: {"scores": dict(ratings["scores"]),
                               "source_supported": ratings["source_supported"]}
                        for side, ratings in rubric.items()},
@@ -1133,12 +1397,16 @@ def _comparison_vote_receipt(row: dict, role: str, identity: str, mapping: tuple
 
 def _comparison_receipt_choice(vote: object, role: str) -> str | None:
     if (not isinstance(vote, dict)
-            or set(vote) != {role, "position", "preference", "candidate_position", "rubric", "evidence_note_sha256"}
+            or set(vote) != {role, "position", "preference", "candidate_position", "rubric",
+                             "evidence_note_sha256", "packet_sha256",
+                             "response_a_sha256", "response_b_sha256"}
             or reviewer_identity(vote[role]) is None or reviewer_identity(vote[role]) != vote[role]
             or vote["position"] not in ("AB", "BA") or vote["candidate_position"] not in ("A", "B")
             or vote["preference"] not in ("A", "B", "tie")
             or not isinstance(vote["evidence_note_sha256"], str)
             or SHA.fullmatch(vote["evidence_note_sha256"]) is None
+            or any(not isinstance(vote.get(field), str) or SHA.fullmatch(vote[field]) is None
+                   for field in ("packet_sha256", "response_a_sha256", "response_b_sha256"))
             or not _comparison_rubric_ok(vote["rubric"])):
         return None
     pref = vote["preference"]
@@ -1149,7 +1417,10 @@ def _comparison_receipt_choice(vote: object, role: str) -> str | None:
     return "candidate" if pref == vote["candidate_position"] else "competitor"
 
 
-def _comparison_case_evidence_ok(value: dict, expected_cases: dict | None) -> bool:
+def _comparison_case_evidence_ok(
+    value: dict, expected_cases: dict | None,
+    expected_candidate_output_hashes: dict | None,
+) -> bool:
     cases = value.get("case_results")
     if (not isinstance(cases, list) or len(cases) != 40
             or type(value.get("reviewer_count")) is not int or value["reviewer_count"] != 2):
@@ -1158,14 +1429,40 @@ def _comparison_case_evidence_ok(value: dict, expected_cases: dict | None) -> bo
     fixed_reviewers = None
     contested = []
     counts = {lang: {"wins": 0, "ties": 0, "losses": 0, "unresolved": 0} for lang in ("bn", "en")}
+    packet_sha256 = value.get("packet_sha256")
     for case in cases:
-        if (not isinstance(case, dict)
-                or set(case) != {"case_id", "language", "judgments", "adjudication", "outcome"}
-                or not isinstance(case["case_id"], str) or not case["case_id"].strip()
-                or case["case_id"] in seen or case["language"] not in ("bn", "en")
-                or not isinstance(case["judgments"], list) or len(case["judgments"]) != 4):
+        required = {"case_id", "language", "candidate_output_sha256", "competitor_output_sha256",
+                    "packet_positions", "judgments", "adjudication", "outcome"}
+        if (not isinstance(case, dict) or set(case) != required
+                or not isinstance(case.get("case_id"), str) or not case["case_id"].strip()
+                or case["case_id"] in seen or case.get("language") not in ("bn", "en")
+                or not isinstance(case.get("judgments"), list) or len(case["judgments"]) != 4
+                or any(not isinstance(case.get(field), str) or SHA.fullmatch(case[field]) is None
+                       for field in ("candidate_output_sha256", "competitor_output_sha256"))):
             return False
         cid, lang = case["case_id"], case["language"]
+        if (expected_candidate_output_hashes is not None
+                and case["candidate_output_sha256"] != expected_candidate_output_hashes.get(cid)):
+            return False
+        packet_positions = case["packet_positions"]
+        if not isinstance(packet_positions, dict) or set(packet_positions) != {"AB", "BA"}:
+            return False
+        for position in ("AB", "BA"):
+            item = packet_positions[position]
+            if (not isinstance(item, dict)
+                    or set(item) != {"candidate_position", "response_a_sha256", "response_b_sha256"}
+                    or item.get("candidate_position") not in ("A", "B")
+                    or any(not isinstance(item.get(field), str) or SHA.fullmatch(item[field]) is None
+                           for field in ("response_a_sha256", "response_b_sha256"))):
+                return False
+            expected_a = case["candidate_output_sha256"] if item["candidate_position"] == "A" else case["competitor_output_sha256"]
+            expected_b = case["candidate_output_sha256"] if item["candidate_position"] == "B" else case["competitor_output_sha256"]
+            if item["response_a_sha256"] != expected_a or item["response_b_sha256"] != expected_b:
+                return False
+        if (packet_positions["AB"]["candidate_position"] == packet_positions["BA"]["candidate_position"]
+                or packet_positions["AB"]["response_a_sha256"] != packet_positions["BA"]["response_b_sha256"]
+                or packet_positions["AB"]["response_b_sha256"] != packet_positions["BA"]["response_a_sha256"]):
+            return False
         seen[cid] = lang
         keys, positions, choices = set(), {}, set()
         for vote in case["judgments"]:
@@ -1173,7 +1470,11 @@ def _comparison_case_evidence_ok(value: dict, expected_cases: dict | None) -> bo
             if choice is None:
                 return False
             key = (vote["reviewer_id"], vote["position"])
-            if key in keys or positions.setdefault(vote["position"], vote["candidate_position"]) != vote["candidate_position"]:
+            if (key in keys or positions.setdefault(vote["position"], vote["candidate_position"]) != vote["candidate_position"]
+                    or vote["packet_sha256"] != packet_sha256
+                    or vote["candidate_position"] != packet_positions[vote["position"]]["candidate_position"]
+                    or vote["response_a_sha256"] != packet_positions[vote["position"]]["response_a_sha256"]
+                    or vote["response_b_sha256"] != packet_positions[vote["position"]]["response_b_sha256"]):
                 return False
             keys.add(key)
             choices.add(choice)
@@ -1194,33 +1495,51 @@ def _comparison_case_evidence_ok(value: dict, expected_cases: dict | None) -> bo
             contested.append(cid)
             outcome = _comparison_receipt_choice(adjudication, "adjudicator_id")
             if (outcome is None or adjudication["adjudicator_id"] in reviewers
-                    or adjudication["candidate_position"] != positions[adjudication["position"]]):
+                    or adjudication["candidate_position"] != positions[adjudication["position"]]
+                    or adjudication["packet_sha256"] != packet_sha256
+                    or adjudication["candidate_position"] != packet_positions[adjudication["position"]]["candidate_position"]
+                    or adjudication["response_a_sha256"] != packet_positions[adjudication["position"]]["response_a_sha256"]
+                    or adjudication["response_b_sha256"] != packet_positions[adjudication["position"]]["response_b_sha256"]):
                 return False
         if case["outcome"] != outcome:
             return False
         counts[lang][{"candidate": "wins", "tie": "ties", "competitor": "losses"}[outcome]] += 1
     return (counts == value["by_language"]
             and (expected_cases is None or seen == expected_cases)
+            and (expected_candidate_output_hashes is None or set(expected_candidate_output_hashes) == set(seen))
             and value.get("position_swap_inconsistent_cases") == sorted(contested)
             and type(value.get("disagreements_adjudicated")) is int
             and value["disagreements_adjudicated"] == len(contested)
             and value.get("remaining_disagreements") == [])
 
 
-def comparison_evidence_recorded(value: object, *, expected_cases: dict | None = None) -> bool:
+def comparison_evidence_recorded(
+    value: object, *, expected_cases: dict | None = None,
+    expected_candidate_output_hashes: dict | None = None,
+    expected_candidate_outputs_sha256: str | None = None,
+) -> bool:
     """A reproducible comparison or explicitly unavailable competitor access is reportable."""
     if not isinstance(value, dict):
         return False
     if value.get("complete") is False:
         return ("case_results" not in value
-                and all(value.get(field) is None for field in ("wins", "ties", "losses", "by_language", "uncertainty"))
+                and all(value.get(field) is None for field in (
+                    "wins", "ties", "losses", "by_language", "uncertainty",
+                    "packet_sha256", "packet_receipt_sha256",
+                    "candidate_outputs_sha256", "competitor_outputs_sha256",
+                ))
                 and value.get("gap_reason") == "competitor_access_unavailable"
                 and isinstance(value.get("comparison_gap"), str)
                 and bool(value["comparison_gap"].strip()))
     if value.get("complete") is not True:
         return False
-    # A completed report must account for all twenty cases in each language.
-    # Booleans, floats, negative counts and unresolved cases are not outcomes.
+    for field in ("packet_sha256", "packet_receipt_sha256", "candidate_outputs_sha256",
+                  "competitor_outputs_sha256", "manifest_sha256"):
+        if not isinstance(value.get(field), str) or SHA.fullmatch(value[field]) is None:
+            return False
+    if (expected_candidate_outputs_sha256 is not None
+            and value["candidate_outputs_sha256"] != expected_candidate_outputs_sha256):
+        return False
     fields = ("wins", "ties", "losses")
     by_language = value.get("by_language")
     if not isinstance(by_language, dict) or set(by_language) != {"bn", "en"}:
@@ -1236,7 +1555,7 @@ def comparison_evidence_recorded(value: object, *, expected_cases: dict | None =
                and value[field] == sum(counts[field] for counts in by_language.values())
                for field in fields):
         return False
-    if not _comparison_case_evidence_ok(value, expected_cases):
+    if not _comparison_case_evidence_ok(value, expected_cases, expected_candidate_output_hashes):
         return False
     uncertainty = value.get("uncertainty")
     expected = _comparison_uncertainty(value["wins"], by_language)
@@ -1245,6 +1564,7 @@ def comparison_evidence_recorded(value: object, *, expected_cases: dict | None =
     return all(type(uncertainty[group][field]) is int
                for group in ("overall", "bn", "en")
                for field in ("n", "lower_bps", "upper_bps"))
+
 
 def read_blinding_key(path: Path) -> bytes:
     """External secret custody, separate from reviewer packets and the repo."""
