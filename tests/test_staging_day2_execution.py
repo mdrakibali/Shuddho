@@ -1164,14 +1164,14 @@ def test_expired_uploaded_source_cannot_be_downloaded_or_admitted(source_reposit
     with pytest.raises(CoworkerError) as download:
         source_repository.repository.get_upload(owner, uploaded["id"])
     assert download.value.code == "upload_expired"
+    from services.coworker.schemas import TaskCreate
+
     with pytest.raises(CoworkerError) as admission:
-        _admitted_source_task(
-            source_repository, raw, "expired-source-new-admission",
-        ) if False else source_repository.repository.create_task(
+        source_repository.repository.create_task(
             owner,
-            __import__("services.coworker.schemas", fromlist=["TaskCreate"]).TaskCreate(
+            TaskCreate(
                 instruction="Summarize the selected synthetic private source.",
-                notes="",
+                notes="Synthetic local-only test notes.",
                 document_ids=[uploaded["id"]],
             ),
             "expired-source-new-admission",
