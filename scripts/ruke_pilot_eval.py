@@ -1928,9 +1928,11 @@ def main(argv=None) -> int:
                         or not args.report or not args.packet_receipt):
                     raise EvidenceError("candidate/competitor outputs, D-only key, packet and private receipt paths required")
                 candidate_rows, candidate_digest = _read_jsonl_and_sha256(args.candidate)
-                _, candidate_usage = candidate_ledger(
+                candidate_hashes, candidate_usage = candidate_ledger(
                     cases, candidate_rows, manifest_sha256=manifest_digest, manifest=manifest
                 )
+                if candidate_usage["failed_case_ids"]:
+                    raise EvidenceError("candidate run contains failed cases and cannot be blinded for comparison")
                 if not generation_identity_ok(evidence):
                     raise EvidenceError("independent generation-identity receipt required before blind review")
                 key = read_blinding_key(args.blinding_key)
@@ -1941,6 +1943,12 @@ def main(argv=None) -> int:
                     candidate_outputs_sha256=candidate_digest,
                     competitor_outputs_sha256=competitor_digest,
                 )
+                receipt_candidate_hashes = {
+                    item["case_id"]: item["candidate_output_sha256"]
+                    for item in packet_receipt["case_bindings"]
+                }
+                if receipt_candidate_hashes != candidate_hashes:
+                    raise EvidenceError("blind packet candidate output hashes differ from candidate ledger")
                 # The packet remains anonymized; the mapping and source identities stay in D custody.
                 obj = rows
             else:
