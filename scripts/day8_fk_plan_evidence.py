@@ -184,7 +184,84 @@ def measure_conversation_workload(db) -> dict:
             "cases": cases}
 
 
-def collect(url: str, *, application_workload: bool = False, conversation_workload: bool = False) -> dict:
+def measure_project_push_workload(db) -> dict:
+    """Measure project-detail links and pending Browser Push candidate reads."""
+    result = {"query_id": "project_resource_browser_push_reads_v1", "repeat_count": 0}
+    project_sample = db.execute(
+        "SELECT project_id, owner_id FROM shuddho_coworker.cw_project_resources "
+        "ORDER BY project_id, resource_type, resource_id LIMIT 1"
+    ).fetchone()
+    if project_sample is None:
+        return {**result, "status": "unavailable_no_project_resource_context"}
+
+    # Keep the retry ceiling tied to the production repository constant.
+    from services.coworker.notification_repository import NotificationRepository
+    max_attempts = NotificationRepository.BROWSER_PUSH_MAX_ATTEMPTS
+    push_sample = db.execute(
+        "SELECT d.id, CURRENT_TIMESTAMP FROM shuddho_coworker.cw_browser_push_deliveries AS d "
+        "JOIN shuddho_coworker.cw_browser_push_subscriptions AS s ON s.id = d.subscription_id "
+        "JOIN shuddho_coworker.cw_notifications AS n ON n.id = d.notification_id "
+        "JOIN shuddho_coworker.cw_accounts AS a ON a.id = d.owner_id "
+        "WHERE d.state = 'pending' AND d.attempts < %s "
+        "AND (d.lease_until IS NULL OR d.lease_until < CURRENT_TIMESTAMP) "
+        "ORDER BY d.created_at LIMIT 1",
+        (max_attempts,),
+    ).fetchone()
+    if push_sample is None:
+        return {**result, "status": "unavailable_no_pending_delivery_context"}
+    _, now = push_sample
+
+    project_statement = (
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * "
+        "FROM shuddho_coworker.cw_project_resources "
+        "WHERE project_id = %s AND owner_id = %s "
+        "ORDER BY resource_type, resource_id"
+    )
+    project_measurements = [
+        summarize_plan(db.execute(project_statement, project_sample).fetchone()[0])
+        for _ in range(3)
+    ]
+    project_counts = [row["actual_rows"] for row in project_measurements]
+    if (any(count != int(count) or count > 1000 for count in project_counts)
+            or len(set(project_counts)) != 1):
+        raise ValueError("Inconsistent or impossible project resource row counts")
+
+    push_statement = (
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT d.*, s.*, n.*, a.* "
+        "FROM shuddho_coworker.cw_browser_push_deliveries AS d "
+        "JOIN shuddho_coworker.cw_browser_push_subscriptions AS s ON s.id = d.subscription_id "
+        "JOIN shuddho_coworker.cw_notifications AS n ON n.id = d.notification_id "
+        "JOIN shuddho_coworker.cw_accounts AS a ON a.id = d.owner_id "
+        "WHERE d.state = 'pending' AND d.attempts < %s "
+        "AND (d.lease_until IS NULL OR d.lease_until < %s) "
+        "ORDER BY d.created_at LIMIT %s"
+    )
+    push_measurements = [
+        summarize_plan(db.execute(push_statement, (max_attempts, now, 20)).fetchone()[0])
+        for _ in range(3)
+    ]
+    push_counts = [row["actual_rows"] for row in push_measurements]
+    if (any(count != int(count) or count > 20 for count in push_counts)
+            or len(set(push_counts)) != 1):
+        raise ValueError("Inconsistent or impossible browser push row counts")
+
+    return {
+        **result,
+        "status": "measured",
+        "repeat_count": 6,
+        "browser_push_locking_clause_measured": False,
+        "cases": {
+            "project_resource_links": {
+                "repeat_count": 3, "measurements": project_measurements,
+            },
+            "browser_push_pending_candidates": {
+                "repeat_count": 3, "measurements": push_measurements,
+            },
+        },
+    }
+
+
+def collect(url: str, *, application_workload: bool = False, conversation_workload: bool = False, project_push_workload: bool = False) -> dict:
     params = connection_parameters(url)  # Reject unsafe endpoints before importing or connecting.
     import psycopg
     from psycopg import sql
@@ -192,6 +269,7 @@ def collect(url: str, *, application_workload: bool = False, conversation_worklo
     findings = []
     workload = None
     conversation_report = None
+    project_push_report = None
     with psycopg.connect(**params) as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         version = db.execute("SHOW server_version_num").fetchone()[0]
@@ -261,6 +339,15 @@ def collect(url: str, *, application_workload: bool = False, conversation_worklo
                 conversation_report = {**unavailable, "status": "unavailable_query_error", "sqlstate": exc.sqlstate}
             except ValueError:
                 conversation_report = {**unavailable, "status": "unavailable_invalid_plan"}
+        if project_push_workload:
+            unavailable = {"query_id": "project_resource_browser_push_reads_v1", "repeat_count": 0}
+            try:
+                with db.transaction():
+                    project_push_report = measure_project_push_workload(db)
+            except psycopg.Error as exc:
+                project_push_report = {**unavailable, "status": "unavailable_query_error", "sqlstate": exc.sqlstate}
+            except ValueError:
+                project_push_report = {**unavailable, "status": "unavailable_invalid_plan"}
     report = {
         "schema_version": 1,
         "advisor_snapshot_utc": "2026-11-27T19:54:21Z",
@@ -276,6 +363,8 @@ def collect(url: str, *, application_workload: bool = False, conversation_worklo
         report["task_context_workload"] = workload
     if conversation_workload:
         report["conversation_workload"] = conversation_report
+    if project_push_workload:
+        report["project_push_workload"] = project_push_report
     return report
 
 
@@ -286,11 +375,14 @@ def main() -> int:
                         help="Also measure the owner-scoped prior-task query three times")
     parser.add_argument("--conversation-workload", action="store_true",
                         help="Measure conversation pagination and bounded reply history")
+    parser.add_argument("--project-push-workload", action="store_true",
+                        help="Measure project-resource links and pending Browser Push candidates")
     args = parser.parse_args()
     try:
         result = collect(os.environ.get("SHUDDHO_TEST_POSTGRES_URL", ""),
                          application_workload=args.application_workload,
-                         conversation_workload=args.conversation_workload)
+                         conversation_workload=args.conversation_workload,
+                         project_push_workload=args.project_push_workload)
     except Exception:
         # Never echo a connection URL, database error, or bound key.
         print("FK plan collection failed; inspect the disposable test environment.", file=sys.stderr)
@@ -301,6 +393,8 @@ def main() -> int:
         complete = complete and result["task_context_workload"]["status"] == "measured"
     if args.conversation_workload:
         complete = complete and result["conversation_workload"]["status"] == "measured"
+    if args.project_push_workload:
+        complete = complete and result["project_push_workload"]["status"] == "measured"
     return 0 if complete else 2
 
 
