@@ -320,6 +320,9 @@ def comparison_bundle(cases=None, frozen=None):
 
 def compare_with_blind(cases, frozen, competitor, rows, adjudications=None, *, bundle=None, **kwargs):
     bundle = bundle or comparison_bundle(cases, frozen)
+    competitor = dict(competitor or bundle["competitor_identity"])
+    for field in ("manifest_sha256", "release_id", "rollout_manifest_sha256"):
+        competitor.setdefault(field, bundle["competitor_identity"][field])
     return compare(
         cases, frozen, competitor, rows, adjudications,
         blinding_key=kwargs.pop("blinding_key", BLIND_KEY),
@@ -1361,11 +1364,12 @@ def test_packet_has_both_positions_without_product_labels():
 
 
 def test_complete_comparison_requires_a_d_only_packet_receipt():
-    rows = blind_votes()
+    bundle = comparison_bundle()
+    rows = blind_votes(bundle=bundle)
     with pytest.raises(EvidenceError, match="receipt"):
         compare(
-            tasks(), manifest(), comparator(), rows, blinding_key=BLIND_KEY,
-            manifest_sha256="a" * 64,
+            tasks(), manifest(), bundle["competitor_identity"], rows,
+            blinding_key=BLIND_KEY, manifest_sha256=bundle["manifest_sha256"],
         )
 
 
