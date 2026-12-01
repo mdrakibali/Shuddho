@@ -1424,7 +1424,7 @@ def main() -> int:
         result = compare_day8_development(
             _read_day8_input(args.day8_baseline),
             _read_day8_input(args.day8_candidate),
-            load_suite(),
+            load_suite(development_only=True),
         )
         atomic_write(args.day8_report, json.dumps(result, indent=2, sort_keys=True) + "\n")
         print(json.dumps({"status": result["status"], "blockers": result["blockers"],
