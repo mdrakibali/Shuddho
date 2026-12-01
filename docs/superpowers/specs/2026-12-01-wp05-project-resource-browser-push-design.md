@@ -6,8 +6,8 @@ Continue the existing WP05 read-only query-plan evidence collector with the next
 
 ## Goals
 
-- Measure the exact `ProjectRepository._detail` link query: `cw_project_resources` filtered by both `project_id` and `owner_id`, ordered by `resource_type, resource_id`.
-- Measure the pending Browser Push candidate SELECT and its joins to subscriptions, notifications and accounts, using the production predicates (pending state, attempts below three, lease absent or expired), creation-time ordering and batch limit 20.
+- Measure the exact `ProjectRepository._detail` link query: `cw_project_resources` filtered by both `project_id` and `owner_id`, ordered by `resource_type, resource_id`. Sample only a non-deleted project by joining `cw_projects` on both project and owner keys; keep that sample-selection join out of the measured link query.
+- Measure the pending Browser Push candidate SELECT and its joins to subscriptions, notifications and accounts, using the production predicates (pending state, attempts below three, lease absent or expired), creation-time ordering and batch limit 20. Bind state, retry ceiling, and one `utcnow()` lease timestamp in production predicate order.
 - Run three `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` measurements per query in the collector's existing repeatable-read, read-only transaction; bind sample keys and query parameters; emit only the existing sanitized plan summary.
 - Preserve the default 32-FK report, task-context opt-in and conversation-workload opt-in. Add a separate opt-in flag for this paired workload.
 - Return unavailable status rather than treating missing project/pending-delivery context as zero rows. Reject inconsistent, non-integral or over-limit row counts.
