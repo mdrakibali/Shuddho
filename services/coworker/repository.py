@@ -1239,9 +1239,18 @@ class Repository:
             document = db.scalar(select(Document).where(Document.id == document_id, Document.owner_id == owner, Document.deleted.is_(False)))
             if document is None:
                 raise not_found()
-            version = db.scalar(select(DocumentVersion).where(DocumentVersion.document_id == document_id, DocumentVersion.owner_id == owner))
-            if version.state != "uploaded" and aware(version.expires_at) < utcnow():
-                raise CoworkerError("upload_expired", "This upload expired. Please select the file again.", 410)
+            version = db.scalar(select(DocumentVersion).where(
+                DocumentVersion.document_id == document_id, DocumentVersion.owner_id == owner,
+            ))
+            if version is None:
+                raise not_found()
+            if (
+                version.state in {"expired", "revoked", "purged"}
+                or version.expires_at is not None and aware(version.expires_at) <= utcnow()
+            ):
+                raise CoworkerError(
+                    "upload_expired", "This upload is no longer available. Please select the file again.", 410,
+                )
             return self._document_dto(document, version) | {"object_key": version.object_key}
 
     def finish_upload(self, owner, document_id):
@@ -1250,9 +1259,14 @@ class Repository:
             document = db.get(Document, document_id)
             if version is None or document is None or document.deleted:
                 raise not_found()
+            if (
+                version.state in {"expired", "revoked", "purged"}
+                or version.expires_at is not None and aware(version.expires_at) <= utcnow()
+            ):
+                raise CoworkerError(
+                    "upload_expired", "This upload is no longer available. Please select the file again.", 410,
+                )
             if version.state != "uploaded":
-                if aware(version.expires_at) < utcnow():
-                    raise CoworkerError("upload_expired", "This upload expired. Please select the file again.", 410)
                 version.state = "uploaded"
                 self._audit(db, owner, document_id, "upload_completed")
             return self._document_dto(document, version)
@@ -1522,6 +1536,7 @@ class Repository:
             if usage.task_count >= self.settings.max_daily_tasks or usage.allocated_tokens >= self.settings.daily_token_budget:
                 raise CoworkerError("daily_limit", "Your daily coworker limit has been reached. Try again tomorrow.", 429)
             versions = []
+            admitted_at = utcnow()
             for document_id in request.document_ids:
                 row = db.execute(select(DocumentVersion, Document).join(Document, DocumentVersion.document_id == Document.id).where(
                     Document.id == str(document_id), Document.owner_id == owner, Document.deleted.is_(False),
@@ -1529,6 +1544,12 @@ class Repository:
                 )).first()
                 if row is None:
                     raise not_found()
+                if row[0].expires_at is not None and aware(row[0].expires_at) <= admitted_at:
+                    raise CoworkerError(
+                        "source_expired",
+                        "A selected source is no longer available. Please select it again.",
+                        409,
+                    )
                 versions.append(row[0].id)
             if reviewed_skill_digest is not None:
                 # The SQL-owned Agent run, not the latest document upload,
@@ -1676,6 +1697,36 @@ class Repository:
             return {"filename": item.filename, "content_type": item.content_type, "object_key": item.object_key,
                     "byte_size": item.byte_size, "sha256": item.sha256, "artifact_class": item.artifact_class}
 
+    def _task_source_documents(self, db, task, *, lock=False):
+        """Revalidate the exact admitted source versions at worker use/finalization."""
+        if task.state in TERMINAL:
+            return []
+        now = utcnow()
+        documents = []
+        for version_id in task.input_versions or []:
+            version_query = select(DocumentVersion).where(DocumentVersion.id == version_id)
+            if lock:
+                version_query = version_query.with_for_update()
+            version = db.scalar(version_query)
+            if version is None or version.owner_id != task.owner_id or version.state != "uploaded":
+                raise not_found()
+            document_query = select(Document).where(Document.id == version.document_id)
+            if lock:
+                document_query = document_query.with_for_update()
+            document = db.scalar(document_query)
+            if document is None or document.owner_id != task.owner_id or document.deleted:
+                raise not_found()
+            if version.expires_at is not None and aware(version.expires_at) <= now:
+                raise CoworkerError(
+                    "source_expired",
+                    "A selected source is no longer available. Please select it again.",
+                    409,
+                )
+            documents.append(
+                self._document_dto(document, version) | {"object_key": version.object_key}
+            )
+        return documents
+
     # Below this boundary, calls are made only by the trusted worker/dispatcher.
     def worker_task(self, task_id, check_live=True):
         with self.sessions() as db:
@@ -1718,15 +1769,7 @@ class Repository:
                             409,
                         )
                     self._reviewed_research_worker_task(db, task)
-            documents = []
-            for version_id in ([] if task.state in TERMINAL else task.input_versions):
-                version = db.get(DocumentVersion, version_id)
-                if version is None or version.owner_id != task.owner_id or version.state != "uploaded":
-                    raise not_found()
-                document = db.get(Document, version.document_id)
-                if document.deleted:
-                    raise not_found()
-                documents.append(self._document_dto(document, version) | {"object_key": version.object_key})
+            documents = self._task_source_documents(db, task)
             return {"id": task.id, "owner_id": task.owner_id, "instruction": task.instruction,
                     "workflow_version": task.workflow_version, "skill_id": task_skill_for_version(task.workflow_version).id,
                     "notes": task.notes, "output_language": task.output_language, "documents": documents,
@@ -1995,6 +2038,9 @@ class Repository:
             if task.state in {"completed", "needs_input"}:
                 return
             self._check_live(task)
+            # Lock and revalidate every immutable source pin in the same
+            # transaction that publishes artifacts and terminal completion.
+            self._task_source_documents(db, task, lock=True)
             self._require_task_memory_pins(db, task)
             if (
                 task.workflow_version == REVIEWED_RESEARCH_WORKFLOW_VERSION
