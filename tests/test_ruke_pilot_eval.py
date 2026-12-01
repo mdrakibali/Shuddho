@@ -1025,6 +1025,15 @@ def test_completed_comparison_cannot_claim_access_gap_to_bypass_counts():
     })
 
 
+@pytest.mark.parametrize("language", ["fr", "en", None, ["bn"]])
+def test_blind_comparison_rejects_invalid_language_partition(language):
+    cases = tasks()
+    rows = blind_votes(cases)
+    cases[0]["language"] = language
+    with pytest.raises(EvidenceError, match="language partition"):
+        compare(cases, manifest(), comparator(), rows, blinding_key=BLIND_KEY)
+
+
 def test_blind_disagreement_detected_instead_of_silent_vote_merge():
     bad = blind_votes()
     bad[0]["preference"] = "B" if bad[0]["preference"] == "A" else "A"
