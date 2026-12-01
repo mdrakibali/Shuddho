@@ -1552,6 +1552,9 @@ def test_day10_final_canonical_only_authority_cannot_drift(monkeypatch):
     ("unresolved_high_severity_failures", None),
     ("comparison", {"complete": False}),
     ("comparison", {"complete": 1}),
+    ("comparison", {"complete": True}),
+    ("comparison", {"complete": True, "gap_reason": "competitor_access_unavailable",
+                    "comparison_gap": "No competitor access"}),
     ("comparison", {"gap_reason": "competitor_access_unavailable", "comparison_gap": "  "}),
 ])
 def test_day10_preserves_original_day9_evidence_veto(monkeypatch, field, value):
@@ -1580,7 +1583,13 @@ def test_day10_missing_original_day9_gate_evidence_fails_closed(monkeypatch, fie
 
 def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkeypatch):
     rollout, artifacts = evidence()
-    artifacts["day9_first_run"]["comparison"] = {"complete": True}
+    artifacts["day9_first_run"]["comparison"] = {
+        "complete": True, "wins": 30, "ties": 5, "losses": 5,
+        "by_language": {
+            "bn": {"wins": 15, "ties": 2, "losses": 3, "unresolved": 0},
+            "en": {"wins": 15, "ties": 3, "losses": 2, "unresolved": 0},
+        },
+    }
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["blockers"] == []
