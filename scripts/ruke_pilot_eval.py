@@ -1790,6 +1790,8 @@ def main(argv=None) -> int:
     parser.add_argument("--heldout", type=Path)
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--competitor-outputs", type=Path)
+    parser.add_argument("--blind-packet", type=Path, help="Exact original reviewer packet (evaluate only)")
+    parser.add_argument("--packet-receipt", type=Path, help="D-only packet receipt: output for prepare-blind, input for evaluate")
     parser.add_argument("--blinding-key", type=Path,
                         help="D-only secret 32-byte file outside checkout; never share with judges")
     parser.add_argument("--evidence", type=Path, help="D custody/readbacks plus, for evaluate, reviews, deterministic, operations and comparison")
@@ -1822,14 +1824,24 @@ def main(argv=None) -> int:
                 if args.action != "evaluate":
                     raise EvidenceError("--holdout-report is only valid with evaluate")
             output_paths = [path.resolve() for path in (args.report, args.recovery_report, args.holdout_report) if path]
+            if args.action == "prepare-blind" and args.packet_receipt:
+                output_paths.append(args.packet_receipt.resolve())
             if len(output_paths) != len(set(output_paths)):
-                raise EvidenceError("main, recovery and holdout reports must be different files")
+                raise EvidenceError("main, recovery, holdout and packet receipt outputs must be different files")
+            if args.action != "evaluate" and args.blind_packet:
+                raise EvidenceError("--blind-packet is only valid with evaluate")
+            if args.action not in ("prepare-blind", "evaluate") and args.packet_receipt:
+                raise EvidenceError("--packet-receipt is only valid with prepare-blind or evaluate")
             if args.evidence:
                 outside_repo(args.evidence)
             if args.candidate:
                 outside_repo(args.candidate)
             if args.competitor_outputs:
                 outside_repo(args.competitor_outputs)
+            if args.blind_packet:
+                outside_repo(args.blind_packet)
+            if args.packet_receipt:
+                outside_repo(args.packet_receipt)
             manifest, manifest_digest = _read_json_and_sha256(args.manifest)
             if not isinstance(manifest, dict):
                 raise EvidenceError("frozen candidate manifest must be an object")
@@ -1849,19 +1861,24 @@ def main(argv=None) -> int:
                 require_review_role_separation(evidence, evidence["custody"])
             cases = validate_manifest(manifest, args.heldout, custody_verified=True)
             if args.action == "prepare-blind":
-                if not args.candidate or not args.competitor_outputs or not args.blinding_key:
-                    raise EvidenceError("real outputs and D-only blinding key required for blind packet")
-                candidate_rows, _ = _read_jsonl_and_sha256(args.candidate)
+                if (not args.candidate or not args.competitor_outputs or not args.blinding_key
+                        or not args.report or not args.packet_receipt):
+                    raise EvidenceError("candidate/competitor outputs, D-only key, packet and private receipt paths required")
+                candidate_rows, candidate_digest = _read_jsonl_and_sha256(args.candidate)
                 _, candidate_usage = candidate_ledger(
                     cases, candidate_rows, manifest_sha256=manifest_digest, manifest=manifest
                 )
                 if not generation_identity_ok(evidence):
                     raise EvidenceError("independent generation-identity receipt required before blind review")
                 key = read_blinding_key(args.blinding_key)
-                rows = prepare_blind(cases, manifest, candidate_rows,
-                                     read_jsonl(args.competitor_outputs), blinding_key=key,
-                                     manifest_sha256=manifest_digest)
-                # Keep release identity and candidate/competitor mapping out of the reviewer packet.
+                competitor_rows, competitor_digest = _read_jsonl_and_sha256(args.competitor_outputs)
+                rows, packet_receipt = prepare_blind(
+                    cases, manifest, candidate_rows, competitor_rows, blinding_key=key,
+                    manifest_sha256=manifest_digest, competitor_identity=evidence.get("competitor"),
+                    candidate_outputs_sha256=candidate_digest,
+                    competitor_outputs_sha256=competitor_digest,
+                )
+                # The packet remains anonymized; the mapping and source identities stay in D custody.
                 obj = rows
             else:
                 if not args.candidate:
@@ -1883,12 +1900,38 @@ def main(argv=None) -> int:
                     run_started_at=manifest["run_started_at"],
                 )
                 key = read_blinding_key(args.blinding_key) if args.blinding_key else None
-                comparative = compare(
-                    cases, manifest, evidence.get("competitor"), evidence.get("comparisons"),
-                    evidence.get("comparison_adjudications", []), blinding_key=key,
-                    manifest_sha256=manifest_digest,
-                    access_gap=evidence.get("competitor_access_gap"),
-                )
+                if evidence.get("competitor") is not None and evidence.get("comparisons") is not None:
+                    if not args.competitor_outputs or not args.blind_packet or not args.packet_receipt:
+                        raise EvidenceError("comparative evaluation requires the original competitor outputs, blind packet and D-only receipt")
+                    competitor_rows, competitor_digest = _read_jsonl_and_sha256(args.competitor_outputs)
+                    packet_obj, packet_digest = _read_json_and_sha256(args.blind_packet)
+                    packet_receipt, packet_receipt_digest = _read_json_and_sha256(args.packet_receipt)
+                    if (packet_receipt.get("packet_sha256") != packet_digest
+                            or not blind_packet_matches_receipt(packet_obj, packet_receipt)):
+                        raise EvidenceError("original blinded packet bytes do not match D-only packet receipt")
+                    competitor_hashes = competitor_ledger(
+                        cases, competitor_rows, manifest=manifest,
+                        manifest_sha256=manifest_digest, competitor=evidence["competitor"],
+                    )
+                    comparative = compare(
+                        cases, manifest, evidence.get("competitor"), evidence.get("comparisons"),
+                        evidence.get("comparison_adjudications", []), blinding_key=key,
+                        manifest_sha256=manifest_digest, packet_receipt=packet_receipt,
+                        packet_receipt_sha256=packet_receipt_digest,
+                        candidate_output_hashes=output_hashes,
+                        competitor_output_hashes=competitor_hashes,
+                        candidate_outputs_sha256=candidate_digest,
+                        competitor_outputs_sha256=competitor_digest,
+                    )
+                else:
+                    if args.competitor_outputs or args.blind_packet or args.packet_receipt:
+                        raise EvidenceError("blind packet files are only valid for a complete comparator submission")
+                    comparative = compare(
+                        cases, manifest, evidence.get("competitor"), evidence.get("comparisons"),
+                        evidence.get("comparison_adjudications", []), blinding_key=key,
+                        manifest_sha256=manifest_digest,
+                        access_gap=evidence.get("competitor_access_gap"),
+                    )
                 custody = evidence.get("custody", {})
                 isolated = custody_receipt_ok(custody, manifest)
                 source_gate = source_checks_ok(evidence, manifest)
@@ -1973,7 +2016,14 @@ def main(argv=None) -> int:
             digest = immutable_write(args.report, obj)
             outputs.update({"report": str(args.report), "sha256": digest})
             if args.action == "prepare-blind":
-                outputs.update({"manifest_sha256": manifest_digest, "blind_packet_only": True})
+                if digest != packet_receipt["packet_sha256"]:
+                    raise EvidenceError("written blind packet digest differs from D-only receipt")
+                receipt_digest = immutable_write(args.packet_receipt, packet_receipt)
+                outputs.update({
+                    "manifest_sha256": manifest_digest, "blind_packet_only": True,
+                    "packet_sha256": digest, "packet_receipt": str(args.packet_receipt),
+                    "packet_receipt_sha256": receipt_digest,
+                })
         if args.recovery_report:
             recovery_digest = immutable_write(args.recovery_report, obj["day10_recovery"])
             outputs.update({"recovery_report": str(args.recovery_report),
