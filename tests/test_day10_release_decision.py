@@ -1641,10 +1641,18 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
                               "response_a_sha256": prepared["response_a_sha256"],
                               "response_b_sha256": prepared["response_b_sha256"]})
     first["candidate_outputs_sha256"] = candidate_file_sha256
-    first["case_run_receipts"] = [
-        {"case_id": case["case_id"], "output_sha256": candidate_hashes[case["case_id"]]}
-        for case in cases
-    ]
+    first_score_by_id = {row["id"]: row for row in first["scores"]["cases"]}
+    holdout_by_id = {row["id"]: row for row in artifacts["holdout"]["cases"]}
+    embedded_holdout_by_id = {row["id"]: row for row in first["day10_holdout"]["cases"]}
+    for receipt_row in first["case_run_receipts"]:
+        cid = receipt_row["case_id"]
+        digest = candidate_hashes[cid]
+        receipt_row["output_sha256"] = digest
+        for case_row in (first_score_by_id[cid], holdout_by_id[cid], embedded_holdout_by_id[cid]):
+            case_row["output_sha256"] = digest
+            for review in case_row["reviewer_rubrics"]:
+                review["output_sha256"] = digest
+            case_row["final_rubric"]["output_sha256"] = digest
     first["comparison"] = compare(
         cases, frozen, competitor, votes, blinding_key=key,
         manifest_sha256=first["manifest_sha256"], packet_receipt=packet_receipt,
