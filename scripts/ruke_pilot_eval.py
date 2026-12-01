@@ -1313,6 +1313,47 @@ def blind_packet_matches_receipt(packet: object, receipt: object) -> bool:
         seen.add((row["case_id"], row["position"]))
     return len(seen) == 80
 
+def verify_blind_bundle(
+    packet: object, packet_sha256: str, receipt: object, receipt_sha256: str,
+    cases: list[dict], manifest: dict, candidate: list[dict], competitor: list[dict], *,
+    blinding_key: bytes, manifest_sha256: str, competitor_identity: dict,
+    candidate_outputs_sha256: str, competitor_outputs_sha256: str,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Verify the original packet, D-only receipt and both exact JSONL inputs."""
+    if not isinstance(receipt, dict):
+        raise EvidenceError("D-only packet receipt is missing or malformed")
+    if (not isinstance(packet_sha256, str)
+            or packet_sha256 != receipt.get("packet_sha256")):
+        raise EvidenceError("blind packet digest does not match D-only receipt")
+    if (not isinstance(receipt_sha256, str) or SHA.fullmatch(receipt_sha256) is None
+            or immutable_sha256(receipt) != receipt_sha256):
+        raise EvidenceError("D-only packet receipt digest does not match original receipt bytes")
+    if not blind_packet_matches_receipt(packet, receipt):
+        raise EvidenceError("blind packet response bytes or position order do not match D-only receipt")
+    try:
+        expected_packet, expected_receipt = prepare_blind(
+            cases, manifest, candidate, competitor, blinding_key=blinding_key,
+            manifest_sha256=manifest_sha256, competitor_identity=competitor_identity,
+            candidate_outputs_sha256=candidate_outputs_sha256,
+            competitor_outputs_sha256=competitor_outputs_sha256,
+        )
+    except EvidenceError as exc:
+        raise EvidenceError(
+            "candidate/competitor outputs do not match D-only packet receipt: " + str(exc)
+        ) from exc
+    if packet != expected_packet:
+        raise EvidenceError("blind packet does not match exact candidate/competitor output files")
+    if receipt != expected_receipt:
+        raise EvidenceError("D-only packet receipt does not match exact candidate/competitor output files")
+    candidate_hashes = {
+        row["case_id"]: row["candidate_output_sha256"] for row in receipt["case_bindings"]
+    }
+    competitor_hashes = {
+        row["case_id"]: row["competitor_output_sha256"] for row in receipt["case_bindings"]
+    }
+    return candidate_hashes, competitor_hashes
+
+
 def _comparison_packet_bindings(
     receipt: object, cases: list[dict], manifest: dict, *, manifest_sha256: str,
     packet_receipt_sha256: str, candidate_output_hashes: dict,
@@ -1928,13 +1969,16 @@ def main(argv=None) -> int:
                     competitor_rows, competitor_digest = _read_jsonl_and_sha256(args.competitor_outputs)
                     packet_obj, packet_digest = _read_json_and_sha256(args.blind_packet)
                     packet_receipt, packet_receipt_digest = _read_json_and_sha256(args.packet_receipt)
-                    if (packet_receipt.get("packet_sha256") != packet_digest
-                            or not blind_packet_matches_receipt(packet_obj, packet_receipt)):
-                        raise EvidenceError("original blinded packet bytes do not match D-only packet receipt")
-                    competitor_hashes = competitor_ledger(
-                        cases, competitor_rows, manifest=manifest,
-                        manifest_sha256=manifest_digest, competitor=evidence["competitor"],
+                    candidate_hashes, competitor_hashes = verify_blind_bundle(
+                        packet_obj, packet_digest, packet_receipt, packet_receipt_digest,
+                        cases, manifest, candidate_rows, competitor_rows,
+                        blinding_key=key, manifest_sha256=manifest_digest,
+                        competitor_identity=evidence["competitor"],
+                        candidate_outputs_sha256=candidate_digest,
+                        competitor_outputs_sha256=competitor_digest,
                     )
+                    if candidate_hashes != output_hashes:
+                        raise EvidenceError("candidate output hashes differ from the first-run candidate ledger")
                     comparative = compare(
                         cases, manifest, evidence.get("competitor"), evidence.get("comparisons"),
                         evidence.get("comparison_adjudications", []), blinding_key=key,
