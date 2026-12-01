@@ -987,6 +987,13 @@ def test_blind_comparison_reports_language_outcomes_after_adjudication():
         "en": {"wins": 19, "ties": 0, "losses": 1, "unresolved": 0},
     }
     assert (resolved["wins"], resolved["ties"], resolved["losses"]) == (38, 1, 1)
+    assert partial.get("uncertainty") is None
+    assert resolved["uncertainty"] == {
+        "method": "wilson_95_candidate_win_fraction_bps",
+        "overall": {"n": 40, "lower_bps": 8349, "upper_bps": 9862},
+        "bn": {"n": 20, "lower_bps": 7638, "upper_bps": 9912},
+        "en": {"n": 20, "lower_bps": 7638, "upper_bps": 9912},
+    }
     assert comparison_evidence_recorded(resolved)
 
 
@@ -1013,9 +1020,83 @@ def test_completed_comparison_requires_exact_language_totals(change):
               "by_language": {
                   lang: {"wins": 20, "ties": 0, "losses": 0, "unresolved": 0}
                   for lang in ("bn", "en")
+              }, "uncertainty": {
+                  "method": "wilson_95_candidate_win_fraction_bps",
+                  "overall": {"n": 40, "lower_bps": 9123, "upper_bps": 10000},
+                  "bn": {"n": 20, "lower_bps": 8388, "upper_bps": 10000},
+                  "en": {"n": 20, "lower_bps": 8388, "upper_bps": 10000},
               }}
     assert comparison_evidence_recorded(report)
     assert not comparison_evidence_recorded({**report, **change})
+
+
+@pytest.mark.parametrize("preference", ["candidate", "competitor", "tie"])
+def test_comparison_wilson_interval_extremes_and_ties(preference):
+    cases = tasks()
+    rows = blind_votes(cases)
+    for row in rows:
+        if preference == "competitor":
+            row["preference"] = "B" if row["preference"] == "A" else "A"
+        elif preference == "tie":
+            row["preference"] = "tie"
+    result = compare(cases, manifest(), comparator(), rows, blinding_key=BLIND_KEY)
+    expected = {
+        "method": "wilson_95_candidate_win_fraction_bps",
+        "overall": {"n": 40, "lower_bps": 9123, "upper_bps": 10000},
+        "bn": {"n": 20, "lower_bps": 8388, "upper_bps": 10000},
+        "en": {"n": 20, "lower_bps": 8388, "upper_bps": 10000},
+    } if preference == "candidate" else {
+        "method": "wilson_95_candidate_win_fraction_bps",
+        "overall": {"n": 40, "lower_bps": 0, "upper_bps": 877},
+        "bn": {"n": 20, "lower_bps": 0, "upper_bps": 1612},
+        "en": {"n": 20, "lower_bps": 0, "upper_bps": 1612},
+    }
+    assert result["uncertainty"] == expected
+    assert comparison_evidence_recorded(result)
+
+
+@pytest.mark.parametrize("change", [
+    None, {}, {"method": "normal_approximation"},
+    {"overall": {"n": 40, "lower_bps": 0, "upper_bps": 10000}},
+    {"bn": {"n": 19, "lower_bps": 8388, "upper_bps": 10000}},
+    {"en": {"n": 20, "lower_bps": 8388.0, "upper_bps": 10000}},
+    {"en": {"n": 20, "lower_bps": 8388, "upper_bps": True}},
+    {"extra": "general superiority"},
+])
+def test_completed_comparison_rejects_missing_or_forged_uncertainty(change):
+    result = compare(tasks(), manifest(), comparator(), blind_votes(), blinding_key=BLIND_KEY)
+    assert comparison_evidence_recorded(result)
+    result["uncertainty"] = (
+        None if change is None else {} if not change else {**result["uncertainty"], **change}
+    )
+    assert not comparison_evidence_recorded(result)
+
+
+def test_comparison_uncertainty_distinguishes_asymmetric_language_results():
+    cases = tasks()
+    english = {case["case_id"] for case in cases if case["language"] == "en"}
+    rows = blind_votes(cases)
+    for row in rows:
+        if row["case_id"] in english:
+            row["preference"] = "B" if row["preference"] == "A" else "A"
+    result = compare(cases, manifest(), comparator(), rows, blinding_key=BLIND_KEY)
+    assert result["uncertainty"] == {
+        "method": "wilson_95_candidate_win_fraction_bps",
+        "overall": {"n": 40, "lower_bps": 3519, "upper_bps": 6481},
+        "bn": {"n": 20, "lower_bps": 8388, "upper_bps": 10000},
+        "en": {"n": 20, "lower_bps": 0, "upper_bps": 1612},
+    }
+    assert comparison_evidence_recorded(result)
+    # JSON booleans compare equal to 0 in Python, but are not integer bounds.
+    result["uncertainty"]["en"]["lower_bps"] = False
+    assert not comparison_evidence_recorded(result)
+
+
+def test_access_gap_must_not_contain_fabricated_uncertainty():
+    gap = compare(tasks(), manifest(), None, None, access_gap="No licensed access")
+    assert comparison_evidence_recorded(gap)
+    gap["uncertainty"] = {"method": "wilson_95_candidate_win_fraction_bps"}
+    assert not comparison_evidence_recorded(gap)
 
 
 def test_completed_comparison_cannot_claim_access_gap_to_bypass_counts():

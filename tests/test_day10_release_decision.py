@@ -1589,10 +1589,28 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
             "bn": {"wins": 15, "ties": 2, "losses": 3, "unresolved": 0},
             "en": {"wins": 15, "ties": 3, "losses": 2, "unresolved": 0},
         },
+        "uncertainty": {
+            "method": "wilson_95_candidate_win_fraction_bps",
+            "overall": {"n": 40, "lower_bps": 5980, "upper_bps": 8582},
+            "bn": {"n": 20, "lower_bps": 5312, "upper_bps": 8882},
+            "en": {"n": 20, "lower_bps": 5312, "upper_bps": 8882},
+        },
     }
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["blockers"] == []
+    # The immutable first-run comparison may not omit or inflate uncertainty.
+    comparison = artifacts["day9_first_run"]["comparison"]
+    uncertainty = comparison.pop("uncertainty")
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day9_original_evidence_gate" in result["blockers"]
+    comparison["uncertainty"] = uncertainty
+    uncertainty["overall"]["lower_bps"] = 7500
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day9_original_evidence_gate" in result["blockers"]
+    assert result["pilot_activated"] is False
 
 
 @pytest.mark.parametrize("role", ["developer_id", "corpus_author_id"])

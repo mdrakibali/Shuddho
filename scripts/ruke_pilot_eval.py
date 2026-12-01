@@ -1080,12 +1080,32 @@ def day10_holdout_receipt(manifest: dict, scores: dict, custody: dict, *,
         "cases": day10_first_run_scores(scores, case_run_receipts=case_run_receipts)["cases"],
     }
 
+def _comparison_uncertainty(wins: int, by_language: dict) -> dict:
+    """Per-case win proportions; ties stay in the denominator (not wins)."""
+    def interval(k: int, n: int) -> dict:
+        z = 1.959963984540054  # standard-normal 97.5th percentile
+        p = k / n
+        denominator = 1 + z * z / n
+        center = (p + z * z / (2 * n)) / denominator
+        half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denominator
+        # Outward rounding in basis points avoids false precision and makes
+        # JSON validation exact, without float tolerances or dependencies.
+        return {"n": n,
+                "lower_bps": 0 if k == 0 else max(0, math.floor((center - half) * 10000)),
+                "upper_bps": 10000 if k == n else min(10000, math.ceil((center + half) * 10000))}
+
+    return {"method": "wilson_95_candidate_win_fraction_bps",
+            "overall": interval(wins, 40),
+            **{lang: interval(by_language[lang]["wins"], 20) for lang in ("bn", "en")}}
+
+
 def comparison_evidence_recorded(value: object) -> bool:
     """A reproducible comparison or explicitly unavailable competitor access is reportable."""
     if not isinstance(value, dict):
         return False
     if value.get("complete") is False:
-        return (value.get("gap_reason") == "competitor_access_unavailable"
+        return (value.get("uncertainty") is None
+                and value.get("gap_reason") == "competitor_access_unavailable"
                 and isinstance(value.get("comparison_gap"), str)
                 and bool(value["comparison_gap"].strip()))
     if value.get("complete") is not True:
@@ -1103,9 +1123,17 @@ def comparison_evidence_recorded(value: object) -> bool:
                 or counts["unresolved"] != 0
                 or sum(counts[field] for field in fields) != 20):
             return False
-    return all(type(value.get(field)) is int
+    if not all(type(value.get(field)) is int
                and value[field] == sum(counts[field] for counts in by_language.values())
-               for field in fields)
+               for field in fields):
+        return False
+    uncertainty = value.get("uncertainty")
+    expected = _comparison_uncertainty(value["wins"], by_language)
+    if not isinstance(uncertainty, dict) or uncertainty != expected:
+        return False
+    return all(type(uncertainty[group][field]) is int
+               for group in ("overall", "bn", "en")
+               for field in ("n", "lower_bps", "upper_bps"))
 
 def read_blinding_key(path: Path) -> bytes:
     """External secret custody, separate from reviewer packets and the repo."""
@@ -1218,6 +1246,7 @@ def compare(cases: list[dict], manifest: dict, competitor: dict | None, rows: li
             "remaining_disagreements": remaining,
             "wins": votes["candidate"], "ties": votes["tie"], "losses": votes["competitor"],
             "by_language": by_language,
+            "uncertainty": None if remaining else _comparison_uncertainty(votes["candidate"], by_language),
             "blinding_key_sha256": hashlib.sha256(blinding_key).hexdigest(),
             "candidate_product_version": manifest["candidate_product_version"],
             "competitor_product_version": competitor["product_version"],
