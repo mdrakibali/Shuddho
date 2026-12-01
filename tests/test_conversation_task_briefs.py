@@ -551,6 +551,7 @@ def test_reviewed_output_language_overrides_only_conflicting_language_memory(
     alice, _, conv, conversations, dispatch, keep, omit, _ = seeded(container)
     topic = container.memory.create(alice, MemoryFactCreate(
         namespace="project", key="research_topic", value="English language teaching research.",
+        language="en",
     ))
     ambiguous = container.memory.create(alice, MemoryFactCreate(
         namespace="preferences", key="writing.language", value="English or Bangla",
@@ -588,6 +589,8 @@ def test_reviewed_output_language_overrides_only_conflicting_language_memory(
         ("writing.language", "English or Bangla", "bn", False),
         ("writing.language", "Do not write in English.", "bn", False),
         ("research_topic", "English", "bn", False),
+        ("language", "English", "bn", False),
+        ("input_language", "English", "bn", False),
         ("writing.language", "English", "auto", False),
         ("writing.language", "English", "fr", False),
     ],
