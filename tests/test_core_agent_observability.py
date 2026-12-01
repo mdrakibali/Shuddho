@@ -1561,3 +1561,74 @@ def test_day8_accepts_out_of_order_but_consecutive_rerun_receipts():
     bounded = result["profile_summaries"]["bounded_context_compact_observations"]
     assert bounded["rerun_attempts"] == 2
     assert bounded["total_cost_microusd"] == 602
+
+
+@pytest.mark.parametrize("destination", ["same", "hardlink", "symlink", "existing_report"])
+def test_day8_exclusive_report_preserves_existing_evidence(tmp_path, destination):
+    import os
+    from scripts.core_agent_observability import atomic_write
+
+    evidence = tmp_path / "baseline.json"
+    evidence.write_bytes(b"original first-run evidence")
+    report = tmp_path / "comparison.json"
+    if destination == "same":
+        report = evidence
+    elif destination == "hardlink":
+        os.link(evidence, report)
+    elif destination == "symlink":
+        report.symlink_to(evidence)
+    else:
+        report.write_bytes(b"existing comparison")
+    original_report = report.read_bytes()
+    with pytest.raises(FileExistsError):
+        atomic_write(report, "replacement", overwrite=False)
+    assert report.read_bytes() == original_report
+    assert evidence.read_bytes() == b"original first-run evidence"
+    assert report.is_symlink() == (destination == "symlink")
+    if destination == "hardlink":
+        assert report.samefile(evidence)
+    assert not list(tmp_path.glob(".*"))
+
+
+def test_day8_exclusive_report_creates_new_file(tmp_path):
+    from scripts.core_agent_observability import atomic_write
+
+    report = tmp_path / "comparison.json"
+    atomic_write(report, "first comparison", overwrite=False)
+    assert report.read_text() == "first comparison"
+    assert not list(tmp_path.glob(".*"))
+
+
+def test_regular_observability_export_can_still_replace_file(tmp_path):
+    from scripts.core_agent_observability import atomic_write
+
+    report = tmp_path / "metrics.json"
+    atomic_write(report, "old")
+    atomic_write(report, "new")
+    assert report.read_text() == "new"
+
+
+@pytest.mark.parametrize("destination", ["baseline", "candidate", "existing_report"])
+def test_day8_cli_refuses_to_replace_evidence(tmp_path, monkeypatch, destination):
+    suite, baseline, candidate = _day8_fixture()
+    baseline_file = tmp_path / "baseline.json"
+    candidate_file = tmp_path / "candidate.json"
+    report_file = tmp_path / "comparison.json"
+    baseline_file.write_text(json.dumps(baseline), encoding="utf-8")
+    candidate_file.write_text(json.dumps(candidate), encoding="utf-8")
+    report_file.write_text("previous comparison", encoding="utf-8")
+    destination_path = {"baseline": baseline_file, "candidate": candidate_file,
+                        "existing_report": report_file}[destination]
+    originals = {path: path.read_bytes() for path in (baseline_file, candidate_file, report_file)}
+    monkeypatch.setattr("scripts.pilot_workflow_eval.load_suite", lambda **kwargs: suite)
+    monkeypatch.setattr("sys.argv", [
+        "core_agent_observability",
+        "--day8-baseline", str(baseline_file),
+        "--day8-candidate", str(candidate_file),
+        "--day8-report", str(destination_path),
+    ])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert all(path.read_bytes() == raw for path, raw in originals.items())
+    assert not list(tmp_path.glob(".*"))
