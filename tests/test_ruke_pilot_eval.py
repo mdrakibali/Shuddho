@@ -12,7 +12,7 @@ import pytest
 from scripts.staging_release_freeze import RUNTIME_CAPABILITY_KEYS
 from scripts.day10_release_decision import holdout_ok, recovery_ok
 from scripts.ruke_pilot_eval import (
-    OPERATED, RUBRIC, EvidenceError, compare, comparison_evidence_recorded, external_heldout,
+    OPERATED, RUBRIC, EvidenceError, blind_packet_matches_receipt, compare, comparison_evidence_recorded, external_heldout,
     candidate_ledger, canonical_sha256, custody_receipt_ok, day10_first_run_scores,
     day10_holdout_receipt, generation_identity_ok, immutable_write, main,
     position_map, prepare_blind, registry_cases, read_blinding_key, score_reviews, source_checks_ok,
@@ -264,7 +264,7 @@ def blind_rubric():
 
 
 def _immutable_digest_for_test(value):
-    content = (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\\n").encode("utf-8")
+    content = (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
     return hashlib.sha256(content).hexdigest()
 
 
@@ -314,6 +314,7 @@ def comparison_bundle(cases=None, frozen=None):
         "competitor_outputs_sha256": "c" * 64,
         "manifest_sha256": manifest_digest,
         "competitor_identity": competitor_identity,
+        "candidate": candidate, "competitor_outputs": competitor_outputs,
     }
 
 
@@ -1178,17 +1179,29 @@ def test_comparison_cannot_prefer_unsupported_response():
 
 
 def test_comparison_preserves_private_case_rubrics_and_original_votes():
-    cases, rows = tasks(), blind_votes()
+    cases = tasks()
+    bundle = comparison_bundle(cases)
+    rows = blind_votes(cases, bundle)
     cid = cases[0]["case_id"]
     rows[0]["rubric"]["A"]["scores"]["language_quality"] = 1
     rows[0]["preference"] = "tie"
+    packet_row = next(row for row in bundle["packet"]
+                      if row["case_id"] == cid and row["position"] == "AB")
     adjudication = {"case_id": cid, "adjudicator_id": "D3", "position": "AB",
                     "preference": "tie", "evidence_note": "private adjudication",
-                    "rubric": blind_rubric()}
-    partial = compare_with_blind(cases, manifest(), comparator(), rows, blinding_key=BLIND_KEY)
+                    "rubric": blind_rubric(),
+                    "packet_sha256": bundle["receipt"]["packet_sha256"],
+                    "response_a_sha256": packet_row["response_a_sha256"],
+                    "response_b_sha256": packet_row["response_b_sha256"]}
+    partial = compare_with_blind(
+        cases, manifest(), comparator(), rows, blinding_key=BLIND_KEY, bundle=bundle,
+    )
     assert partial["case_results"][0]["outcome"] is None
     assert partial["case_results"][0]["adjudication"] is None
-    result = compare_with_blind(cases, manifest(), comparator(), rows, [adjudication], blinding_key=BLIND_KEY)
+    result = compare_with_blind(
+        cases, manifest(), comparator(), rows, [adjudication], blinding_key=BLIND_KEY,
+        bundle=bundle,
+    )
     case = next(item for item in result["case_results"] if item["case_id"] == cid)
     assert len(result["case_results"]) == 40
     assert len(case["judgments"]) == 4
@@ -1334,14 +1347,79 @@ def test_blind_comparative_disagreement_requires_independent_adjudicator():
         compare_with_blind(tasks(), manifest(), comparator(), judgments, [resolution, resolution], blinding_key=BLIND_KEY)
 
 
-def test_packet_has_both_positions_without_product_labels(tmp_path):
-    values = [{"case_id": c["case_id"], "output": "candidate text"} for c in tasks()]
-    other = [{"case_id": c["case_id"], "output": "competitor text"} for c in tasks()]
-    packet = prepare_blind(tasks(), manifest(), values, other, blinding_key=BLIND_KEY)
+def test_packet_has_both_positions_without_product_labels():
+    bundle = comparison_bundle()
+    packet = bundle["packet"]
     assert len(packet) == 80
     for row in packet:
         assert row["response_a"] != row["response_b"]
-        assert set(row) == {"case_id", "position", "response_a", "response_b"}
+        assert set(row) == {
+            "case_id", "position", "response_a", "response_b",
+            "response_a_sha256", "response_b_sha256",
+        }
+        assert not {"candidate", "competitor", "candidate_position"} & set(row)
+
+
+def test_complete_comparison_requires_a_d_only_packet_receipt():
+    rows = blind_votes()
+    with pytest.raises(EvidenceError, match="receipt"):
+        compare(
+            tasks(), manifest(), comparator(), rows, blinding_key=BLIND_KEY,
+            manifest_sha256="a" * 64,
+        )
+
+
+def test_blind_bundle_verifier_rejects_wrong_files_missing_receipt_and_output_substitution(external_dir):
+    bundle = comparison_bundle()
+    packet_path = external_dir / "reviewer-packet.json"
+    receipt_path = external_dir / "d-only-receipt.json"
+    packet_digest = immutable_write(packet_path, bundle["packet"])
+    receipt_digest = immutable_write(receipt_path, bundle["receipt"])
+    packet, observed_packet_digest = read_json(packet_path), packet_digest
+    receipt, observed_receipt_digest = read_json(receipt_path), receipt_digest
+    from scripts.ruke_pilot_eval import verify_blind_bundle
+
+    args = (
+        tasks(), manifest(), bundle["candidate"], bundle["competitor_outputs"],
+    )
+    kwargs = {
+        "blinding_key": BLIND_KEY, "manifest_sha256": bundle["manifest_sha256"],
+        "competitor_identity": bundle["competitor_identity"],
+        "candidate_outputs_sha256": bundle["candidate_outputs_sha256"],
+        "competitor_outputs_sha256": bundle["competitor_outputs_sha256"],
+    }
+    verify_blind_bundle(
+        packet, observed_packet_digest, receipt, observed_receipt_digest, *args, **kwargs,
+    )
+    with pytest.raises(EvidenceError, match="packet"):
+        verify_blind_bundle(
+            packet, "0" * 64, receipt, observed_receipt_digest, *args, **kwargs,
+        )
+    with pytest.raises(EvidenceError, match="receipt"):
+        verify_blind_bundle(
+            packet, observed_packet_digest, receipt, "0" * 64, *args, **kwargs,
+        )
+    with pytest.raises(EvidenceError, match="receipt"):
+        verify_blind_bundle(
+            packet, observed_packet_digest, None, None, *args, **kwargs,
+        )
+    with pytest.raises(EvidenceError, match="candidate|receipt|packet"):
+        verify_blind_bundle(
+            packet, observed_packet_digest, receipt, observed_receipt_digest,
+            *args, **{**kwargs, "candidate_outputs_sha256": "0" * 64},
+        )
+    with pytest.raises(EvidenceError, match="competitor|receipt|packet"):
+        verify_blind_bundle(
+            packet, observed_packet_digest, receipt, observed_receipt_digest,
+            *args, **{**kwargs, "competitor_outputs_sha256": "0" * 64},
+        )
+    changed = deepcopy(bundle["candidate"])
+    changed[0]["output"] = {"answer": "substituted"}
+    with pytest.raises(EvidenceError, match="candidate|receipt|packet"):
+        verify_blind_bundle(
+            packet, observed_packet_digest, receipt, observed_receipt_digest,
+            tasks(), manifest(), changed, bundle["competitor_outputs"], **kwargs,
+        )
 
 
 def test_first_run_evidence_never_overwritten(tmp_path):
@@ -2286,7 +2364,7 @@ def test_blind_packet_binds_exact_response_hashes_and_private_mapping_receipt():
     assert receipt["candidate_outputs_sha256"] == "b" * 64
     assert receipt["competitor_outputs_sha256"] == "c" * 64
     expected_packet_bytes = (
-        json.dumps(packet, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\\n"
+        json.dumps(packet, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
     ).encode("utf-8")
     assert receipt["packet_sha256"] == hashlib.sha256(expected_packet_bytes).hexdigest()
 
@@ -2374,3 +2452,129 @@ def test_comparison_evidence_recorded_rejects_substituted_output_provenance():
     changed = deepcopy(result)
     changed["packet_receipt_sha256"] = "not-a-digest"
     assert not comparison_evidence_recorded(changed)
+
+
+def test_blind_packet_validator_rejects_changed_response_bytes_and_position_order():
+    bundle = comparison_bundle()
+    assert blind_packet_matches_receipt(bundle["packet"], bundle["receipt"])
+    changed_response = deepcopy(bundle["packet"])
+    changed_response[0]["response_a"]["answer"] = "substituted response"
+    assert not blind_packet_matches_receipt(changed_response, bundle["receipt"])
+    changed_position = deepcopy(bundle["packet"])
+    changed_position[0]["position"] = "BA"
+    assert not blind_packet_matches_receipt(changed_position, bundle["receipt"])
+
+
+def test_prepare_blind_rejects_missing_or_nonobject_competitor_responses():
+    frozen = manifest()
+    digest = "a" * 64
+    candidate = [
+        {"case_id": row["case_id"], "output": {"answer": "candidate"},
+         "manifest_sha256": digest}
+        for row in tasks()
+    ]
+    competitor_outputs = [
+        {"case_id": row["case_id"], "output": {"answer": "competitor"},
+         "manifest_sha256": digest}
+        for row in tasks()
+    ]
+    competitor_identity = comparator()
+    competitor_identity.update(
+        manifest_sha256=digest, release_id=frozen["release_id"],
+        rollout_manifest_sha256=frozen["rollout_manifest_sha256"],
+    )
+    competitor_outputs[0]["output"] = None
+    with pytest.raises(EvidenceError, match="response object"):
+        prepare_blind(
+            tasks(), frozen, candidate, competitor_outputs, blinding_key=BLIND_KEY,
+            manifest_sha256=digest, competitor_identity=competitor_identity,
+            candidate_outputs_sha256="b" * 64, competitor_outputs_sha256="c" * 64,
+        )
+
+
+def test_comparison_rejects_packet_receipt_bound_to_different_output_files():
+    bundle = comparison_bundle()
+    changed = deepcopy(bundle)
+    changed["receipt"]["candidate_outputs_sha256"] = "0" * 64
+    changed["receipt_sha256"] = _immutable_digest_for_test(changed["receipt"])
+    with pytest.raises(EvidenceError, match="not bound to exact files"):
+        compare_with_blind(
+            tasks(), manifest(), comparator(), blind_votes(bundle=bundle), bundle=changed,
+        )
+
+    changed = deepcopy(bundle)
+    changed["receipt"]["case_bindings"][0]["candidate_output_sha256"] = "0" * 64
+    changed["receipt_sha256"] = _immutable_digest_for_test(changed["receipt"])
+    with pytest.raises(EvidenceError, match="output hash differs"):
+        compare_with_blind(
+            tasks(), manifest(), comparator(), blind_votes(bundle=bundle), bundle=changed,
+        )
+
+
+def test_prepare_blind_cli_writes_separate_exact_packet_and_private_receipt(
+    external_dir, monkeypatch, capsys,
+):
+    import scripts.ruke_pilot_eval as module
+
+    frozen = manifest()
+    manifest_path = external_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(frozen), encoding="utf-8")
+    manifest_digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    cases = tasks()
+    candidate_rows = [
+        {"case_id": case["case_id"], "output": {"answer": "candidate-" + case["case_id"]},
+         "manifest_sha256": manifest_digest}
+        for case in cases
+    ]
+    competitor_rows = [
+        {"case_id": case["case_id"], "output": {"answer": "competitor-" + case["case_id"]},
+         "manifest_sha256": manifest_digest}
+        for case in cases
+    ]
+    candidate_path = external_dir / "candidate-outputs.jsonl"
+    competitor_path = external_dir / "competitor-outputs.jsonl"
+    candidate_path.write_text("".join(json.dumps(row) + "\n" for row in candidate_rows), encoding="utf-8")
+    competitor_path.write_text("".join(json.dumps(row) + "\n" for row in competitor_rows), encoding="utf-8")
+    competitor_identity = comparator()
+    competitor_identity.update(
+        manifest_sha256=manifest_digest, release_id=frozen["release_id"],
+        rollout_manifest_sha256=frozen["rollout_manifest_sha256"],
+    )
+    evidence_path = external_dir / "evidence.json"
+    evidence_path.write_text(json.dumps({
+        "manifest_sha256": manifest_digest, "custody": {},
+        "candidate_readbacks": {}, "competitor": competitor_identity,
+    }), encoding="utf-8")
+    key_path = external_dir / "blind.key"
+    key_path.write_bytes(BLIND_KEY)
+    key_path.chmod(0o600)
+    packet_path = external_dir / "reviewer-packet.json"
+    receipt_path = external_dir / "d-only-packet-receipt.json"
+
+    monkeypatch.setattr(module, "custody_receipt_ok", lambda *args: True)
+    monkeypatch.setattr(module, "validate_candidate_readbacks", lambda *args: {"consistent": True})
+    monkeypatch.setattr(module, "source_checks_ok", lambda *args: True)
+    monkeypatch.setattr(module, "generation_identity_ok", lambda *args: True)
+    monkeypatch.setattr(module, "_exact_checkout_revision", lambda *args: frozen["candidate_revision"])
+    monkeypatch.setattr(module, "validate_manifest", lambda *args, **kwargs: cases)
+    monkeypatch.setattr(module, "candidate_ledger", lambda *args, **kwargs: ({}, {}))
+
+    assert module.main([
+        "prepare-blind", "--manifest", str(manifest_path),
+        "--heldout", str(external_dir / "heldout.jsonl"),
+        "--candidate", str(candidate_path),
+        "--competitor-outputs", str(competitor_path),
+        "--blinding-key", str(key_path), "--evidence", str(evidence_path),
+        "--report", str(packet_path), "--packet-receipt", str(receipt_path),
+    ]) == 0
+    output = json.loads(capsys.readouterr().out)
+    packet_bytes, receipt_bytes = packet_path.read_bytes(), receipt_path.read_bytes()
+    packet, receipt = json.loads(packet_bytes), json.loads(receipt_bytes)
+    assert output["packet_sha256"] == hashlib.sha256(packet_bytes).hexdigest()
+    assert output["packet_receipt_sha256"] == hashlib.sha256(receipt_bytes).hexdigest()
+    assert receipt["candidate_outputs_sha256"] == hashlib.sha256(candidate_path.read_bytes()).hexdigest()
+    assert receipt["competitor_outputs_sha256"] == hashlib.sha256(competitor_path.read_bytes()).hexdigest()
+    assert blind_packet_matches_receipt(packet, receipt)
+    assert packet_path != receipt_path
+    assert "candidate_output_sha256" not in packet[0]
+    assert "competitor_output_sha256" not in packet[0]
