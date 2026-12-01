@@ -2187,3 +2187,69 @@ def test_day9_rejects_consistent_nonrelease_schema_before_corpus_read(monkeypatc
         validate_candidate_readbacks(value, readbacks)
     with pytest.raises(EvidenceError, match="Alembic schema revision"):
         evaluator.validate_manifest(value, tmp_path / "unread.jsonl", custody_verified=True)
+
+
+def test_blind_packet_binds_exact_response_hashes_and_private_mapping_receipt():
+    frozen = manifest()
+    digest = "a" * 64
+    candidate = [
+        {"case_id": row["case_id"], "output": {"answer": "candidate-" + row["case_id"]},
+         "manifest_sha256": digest}
+        for row in tasks()
+    ]
+    competitor_outputs = [
+        {"case_id": row["case_id"], "output": {"answer": "competitor-" + row["case_id"]},
+         "manifest_sha256": digest}
+        for row in tasks()
+    ]
+    competitor_identity = comparator()
+    competitor_identity.update(
+        manifest_sha256=digest, release_id=frozen["release_id"],
+        rollout_manifest_sha256=frozen["rollout_manifest_sha256"],
+    )
+    packet, receipt = prepare_blind(
+        tasks(), frozen, candidate, competitor_outputs, blinding_key=BLIND_KEY,
+        manifest_sha256=digest, competitor_identity=competitor_identity,
+        candidate_outputs_sha256="b" * 64, competitor_outputs_sha256="c" * 64,
+    )
+
+    assert len(packet) == 80
+    assert set(packet[0]) == {
+        "case_id", "position", "response_a", "response_b",
+        "response_a_sha256", "response_b_sha256",
+    }
+    assert receipt["schema_version"] == 1
+    assert receipt["manifest_sha256"] == digest
+    assert receipt["candidate_outputs_sha256"] == "b" * 64
+    assert receipt["competitor_outputs_sha256"] == "c" * 64
+    expected_packet_bytes = (
+        json.dumps(packet, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\\n"
+    ).encode("utf-8")
+    assert receipt["packet_sha256"] == hashlib.sha256(expected_packet_bytes).hexdigest()
+
+    first = packet[0]
+    expected_a = hashlib.sha256(json.dumps(
+        first["response_a"], ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+    expected_b = hashlib.sha256(json.dumps(
+        first["response_b"], ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+    assert first["response_a_sha256"] == expected_a
+    assert first["response_b_sha256"] == expected_b
+
+    first_case = next(row for row in receipt["case_bindings"] if row["case_id"] == first["case_id"])
+    assert first_case["candidate_output_sha256"] in {
+        hashlib.sha256(json.dumps(candidate[0]["output"], ensure_ascii=False, sort_keys=True,
+                                  separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest(),
+    }
+    assert first_case["competitor_output_sha256"] == hashlib.sha256(json.dumps(
+        competitor_outputs[0]["output"], ensure_ascii=False, sort_keys=True,
+        separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+    assert first_case["positions"][first["position"]]["response_a_sha256"] == expected_a
+    assert first_case["positions"][first["position"]]["response_b_sha256"] == expected_b
+    assert "candidate_position" not in first
+    assert "candidate_output_sha256" not in first
+    assert "competitor_output_sha256" not in first
