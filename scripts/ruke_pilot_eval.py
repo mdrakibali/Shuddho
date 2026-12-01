@@ -1118,6 +1118,8 @@ def validate_competitor_identity(competitor: object, manifest: dict, manifest_sh
     for field in ("product", "product_version", "model", "run_started_at"):
         if not isinstance(competitor.get(field), str) or not competitor[field].strip():
             raise EvidenceError("competitor identity incomplete: " + field)
+    if not timestamp_ok(competitor["run_started_at"]):
+        raise EvidenceError("competitor run_started_at must be a timezone-aware nonfuture timestamp")
     limit = competitor.get("time_limit_seconds")
     if (competitor.get("source_set_sha256") != manifest["source_set_sha256"]
             or type(limit) is not int or limit != manifest["time_limit_seconds"]):
