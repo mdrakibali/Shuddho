@@ -354,3 +354,80 @@ def test_research_rejects_whitespace_padded_short_evidence(language, separator):
     assert result['checks']['schema_valid'] is True
     assert result['checks']['citation_grounding'] is False
     assert result['passed'] is False
+
+
+@pytest.fixture
+def development_only_corpus(tmp_path, monkeypatch):
+    """Synthetic inventory only: no holdout payload exists or is accessed."""
+    import hashlib
+    from scripts import pilot_workflow_eval as evaluator
+
+    def write(name, data):
+        (tmp_path / name).write_bytes(data)
+        return {'path': name, 'sha256': hashlib.sha256(data).hexdigest()}
+
+    def rows(name, values):
+        return write(name, ('\n'.join(json.dumps(v) for v in values) + '\n').encode())
+
+    source_revision = 'a' * 40
+    source_entries = []
+    cases = []
+    quote = 'A synthetic source fact is here.'
+    for i in range(10):
+        source_id = f'development-{i}'
+        entry = write(f'{source_id}.txt', quote.encode())
+        source_entries.append(dict(entry, id=source_id, original_sha256=entry['sha256'],
+                                   source_revision=source_revision, kind='repository_document_snapshot',
+                                   current_deployment_verified=False))
+        for workflow, language in evaluator.MATRIX:
+            facts = [dict(id=f'fact-{j}', expected_meaning=quote, assertions=['synthetic'],
+                          evidence=dict(quote=quote, source_id=source_id, sha256=entry['sha256'],
+                                        citation_id='web-1', line_start=1, line_end=1)) for j in range(3)]
+            cases.append(dict(id=f'{source_id}-{workflow}-{language}', dossier_id=source_id,
+                              split='development', workflow=workflow, language=language,
+                              source_id=source_id, citation_id='web-1',
+                              skill_id='research' if workflow == 'research_brief' else 'report_email',
+                              expected_facts=facts))
+    source_entries.extend({'id': f'holdout-{i}', 'path': f'holdout-{i}.txt'} for i in range(10))
+    manifest = dict(schema_version=1, source_revision=source_revision, sources=source_entries,
+                    files={'development': rows('development.jsonl', cases),
+                           'development_reference_outputs': rows('reference.jsonl', [dict(case_id=c['id']) for c in cases]),
+                           'holdout': {'path': 'holdout.jsonl'}}, holdout_integrity_sha256='b' * 64)
+    pin = write('suite_manifest.json', json.dumps(manifest).encode())['sha256']
+    monkeypatch.setattr(evaluator, 'FROZEN_SUITE_MANIFEST_SHA256', pin)
+    reads = []
+    original = evaluator._read_regular_bytes
+
+    def development_read(path, label):
+        reads.append(path.name)
+        assert not path.name.startswith('holdout'), f'Unexpected holdout read: {path}'
+        return original(path, label)
+
+    monkeypatch.setattr(evaluator, '_read_regular_bytes', development_read)
+    return tmp_path, reads
+
+
+def test_development_only_loads_no_holdout_payload_or_integrity(development_only_corpus):
+    root, reads = development_only_corpus
+    suite = load_suite(root, development_only=True)
+    assert len(suite['cases']) == 40
+    assert all(case['split'] == 'development' for case in suite['cases'])
+    assert len(suite['reference_outputs']) == 40
+    assert suite['holdout_integrity'] is None
+    assert len(reads) == 13
+
+
+def test_development_only_still_checks_frozen_manifest(development_only_corpus):
+    root, reads = development_only_corpus
+    path = root / 'suite_manifest.json'
+    path.write_bytes(path.read_bytes() + b' ')
+    with pytest.raises(ValueError, match='suite manifest fingerprint mismatch'):
+        load_suite(root, development_only=True)
+    assert reads == ['suite_manifest.json']
+
+
+def test_development_only_still_checks_source_digest(development_only_corpus):
+    root, _ = development_only_corpus
+    (root / 'development-0.txt').write_text('tampered')
+    with pytest.raises(ValueError, match='hash mismatch'):
+        load_suite(root, development_only=True)
