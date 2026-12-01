@@ -1115,6 +1115,8 @@ def _comparison_rubric_ok(rubric: object) -> bool:
 
 
 def _comparison_vote_receipt(row: dict, role: str, identity: str, mapping: tuple) -> dict:
+    if reviewer_identity(identity) != identity:
+        raise EvidenceError("invalid normalized comparative reviewer identity")
     rubric = row.get("rubric")
     if not _comparison_rubric_ok(rubric):
         raise EvidenceError("blinded comparative rubric requires four integer scores and source verdict for A and B")
@@ -1210,7 +1212,8 @@ def comparison_evidence_recorded(value: object, *, expected_cases: dict | None =
     if not isinstance(value, dict):
         return False
     if value.get("complete") is False:
-        return ("case_results" not in value and value.get("uncertainty") is None
+        return ("case_results" not in value
+                and all(value.get(field) is None for field in ("wins", "ties", "losses", "by_language", "uncertainty"))
                 and value.get("gap_reason") == "competitor_access_unavailable"
                 and isinstance(value.get("comparison_gap"), str)
                 and bool(value["comparison_gap"].strip()))
@@ -1267,6 +1270,8 @@ def compare(cases: list[dict], manifest: dict, competitor: dict | None, rows: li
             adjudications: list[dict] | None = None, *, blinding_key: bytes | None = None,
             manifest_sha256: str | None = None, access_gap: str | None = None) -> dict:
     if competitor is None and rows is None:
+        if adjudications is not None and adjudications != []:
+            raise EvidenceError("competitor access gap cannot include comparative adjudication")
         if isinstance(access_gap, str) and access_gap.strip():
             return {"complete": False, "comparison_gap": access_gap.strip(),
                     "gap_reason": "competitor_access_unavailable",
