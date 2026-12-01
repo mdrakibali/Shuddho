@@ -1192,6 +1192,28 @@ def test_comparison_requires_rubric_for_independent_adjudication():
         compare(tasks(), manifest(), comparator(), rows, [resolution], blinding_key=BLIND_KEY)
 
 
+def test_comparison_rejects_identity_that_normalizes_to_invalid_receipt():
+    rows = blind_votes()
+    for row in rows:
+        if row["reviewer_id"] == "D1":
+            row["reviewer_id"] = "\u00a8"
+    with pytest.raises(EvidenceError, match="identity"):
+        compare(tasks(), manifest(), comparator(), rows, blinding_key=BLIND_KEY)
+
+
+@pytest.mark.parametrize("field", ["wins", "ties", "losses", "by_language"])
+def test_access_gap_cannot_claim_outcome_evidence(field):
+    gap = compare(tasks(), manifest(), None, None, access_gap="No licensed access")
+    gap[field] = 0 if field != "by_language" else {}
+    assert not comparison_evidence_recorded(gap)
+
+
+def test_access_gap_cannot_hide_adjudication():
+    with pytest.raises(EvidenceError, match="adjudication"):
+        compare(tasks(), manifest(), None, None, [{"case_id": tasks()[0]["case_id"]}],
+                access_gap="No licensed access")
+
+
 def test_access_gap_must_not_contain_fabricated_case_results():
     gap = compare(tasks(), manifest(), None, None, access_gap="No licensed access")
     assert comparison_evidence_recorded(gap)
