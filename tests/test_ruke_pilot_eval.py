@@ -2509,3 +2509,72 @@ def test_comparison_rejects_packet_receipt_bound_to_different_output_files():
         compare_with_blind(
             tasks(), manifest(), comparator(), blind_votes(bundle=bundle), bundle=changed,
         )
+
+
+def test_prepare_blind_cli_writes_separate_exact_packet_and_private_receipt(
+    external_dir, monkeypatch, capsys,
+):
+    import scripts.ruke_pilot_eval as module
+
+    frozen = manifest()
+    manifest_path = external_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(frozen), encoding="utf-8")
+    manifest_digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    cases = tasks()
+    candidate_rows = [
+        {"case_id": case["case_id"], "output": {"answer": "candidate-" + case["case_id"]},
+         "manifest_sha256": manifest_digest}
+        for case in cases
+    ]
+    competitor_rows = [
+        {"case_id": case["case_id"], "output": {"answer": "competitor-" + case["case_id"]},
+         "manifest_sha256": manifest_digest}
+        for case in cases
+    ]
+    candidate_path = external_dir / "candidate-outputs.jsonl"
+    competitor_path = external_dir / "competitor-outputs.jsonl"
+    candidate_path.write_text("".join(json.dumps(row) + "\\n" for row in candidate_rows), encoding="utf-8")
+    competitor_path.write_text("".join(json.dumps(row) + "\\n" for row in competitor_rows), encoding="utf-8")
+    competitor_identity = comparator()
+    competitor_identity.update(
+        manifest_sha256=manifest_digest, release_id=frozen["release_id"],
+        rollout_manifest_sha256=frozen["rollout_manifest_sha256"],
+    )
+    evidence_path = external_dir / "evidence.json"
+    evidence_path.write_text(json.dumps({
+        "manifest_sha256": manifest_digest, "custody": {},
+        "candidate_readbacks": {}, "competitor": competitor_identity,
+    }), encoding="utf-8")
+    key_path = external_dir / "blind.key"
+    key_path.write_bytes(BLIND_KEY)
+    key_path.chmod(0o600)
+    packet_path = external_dir / "reviewer-packet.json"
+    receipt_path = external_dir / "d-only-packet-receipt.json"
+
+    monkeypatch.setattr(module, "custody_receipt_ok", lambda *args: True)
+    monkeypatch.setattr(module, "validate_candidate_readbacks", lambda *args: {"consistent": True})
+    monkeypatch.setattr(module, "source_checks_ok", lambda *args: True)
+    monkeypatch.setattr(module, "generation_identity_ok", lambda *args: True)
+    monkeypatch.setattr(module, "_exact_checkout_revision", lambda *args: frozen["candidate_revision"])
+    monkeypatch.setattr(module, "validate_manifest", lambda *args, **kwargs: cases)
+    monkeypatch.setattr(module, "candidate_ledger", lambda *args, **kwargs: ({}, {}))
+
+    assert module.main([
+        "prepare-blind", "--manifest", str(manifest_path),
+        "--heldout", str(external_dir / "heldout.jsonl"),
+        "--candidate", str(candidate_path),
+        "--competitor-outputs", str(competitor_path),
+        "--blinding-key", str(key_path), "--evidence", str(evidence_path),
+        "--report", str(packet_path), "--packet-receipt", str(receipt_path),
+    ]) == 0
+    output = json.loads(capsys.readouterr().out)
+    packet_bytes, receipt_bytes = packet_path.read_bytes(), receipt_path.read_bytes()
+    packet, receipt = json.loads(packet_bytes), json.loads(receipt_bytes)
+    assert output["packet_sha256"] == hashlib.sha256(packet_bytes).hexdigest()
+    assert output["packet_receipt_sha256"] == hashlib.sha256(receipt_bytes).hexdigest()
+    assert receipt["candidate_outputs_sha256"] == hashlib.sha256(candidate_path.read_bytes()).hexdigest()
+    assert receipt["competitor_outputs_sha256"] == hashlib.sha256(competitor_path.read_bytes()).hexdigest()
+    assert blind_packet_matches_receipt(packet, receipt)
+    assert packet_path != receipt_path
+    assert "candidate_output_sha256" not in packet[0]
+    assert "competitor_output_sha256" not in packet[0]
