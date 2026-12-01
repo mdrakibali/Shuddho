@@ -493,7 +493,7 @@ def render_openmetrics(snapshot: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def atomic_write(path: Path, content: str) -> None:
+def atomic_write(path: Path, content: str, *, overwrite: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
     temporary_path = Path(temporary)
@@ -502,7 +502,13 @@ def atomic_write(path: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary_path, path)
+        if overwrite:
+            os.replace(temporary_path, path)
+        else:
+            # Publish the complete file atomically without replacing any
+            # existing path (including symlinks or concurrently created files).
+            os.link(temporary_path, path)
+            temporary_path.unlink()
     except BaseException:
         temporary_path.unlink(missing_ok=True)
         raise
@@ -1424,9 +1430,13 @@ def main() -> int:
         result = compare_day8_development(
             _read_day8_input(args.day8_baseline),
             _read_day8_input(args.day8_candidate),
-            load_suite(),
+            load_suite(development_only=True),
         )
-        atomic_write(args.day8_report, json.dumps(result, indent=2, sort_keys=True) + "\n")
+        try:
+            atomic_write(args.day8_report, json.dumps(result, indent=2, sort_keys=True) + "\n",
+                         overwrite=False)
+        except FileExistsError:
+            parser.error("Day 8 report path must not already exist; preserve first-run evidence")
         print(json.dumps({"status": result["status"], "blockers": result["blockers"],
                           "day8_report": str(args.day8_report)}, indent=2))
         return 0 if result["status"] == "FROZEN_FOR_DAY9" else 1

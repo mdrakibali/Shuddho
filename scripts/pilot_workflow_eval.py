@@ -136,7 +136,8 @@ def _fact_in(text: str, fact: dict) -> bool:
     return all(_has(text, assertion) for assertion in fact['assertions'])
 
 
-def load_suite(root: Path = FIXTURE_ROOT) -> dict:
+def load_suite(root: Path = FIXTURE_ROOT, *, development_only: bool = False) -> dict:
+    """Load the pinned corpus, optionally without reading any holdout fixtures."""
     root = Path(root)
     manifest_bytes = _read_regular_bytes(root / 'suite_manifest.json', 'manifest')
     manifest = json.loads(manifest_bytes.decode('utf-8'), object_pairs_hook=_unique_keys)
@@ -144,24 +145,30 @@ def load_suite(root: Path = FIXTURE_ROOT) -> dict:
         raise ValueError('unsupported suite schema')
     if not re.fullmatch(r'[0-9a-f]{40}', manifest.get('source_revision', '')):
         raise ValueError('invalid source revision')
-    heldout_path = root / 'holdout_integrity.json'
-    heldout_bytes = _read_regular_bytes(heldout_path, 'holdout integrity manifest')
-    heldout_digest = hashlib.sha256(heldout_bytes).hexdigest()
-    if heldout_digest != FROZEN_HOLDOUT_SHA256 or heldout_digest != manifest['holdout_integrity_sha256']:
-        raise ValueError('holdout integrity manifest hash mismatch')
-    checksum_path = root / 'holdout_integrity.sha256'
-    checksum_record = _read_regular_bytes(checksum_path, 'checksum').decode('utf-8')
-    if checksum_record != f'{heldout_digest}  holdout_integrity.json\n':
-        raise ValueError('holdout checksum mismatch')
-    holdout = json.loads(heldout_bytes.decode('utf-8'), object_pairs_hook=_unique_keys)
-    if holdout.get('access_isolation_established') is not False:
-        raise ValueError('same-checkout manifest cannot establish access isolation')
+    holdout = None
+    if not development_only:
+        heldout_path = root / 'holdout_integrity.json'
+        heldout_bytes = _read_regular_bytes(heldout_path, 'holdout integrity manifest')
+        heldout_digest = hashlib.sha256(heldout_bytes).hexdigest()
+        if heldout_digest != FROZEN_HOLDOUT_SHA256 or heldout_digest != manifest['holdout_integrity_sha256']:
+            raise ValueError('holdout integrity manifest hash mismatch')
+        checksum_path = root / 'holdout_integrity.sha256'
+        checksum_record = _read_regular_bytes(checksum_path, 'checksum').decode('utf-8')
+        if checksum_record != f'{heldout_digest}  holdout_integrity.json\n':
+            raise ValueError('holdout checksum mismatch')
+        holdout = json.loads(heldout_bytes.decode('utf-8'), object_pairs_hook=_unique_keys)
+        if holdout.get('access_isolation_established') is not False:
+            raise ValueError('same-checkout manifest cannot establish access isolation')
     if hashlib.sha256(manifest_bytes).hexdigest() != FROZEN_SUITE_MANIFEST_SHA256:
         raise ValueError('suite manifest fingerprint mismatch; reviewed corpus update required')
     source_entries = manifest['sources']
     source_ids = [s['id'] for s in source_entries]
     if len(source_ids) != 20 or len(set(source_ids)) != 20:
         raise ValueError('expected 20 distinct source dossiers')
+    if development_only:
+        source_entries = [entry for entry in source_entries if entry['id'].startswith('development-')]
+        if len(source_entries) != 10:
+            raise ValueError('expected 10 distinct development source dossiers')
     sources = {}
     for entry in source_entries:
         source_bytes = _verified(root, entry)
@@ -170,12 +177,14 @@ def load_suite(root: Path = FIXTURE_ROOT) -> dict:
         if entry.get('kind') != 'repository_document_snapshot' or entry.get('current_deployment_verified') is not False:
             raise ValueError('misleading source provenance')
         sources[entry['id']] = {**entry, 'text': source_bytes.decode('utf-8')}
-    if holdout['sources'] != [s for s in source_entries if s['id'].startswith('holdout-')]:
-        raise ValueError('holdout source inventory mismatch')
-    if holdout['case_file'] != manifest['files']['holdout']:
-        raise ValueError('holdout case inventory mismatch')
+    if not development_only:
+        if holdout['sources'] != [s for s in source_entries if s['id'].startswith('holdout-')]:
+            raise ValueError('holdout source inventory mismatch')
+        if holdout['case_file'] != manifest['files']['holdout']:
+            raise ValueError('holdout case inventory mismatch')
     cases = []
-    for split in ('development', 'holdout'):
+    splits = ('development',) if development_only else ('development', 'holdout')
+    for split in splits:
         rows = _parse_rows(_verified(root, manifest['files'][split]))
         if len(rows) != 40 or Counter((c['workflow'], c['language']) for c in rows) != MATRIX:
             raise ValueError('scenario matrix must have 10 per workflow/language cell')
@@ -207,7 +216,7 @@ def load_suite(root: Path = FIXTURE_ROOT) -> dict:
                 if not fact['assertions'] or not _fact_in(fact['expected_meaning'], fact):
                     raise ValueError('invalid expected fact assertions')
             cases.append({**case, '_source': source})
-    if len({c['id'] for c in cases}) != 80:
+    if len({c['id'] for c in cases}) != 40 * len(splits):
         raise ValueError('duplicate scenario ids')
     dev = {c['dossier_id'] for c in cases if c['split'] == 'development'}
     held = {c['dossier_id'] for c in cases if c['split'] == 'holdout'}
