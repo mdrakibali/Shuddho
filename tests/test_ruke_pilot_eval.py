@@ -264,7 +264,7 @@ def blind_rubric():
 
 
 def _immutable_digest_for_test(value):
-    content = (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\\n").encode("utf-8")
+    content = (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
     return hashlib.sha256(content).hexdigest()
 
 
@@ -2286,7 +2286,7 @@ def test_blind_packet_binds_exact_response_hashes_and_private_mapping_receipt():
     assert receipt["candidate_outputs_sha256"] == "b" * 64
     assert receipt["competitor_outputs_sha256"] == "c" * 64
     expected_packet_bytes = (
-        json.dumps(packet, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\\n"
+        json.dumps(packet, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
     ).encode("utf-8")
     assert receipt["packet_sha256"] == hashlib.sha256(expected_packet_bytes).hexdigest()
 
