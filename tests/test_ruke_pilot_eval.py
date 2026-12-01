@@ -314,6 +314,7 @@ def comparison_bundle(cases=None, frozen=None):
         "competitor_outputs_sha256": "c" * 64,
         "manifest_sha256": manifest_digest,
         "competitor_identity": competitor_identity,
+        "candidate": candidate, "competitor_outputs": competitor_outputs,
     }
 
 
@@ -1346,14 +1347,79 @@ def test_blind_comparative_disagreement_requires_independent_adjudicator():
         compare_with_blind(tasks(), manifest(), comparator(), judgments, [resolution, resolution], blinding_key=BLIND_KEY)
 
 
-def test_packet_has_both_positions_without_product_labels(tmp_path):
-    values = [{"case_id": c["case_id"], "output": "candidate text"} for c in tasks()]
-    other = [{"case_id": c["case_id"], "output": "competitor text"} for c in tasks()]
-    packet = prepare_blind(tasks(), manifest(), values, other, blinding_key=BLIND_KEY)
+def test_packet_has_both_positions_without_product_labels():
+    bundle = comparison_bundle()
+    packet = bundle["packet"]
     assert len(packet) == 80
     for row in packet:
         assert row["response_a"] != row["response_b"]
-        assert set(row) == {"case_id", "position", "response_a", "response_b"}
+        assert set(row) == {
+            "case_id", "position", "response_a", "response_b",
+            "response_a_sha256", "response_b_sha256",
+        }
+        assert not {"candidate", "competitor", "candidate_position"} & set(row)
+
+
+def test_complete_comparison_requires_a_d_only_packet_receipt():
+    rows = blind_votes()
+    with pytest.raises(EvidenceError, match="receipt"):
+        compare(
+            tasks(), manifest(), comparator(), rows, blinding_key=BLIND_KEY,
+            manifest_sha256="a" * 64,
+        )
+
+
+def test_blind_bundle_verifier_rejects_wrong_files_missing_receipt_and_output_substitution(external_dir):
+    bundle = comparison_bundle()
+    packet_path = external_dir / "reviewer-packet.json"
+    receipt_path = external_dir / "d-only-receipt.json"
+    packet_digest = immutable_write(packet_path, bundle["packet"])
+    receipt_digest = immutable_write(receipt_path, bundle["receipt"])
+    packet, observed_packet_digest = read_json(packet_path), packet_digest
+    receipt, observed_receipt_digest = read_json(receipt_path), receipt_digest
+    from scripts.ruke_pilot_eval import verify_blind_bundle
+
+    args = (
+        tasks(), manifest(), bundle["candidate"], bundle["competitor_outputs"],
+    )
+    kwargs = {
+        "blinding_key": BLIND_KEY, "manifest_sha256": bundle["manifest_sha256"],
+        "competitor_identity": bundle["competitor_identity"],
+        "candidate_outputs_sha256": bundle["candidate_outputs_sha256"],
+        "competitor_outputs_sha256": bundle["competitor_outputs_sha256"],
+    }
+    verify_blind_bundle(
+        packet, observed_packet_digest, receipt, observed_receipt_digest, *args, **kwargs,
+    )
+    with pytest.raises(EvidenceError, match="packet"):
+        verify_blind_bundle(
+            packet, "0" * 64, receipt, observed_receipt_digest, *args, **kwargs,
+        )
+    with pytest.raises(EvidenceError, match="receipt"):
+        verify_blind_bundle(
+            packet, observed_packet_digest, receipt, "0" * 64, *args, **kwargs,
+        )
+    with pytest.raises(EvidenceError, match="receipt"):
+        verify_blind_bundle(
+            packet, observed_packet_digest, None, None, *args, **kwargs,
+        )
+    with pytest.raises(EvidenceError, match="candidate|receipt|packet"):
+        verify_blind_bundle(
+            packet, observed_packet_digest, receipt, observed_receipt_digest,
+            *args, **{**kwargs, "candidate_outputs_sha256": "0" * 64},
+        )
+    with pytest.raises(EvidenceError, match="competitor|receipt|packet"):
+        verify_blind_bundle(
+            packet, observed_packet_digest, receipt, observed_receipt_digest,
+            *args, **{**kwargs, "competitor_outputs_sha256": "0" * 64},
+        )
+    changed = deepcopy(bundle["candidate"])
+    changed[0]["output"] = {"answer": "substituted"}
+    with pytest.raises(EvidenceError, match="candidate|receipt|packet"):
+        verify_blind_bundle(
+            packet, observed_packet_digest, receipt, observed_receipt_digest,
+            tasks(), manifest(), changed, bundle["competitor_outputs"], **kwargs,
+        )
 
 
 def test_first_run_evidence_never_overwritten(tmp_path):
