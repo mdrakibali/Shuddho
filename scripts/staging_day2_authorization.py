@@ -287,28 +287,20 @@ def reconcile_authorization(
     }
 
 
-def preflight_restored_destination(
+def _preflight_restore_decision(
     authorization: object,
     *,
     source_revision: str,
     release_id: str,
     rollout_manifest_sha256: str,
-    source_api_origin: str,
-    restored_api_origin: str,
-    target_database_fingerprint: str,
-    target_storage_fingerprint: str,
     now: datetime | None = None,
-) -> str:
-    """Check the *recorded* Founder/C destination before any owner bearer is sent.
+) -> dict:
+    """Validate the shared recorded decision before restore-side operations.
 
-    Unlike final release reconciliation, this is a pretransmission boundary.
-    The protected approval's exact isolated API SHA, database and storage
-    fingerprints are checked against the intended operator destination.
-    An operator-written JSON is NOT independent proof of actual consent;
-    reviewer D must still verify original Founder/C decisions and providers.
+    This checks the decision structure, release and time window; each caller
+    must independently bind the relevant observed destination identities.
+    It does not establish that the original Founder/C approvals are genuine.
     """
-    from scripts.staging_api_exercise import ExerciseFailure, require_https_base
-    from scripts.staging_day2_execution import EXPECTED_STAGING_API_ORIGIN
 
     receipt = _object(authorization, _ROOT_FIELDS, "receipt")
     if (
@@ -317,7 +309,7 @@ def preflight_restored_destination(
         or receipt.get("status") != "operator_recorded"
         or receipt.get("environment") != "staging"
     ):
-        raise AuthorizationEvidenceFailure("Restored API requires a protected staging-only operator-recorded decision.")
+        raise AuthorizationEvidenceFailure("Restore requires a protected staging-only operator-recorded decision.")
     if (
         _reference(receipt.get("release_id"), "release_id") != release_id
         or _reference(receipt.get("source_revision"), "source_revision") != source_revision
@@ -325,7 +317,7 @@ def preflight_restored_destination(
         or _digest(receipt.get("rollout_manifest_sha256"), "rollout_manifest_sha256")
         != _digest(rollout_manifest_sha256, "current rollout_manifest_sha256")
     ):
-        raise AuthorizationEvidenceFailure("Restored API approval does not match the current frozen release.")
+        raise AuthorizationEvidenceFailure("Restore approval does not match the current frozen release.")
     for key in ("provider_policy_sha256",):
         _digest(receipt.get(key), key)
     for key in ("build_reference", "deployment_reference"):
@@ -340,33 +332,18 @@ def preflight_restored_destination(
         or hosting["worker_service_reference"] == hosting["api_service_reference"]
         or "production" in hosting["worker_service_reference"].lower()
     ):
-        raise AuthorizationEvidenceFailure("Restored API authorization is not for the reviewed Render staging services.")
-    try:
-        source = require_https_base(source_api_origin)
-        restored = require_https_base(restored_api_origin)
-    except ExerciseFailure:
-        raise AuthorizationEvidenceFailure("Restored API requires exact clean public HTTPS origins.") from None
-    if source != EXPECTED_STAGING_API_ORIGIN or source == restored:
-        raise AuthorizationEvidenceFailure("Source API origin is not the reviewed staging API or restore is not isolated.")
-
+        raise AuthorizationEvidenceFailure("Restore authorization is not for the reviewed Render staging services.")
     targets = _object(receipt.get("isolated_restore"), {
         "database_fingerprint", "storage_fingerprint", "api_origin_sha256",
     }, "isolated_restore")
-    approved_api_sha = _digest(targets["api_origin_sha256"], "isolated_restore.api_origin_sha256")
-    if (
-        _digest(targets["database_fingerprint"], "isolated_restore.database_fingerprint")
-        != _digest(target_database_fingerprint, "target_database_fingerprint")
-        or _digest(targets["storage_fingerprint"], "isolated_restore.storage_fingerprint")
-        != _digest(target_storage_fingerprint, "target_storage_fingerprint")
-        or approved_api_sha != hashlib.sha256(restored.encode("utf-8")).hexdigest()
-    ):
-        raise AuthorizationEvidenceFailure("Isolated API, PostgreSQL or object-storage target is not approved.")
+    for field, value in targets.items():
+        _digest(value, "isolated_restore." + field)
 
     budget = _object(receipt.get("budget"), {
         "currency", "max_spend_minor_units", "maximum_duration_minutes", "max_provider_attempts",
     }, "budget")
     if not isinstance(budget["currency"], str) or _CURRENCY.fullmatch(budget["currency"]) is None:
-        raise AuthorizationEvidenceFailure("Restored API approval budget currency is invalid.")
+        raise AuthorizationEvidenceFailure("Restore approval budget currency is invalid.")
     _bounded_int(budget["max_spend_minor_units"], "max_spend_minor_units", 1_000_000_000)
     max_duration = _bounded_int(budget["maximum_duration_minutes"], "maximum_duration_minutes", 10_080)
     _bounded_int(budget["max_provider_attempts"], "max_provider_attempts", 100_000)
@@ -385,7 +362,7 @@ def preflight_restored_destination(
             "decision", "approved_at", "reference",
         }, "approvals." + key)
         if decision["decision"] != "approved":
-            raise AuthorizationEvidenceFailure("Restored API requires both Founder and C dated decisions.")
+            raise AuthorizationEvidenceFailure("Restore requires both Founder and C dated decisions.")
         signatures.append(_reference(decision["reference"], "approvals." + key + ".reference"))
         approval_times.append(_time(decision["approved_at"], "approvals." + key + ".approved_at"))
     if signatures[0] == signatures[1]:
@@ -400,6 +377,72 @@ def preflight_restored_destination(
         or not start <= checked_at <= end
         or not 0 < (end - start).total_seconds() <= max_duration * 60
     ):
-        raise AuthorizationEvidenceFailure("Restored API is outside the dated Founder/C authorization window.")
+        raise AuthorizationEvidenceFailure("Restore is outside the dated Founder/C authorization window.")
 
+    return targets
+
+
+def preflight_object_restore_destination(
+    authorization: object,
+    *,
+    source_revision: str,
+    release_id: str,
+    rollout_manifest_sha256: str,
+    target_storage_fingerprint: str,
+    now: datetime | None = None,
+) -> None:
+    """Bind a recorded decision to the actual S3 destination before storage I/O.
+
+    This authorizes neither a database restore nor transmission of owner
+    bearers. Full independently observed DB/API checks remain mandatory.
+    """
+    targets = _preflight_restore_decision(
+        authorization, source_revision=source_revision, release_id=release_id,
+        rollout_manifest_sha256=rollout_manifest_sha256, now=now,
+    )
+    if targets["storage_fingerprint"] != _digest(
+        target_storage_fingerprint, "target_storage_fingerprint",
+    ):
+        raise AuthorizationEvidenceFailure("Isolated object-storage target is not approved.")
+
+
+def preflight_restored_destination(
+    authorization: object,
+    *,
+    source_revision: str,
+    release_id: str,
+    rollout_manifest_sha256: str,
+    source_api_origin: str,
+    restored_api_origin: str,
+    target_database_fingerprint: str,
+    target_storage_fingerprint: str,
+    now: datetime | None = None,
+) -> str:
+    """Check all recorded destination identities before sending owner bearers.
+
+    This does not establish genuine human consent or hosting isolation.
+    Independent reviewer D must still verify original decisions and resources.
+    """
+    from scripts.staging_api_exercise import ExerciseFailure, require_https_base
+    from scripts.staging_day2_execution import EXPECTED_STAGING_API_ORIGIN
+
+    targets = _preflight_restore_decision(
+        authorization, source_revision=source_revision, release_id=release_id,
+        rollout_manifest_sha256=rollout_manifest_sha256, now=now,
+    )
+    try:
+        source = require_https_base(source_api_origin)
+        restored = require_https_base(restored_api_origin)
+    except ExerciseFailure:
+        raise AuthorizationEvidenceFailure("Restored API requires exact clean public HTTPS origins.") from None
+    if source != EXPECTED_STAGING_API_ORIGIN or source == restored:
+        raise AuthorizationEvidenceFailure("Source API origin is not the reviewed staging API or restore is not isolated.")
+
+    approved_api_sha = targets["api_origin_sha256"]
+    if (
+        targets["database_fingerprint"] != _digest(target_database_fingerprint, "target_database_fingerprint")
+        or targets["storage_fingerprint"] != _digest(target_storage_fingerprint, "target_storage_fingerprint")
+        or approved_api_sha != hashlib.sha256(restored.encode("utf-8")).hexdigest()
+    ):
+        raise AuthorizationEvidenceFailure("Isolated API, PostgreSQL or object-storage target is not approved.")
     return approved_api_sha

@@ -128,7 +128,19 @@ Do not claim the gate passed from backup creation alone.
 
 ## Phase 3 — restore into isolated targets
 
-Restore both the database and object storage into separate staging resources.
+Restore both the database and object storage into separately authorized,
+isolated staging resources. Before any restore write, independently check the
+target database identity and empty schema, private target bucket and exact
+recorded Founder/C approval window; do not use the active staging credentials.
+For object restoration, use the existing
+[guarded object restore command](DAY2_PRIVATE_OBJECT_BACKUP.md#phase-2--restore-only-to-a-separately-authorized-empty-target)
+with `--authorization` and `--rollout`. It rejects a different but unapproved
+bucket before constructing an S3 client. The database restore still requires
+independent authorization and target verification; no command below performs
+managed database DDL. Retain the protected archive and receipt until the
+approved cleanup/retention decision. On a failed restore, quarantine the
+isolated target, stop, and obtain separate authorization before resetting or
+deleting any resources; never clean up the active source.
 
 The verification environment must point to those restored resources. Before opening the restore target, the verifier requires the prepared state to contain both source fingerprints as lowercase SHA-256 digests. It rejects either target when its fingerprint matches the corresponding source.
 

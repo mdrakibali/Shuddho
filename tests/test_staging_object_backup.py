@@ -618,3 +618,31 @@ def test_archive_cli_accepts_exact_reviewed_source(monkeypatch, tmp_path, capsys
     }
     manifest = json.loads((directory / "manifest.json").read_text())
     assert manifest["source_storage_fingerprint"] == backup.storage_fingerprint(settings)
+
+
+@pytest.mark.parametrize("baseline", [False, True])
+def test_cli_restore_requires_protected_approval_before_storage_initialization(
+    monkeypatch, tmp_path, capsys, baseline,
+):
+    from types import SimpleNamespace
+    from services.coworker.config import Settings
+
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_OBJECT_RESTORE", "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_BACKUP_RESTORE_EXERCISE", "true")
+    monkeypatch.setattr(Settings, "from_env", lambda: SimpleNamespace(
+        environment="staging", storage_backend="s3",
+        storage_endpoint="https://isolated.example.test/s3",
+        storage_bucket="isolated-bucket", storage_region="us-west-1",
+    ))
+    monkeypatch.setattr(backup, "make_storage", lambda _: pytest.fail(
+        "An unapproved restore initialized storage"
+    ))
+    args = [
+        "restore", "--archive-directory", str(tmp_path / "archive"),
+        "--output", str(tmp_path / "restored.json"),
+    ]
+    if baseline:
+        args.append("--allow-empty-baseline")
+    assert backup.main(args) == 1
+    assert "authorization" in capsys.readouterr().out.lower()
+    assert not (tmp_path / "restored.json").exists()

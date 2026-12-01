@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import copy
 import hashlib
-from datetime import datetime, timezone
+import json
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -153,3 +155,96 @@ def test_restored_api_refuses_mismatched_approval_before_sending_either_bearer(m
                 expected_issuer="https://bsmbvjenpvcyfjzwtuax.supabase.co/auth/v1",
                 expected_audience="authenticated",
             )
+
+
+@pytest.mark.parametrize("case", [
+    "approved", "approved_baseline", "wrong_bucket", "wrong_region",
+    "wrong_endpoint", "wrong_release", "wrong_rollout", "expired",
+    "public_decision", "missing_decision", "pending", "same_source",
+])
+def test_object_restore_cli_requires_exact_release_bound_destination_before_s3(
+    monkeypatch, tmp_path, capsys, case,
+):
+    from scripts import staging_object_backup as backup
+    from services.coworker.config import Settings
+    from services.coworker.storage import LocalObjectStore
+
+    settings = SimpleNamespace(
+        environment="staging", storage_backend="s3",
+        storage_endpoint="https://isolated.example.test/s3",
+        storage_bucket="isolated-bucket", storage_region="us-west-1",
+        source_revision=SHA,
+    )
+    approved = backup.storage_fingerprint(settings)
+    baseline = case == "approved_baseline"
+    source = LocalObjectStore(tmp_path / "source")
+    payload = b"synthetic private restore probe"
+    if not baseline:
+        source.put("owner-a/probe.txt", payload, "text/plain")
+    archive = tmp_path / "archive"
+    source_identity = approved if case == "same_source" else _digest("source")
+    backup.archive_store(source, source_identity, archive, allow_empty_baseline=baseline)
+    rollout = tmp_path / "rollout.json"
+    rollout.write_text(json.dumps({"release_id": "day2-synthetic"}))
+    decision = _decision()
+    decision["rollout_manifest_sha256"] = hashlib.sha256(rollout.read_bytes()).hexdigest()
+    decision["isolated_restore"]["storage_fingerprint"] = approved
+    now = datetime.now(timezone.utc)
+    decision["valid_from"] = (now - timedelta(minutes=30)).isoformat()
+    decision["valid_until"] = (now + timedelta(minutes=30)).isoformat()
+    for approval in decision["approvals"].values():
+        approval["approved_at"] = (now - timedelta(hours=1)).isoformat()
+    if case == "wrong_bucket":
+        settings.storage_bucket = "other-empty-bucket"
+    elif case == "wrong_region":
+        settings.storage_region = "us-east-1"
+    elif case == "wrong_endpoint":
+        settings.storage_endpoint = "https://other.example.test/s3"
+    elif case == "wrong_release":
+        settings.source_revision = "f" * 40
+    elif case == "wrong_rollout":
+        rollout.write_text(json.dumps({"release_id": "day2-synthetic", "changed": True}))
+    elif case == "expired":
+        decision["valid_until"] = (now - timedelta(minutes=1)).isoformat()
+    elif case == "pending":
+        decision["approvals"]["operator_c"]["decision"] = "pending"
+    approval_path = tmp_path / "authorization.json"
+    if case != "missing_decision":
+        approval_path.write_text(json.dumps(decision))
+        approval_path.chmod(0o644 if case == "public_decision" else 0o600)
+
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_OBJECT_RESTORE", "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_BACKUP_RESTORE_EXERCISE", "true")
+    monkeypatch.setattr(Settings, "from_env", lambda: settings)
+    destination = LocalObjectStore(tmp_path / "destination")
+    initialized = []
+
+    def make_storage(actual):
+        assert actual is settings
+        initialized.append(actual)
+        return destination
+
+    monkeypatch.setattr(backup, "make_storage", make_storage)
+    receipt = tmp_path / "receipt.json"
+    args = [
+        "restore", "--archive-directory", str(archive), "--output", str(receipt),
+        "--authorization", str(approval_path), "--rollout", str(rollout),
+    ]
+    if baseline:
+        args.append("--allow-empty-baseline")
+    if case in {"approved", "approved_baseline"}:
+        assert backup.main(args) == 0
+        assert len(initialized) == 1
+        assert json.loads(receipt.read_text())["status"] == (
+            "baseline_verified" if baseline else "verified"
+        )
+        if baseline:
+            assert destination.inventory() == []
+        else:
+            assert destination.get("owner-a/probe.txt", len(payload)) == payload
+    else:
+        assert backup.main(args) == 1
+        assert len(initialized) == (1 if case == "same_source" else 0)
+        assert destination.inventory() == []
+        assert not receipt.exists()
+        assert "failed" in capsys.readouterr().out
