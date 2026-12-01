@@ -105,10 +105,10 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
                         subscription_ciphertext="synthetic-push-ciphertext", expires_at=None,
                         active=True, created_at=now, updated_at=now,
                     ))
-                    for label, attempts, lease_until in (
-                        ("eligible", 0, None),
-                        ("exhausted", NotificationRepository.BROWSER_PUSH_MAX_ATTEMPTS, None),
-                        ("leased", 0, now + timedelta(days=1)),
+                    for attempts, lease_until in (
+                        (0, None),
+                        (NotificationRepository.BROWSER_PUSH_MAX_ATTEMPTS, None),
+                        (0, now + timedelta(days=1)),
                     ):
                         notification_id, delivery_id = str(uuid4()), str(uuid4())
                         db.add(Notification(
@@ -125,7 +125,7 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
                             attempts=attempts, created_at=now,
                         ))
                         synthetic_values.extend((
-                            notification_id, delivery_id, label, "Synthetic push notification marker",
+                            notification_id, delivery_id, "Synthetic push notification marker",
                             "Synthetic push body marker",
                         ))
                     synthetic_values.extend((project_id, subscription_id, endpoint_hash, "synthetic-push-ciphertext"))
