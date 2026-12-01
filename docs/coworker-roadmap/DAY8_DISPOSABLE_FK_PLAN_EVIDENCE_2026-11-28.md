@@ -75,3 +75,21 @@ Verification of this documentation: 32 unique mapped constraints matched the col
 | Activated | No |
 
 Next: WP03 supplies the schema-matched disposable PostgreSQL 17 receipt; execute representative plans and compare measured alternatives before proposing any migration.
+
+
+## 1 December 2026 — WP05 Task C application-query smoke extension
+
+Task contract: measure the real prior-task lookup in `services/coworker/context.py:402–407` (owner and workspace equality, current-run exclusion including NULL, completed/needs-input states, descending update time, limit 12) rather than treating the existing child-key equality probe as its proxy. Reuse the existing read-only collector, database identity checks, savepoints and isolated migration fixture. Base `6bbb38a3274c9462f0cd61da311597281b40e5e8`; branch `codex/wp05-task-context-plan-20261201`; tests `9866dacde35f534a38d20a6b4e77a7bed082349f`, `d4c58f407e35255f7ad360db863476481b8758be`; source `9abffc27f329c3278a9a2651fc86c2c3c90dff2d`. No migration, CI configuration, grants or application behavior changed.
+
+On the separately confirmed disposable, schema-matched PostgreSQL 17 database, optionally run:
+
+```bash
+uv run --extra coworker python -m scripts.day8_fk_plan_evidence --help
+uv run --extra coworker python -m scripts.day8_fk_plan_evidence --disposable-confirmed --application-workload
+```
+
+The opt-in report adds `task_context_workload` without altering the existing 32-finding denominator or default report. It samples one task-linked non-null run ID with owner/workspace, then records three ordered EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) measurements of the application query shape within the same read-only repeatable-read snapshot. Reports contain only reduced measurements, not bound keys or text. Absent sample, invalid/inconsistent result or statement failure is explicitly unavailable; an opted-in unavailable probe forces incomplete CLI exit 2, even if all 32 equality probes were measured. The first measurement is retained rather than discarded as warm-up. Three repetitions on one sample do not estimate p95, representative cache state, or workload frequency. The sampled run ID is a query parameter, not proof of an actual runtime execution.
+
+Test-first isolated local command `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q test_workload.py`: RED 6 failures (probe absent), exit 1; GREEN 9 passed (including 3 CLI cases), exit 0; compilation passed. These are extracted probe/CLI functions with synthetic driver stubs, not a full checkout or actual PostgreSQL execution. Readback fingerprints matched both tested functions. The existing real database smoke now seeds two synthetic owners with two completed tasks each and synthetic task-linked IDs; the prior-task query should return exactly one row for each of the three measurements. The unchanged CI job runs this integration on PostgreSQL 18; it is not the required representative PG17 workload. No benchmark outcome or index benefit claimed before actual execution/readback.
+
+Status: source implemented, repository CI/review pending. Staging read-only readback still PG17.11/schema 0070, zero agent runs/artifacts. Representative PG17 data distribution, write/storage/lock/concurrency cost, separately reviewed index decision and release freeze remain BLOCKED_OPERATOR. No index proposed or applied, no hosted mutation, provider call, telemetry, holdout access or activation. Next: independently approved disposable PG17 workload and repeat actual application shapes for remaining findings; do not treat smoke as qualification.
