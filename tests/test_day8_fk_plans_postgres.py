@@ -24,6 +24,8 @@ from sqlalchemy import text
 from scripts.day8_fk_plan_evidence import FINDINGS, collect, connection_parameters
 from services.coworker.auth import Principal
 from services.coworker.config import Settings
+from services.coworker.conversation_repository import ConversationRepository
+from services.coworker.conversation_schemas import ConversationCreate, MessageCreate
 from services.coworker.database import session_factory
 from services.coworker.migrate import upgrade
 from services.coworker.repository import Repository
@@ -42,8 +44,10 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
             auth_issuer="https://identity.example.test/auth/v1",
             environment="development",
             storage_backend="local",
+            conversations_enabled=True,
         )
         repository = Repository(session_factory(url), settings)
+        conversations = ConversationRepository(repository.sessions, settings)
         synthetic_values = []
         try:
             for _ in range(2):
@@ -52,6 +56,14 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
                     Principal(settings.auth_issuer, subject, 9999999999)
                 )["account_id"]
                 synthetic_values.extend((subject, owner))
+                conversation, _ = conversations.create(owner, ConversationCreate(title="Synthetic conversation"), str(uuid4()))
+                synthetic_values.append(conversation["id"])
+                for _ in range(25):
+                    message, _ = conversations.append_message(owner, conversation["id"], MessageCreate(
+                        text="Synthetic conversation marker", client_request_key=str(uuid4()),
+                    ))
+                    synthetic_values.append(message["id"])
+                synthetic_values.append("Synthetic conversation marker")
                 for _ in range(2):
                     task, _created = repository.create_task(
                         owner, TaskCreate(instruction="Synthetic FK smoke fixture", notes="No real data"),
@@ -63,10 +75,12 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
                 # Synthetic task-linked run IDs exercise current-run exclusion.
                 db.execute(text("UPDATE shuddho_coworker.cw_tasks SET agent_run_id = id, state = 'completed'"))
                 db.execute(text("ANALYZE shuddho_coworker.cw_tasks"))
+                db.execute(text("ANALYZE shuddho_coworker.cw_conversations"))
+                db.execute(text("ANALYZE shuddho_coworker.cw_conversation_messages"))
         finally:
             repository.sessions.kw["bind"].dispose()
 
-        report = collect(url, application_workload=True)
+        report = collect(url, application_workload=True, conversation_workload=True)
         encoded = json.dumps(report, sort_keys=True, allow_nan=False)
         record_property("day8_fk_plan_evidence", encoded)
         assert report["finding_count"] == 32
@@ -83,6 +97,13 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
         assert workload["status"] == "measured"
         assert workload["repeat_count"] == len(workload["measurements"]) == 3
         assert all(row["actual_rows"] == 1 for row in workload["measurements"])
+        conversation_workload = report["conversation_workload"]
+        assert conversation_workload["status"] == "measured"
+        assert conversation_workload["repeat_count"] == 12
+        for name, expected in {"first_page": 25, "late_page": 10, "exhausted_page": 0, "reply_history": 13}.items():
+            case = conversation_workload["cases"][name]
+            assert case["repeat_count"] == len(case["measurements"]) == 3
+            assert all(row["actual_rows"] == expected for row in case["measurements"])
         unavailable = [row for row in report["findings"] if row["status"] != "measured"]
         assert unavailable  # Most fixture tables intentionally contain no rows.
         assert all("measurement" not in row for row in unavailable)
