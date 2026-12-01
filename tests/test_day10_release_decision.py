@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from scripts import day10_release_decision as day10
-from scripts.ruke_pilot_eval import OPERATED, RUBRIC, compare, position_map
+from scripts.ruke_pilot_eval import OPERATED, RUBRIC, compare, position_map, prepare_blind
 
 REV = "a" * 40
 HASH = "b" * 64
@@ -1594,6 +1594,34 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
                   "time_limit_seconds": 60, "release_id": RELEASE,
                   "rollout_manifest_sha256": HASH, "manifest_sha256": first["manifest_sha256"]}
     key = b"m" * 32
+    candidate_outputs = [
+        {"case_id": case["case_id"], "output": {"answer": "candidate-" + case["case_id"]},
+         "manifest_sha256": first["manifest_sha256"]}
+        for case in cases
+    ]
+    competitor_outputs = [
+        {"case_id": case["case_id"], "output": {"answer": "competitor-" + case["case_id"]},
+         "manifest_sha256": first["manifest_sha256"]}
+        for case in cases
+    ]
+    def output_digest(value):
+        return hashlib.sha256(json.dumps(
+            value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")).hexdigest()
+    candidate_hashes = {row["case_id"]: output_digest(row["output"]) for row in candidate_outputs}
+    competitor_hashes = {row["case_id"]: output_digest(row["output"]) for row in competitor_outputs}
+    candidate_file_sha256, competitor_file_sha256 = "b" * 64, "c" * 64
+    packet, packet_receipt = prepare_blind(
+        cases, frozen, candidate_outputs, competitor_outputs, blinding_key=key,
+        manifest_sha256=first["manifest_sha256"], competitor_identity=competitor,
+        candidate_outputs_sha256=candidate_file_sha256,
+        competitor_outputs_sha256=competitor_file_sha256,
+    )
+    packet_sha256 = packet_receipt["packet_sha256"]
+    packet_receipt_sha256 = hashlib.sha256((
+        json.dumps(packet_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\\n"
+    ).encode("utf-8")).hexdigest()
+    packet_by_position = {(row["case_id"], row["position"]): row for row in packet}
     votes = []
     seen = {"bn": 0, "en": 0}
     for case in cases:
@@ -1603,13 +1631,28 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
         choice = "candidate" if index < 15 else "tie" if index < (17 if lang == "bn" else 18) else "competitor"
         for order, sides in position_map(cid, frozen["corpus_sha256"], blinding_key=key).items():
             preference = "tie" if choice == "tie" else "A" if sides[0] == choice else "B"
+            prepared = packet_by_position[(cid, order)]
             for reviewer in ("D1", "D2"):
                 votes.append({"case_id": cid, "position": order, "reviewer_id": reviewer,
                               "preference": preference, "evidence_note": "Synthetic comparative rationale",
                               "rubric": {side: {"scores": dict.fromkeys(RUBRIC, 2),
-                                                "source_supported": True} for side in ("A", "B")}})
-    first["comparison"] = compare(cases, frozen, competitor, votes, blinding_key=key,
-                                  manifest_sha256=first["manifest_sha256"])
+                                                "source_supported": True} for side in ("A", "B")},
+                              "packet_sha256": packet_sha256,
+                              "response_a_sha256": prepared["response_a_sha256"],
+                              "response_b_sha256": prepared["response_b_sha256"]})
+    first["candidate_outputs_sha256"] = candidate_file_sha256
+    first["case_run_receipts"] = [
+        {"case_id": case["case_id"], "output_sha256": candidate_hashes[case["case_id"]]}
+        for case in cases
+    ]
+    first["comparison"] = compare(
+        cases, frozen, competitor, votes, blinding_key=key,
+        manifest_sha256=first["manifest_sha256"], packet_receipt=packet_receipt,
+        packet_receipt_sha256=packet_receipt_sha256,
+        candidate_output_hashes=candidate_hashes, competitor_output_hashes=competitor_hashes,
+        candidate_outputs_sha256=candidate_file_sha256,
+        competitor_outputs_sha256=competitor_file_sha256,
+    )
     assert (first["comparison"]["wins"], first["comparison"]["ties"], first["comparison"]["losses"]) == (30, 5, 5)
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
@@ -1638,6 +1681,18 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     assert result["decision"] == "SOURCE_ONLY"
     assert "day9_original_evidence_gate" in result["blockers"]
     comparison["manifest_sha256"] = first["manifest_sha256"]
+    original_candidate_hash = first["case_run_receipts"][0]["output_sha256"]
+    first["case_run_receipts"][0]["output_sha256"] = "0" * 64
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day9_original_evidence_gate" in result["blockers"]
+    first["case_run_receipts"][0]["output_sha256"] = original_candidate_hash
+    original_comparison_hash = comparison["case_results"][0]["candidate_output_sha256"]
+    comparison["case_results"][0]["candidate_output_sha256"] = "0" * 64
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day9_original_evidence_gate" in result["blockers"]
+    comparison["case_results"][0]["candidate_output_sha256"] = original_comparison_hash
     uncertainty["overall"]["lower_bps"] = 7500
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "SOURCE_ONLY"
