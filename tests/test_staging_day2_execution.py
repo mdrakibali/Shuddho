@@ -1100,3 +1100,150 @@ def test_day2_worker_heartbeat_rejects_false_advancement(monkeypatch, tamper):
         ).astimezone(timezone(timedelta(hours=3))).isoformat()
     with pytest.raises(day2.Day2Failure, match="worker|Worker|heartbeat|Heartbeat"):
         _rechecked_worker(monkeypatch, before, after, before["task_queue"])
+
+
+@pytest.fixture
+def source_repository(tmp_path):
+    from services.coworker.config import Settings
+    from services.coworker.container import Container
+    from services.coworker.migrate import upgrade
+
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'source-expiry.sqlite3'}",
+        auth_issuer=AUTH_ISSUER,
+        environment="development",
+        storage_backend="local",
+        local_storage_path=tmp_path / "source-expiry-objects",
+    )
+    upgrade(settings.database_url)
+    result = Container.create(settings)
+    yield result
+    result.repository.sessions.kw["bind"].dispose()
+
+
+def _admitted_source_task(container, raw: bytes, key: str):
+    from services.coworker.auth import Principal
+    from services.coworker.schemas import TaskCreate, UploadRequest
+
+    owner = container.repository.ensure_account(
+        Principal(AUTH_ISSUER, "synthetic-owner-a", int(time.time()) + 3600)
+    )["account_id"]
+    uploaded = container.repository.create_upload(
+        owner,
+        UploadRequest(filename="synthetic-private.txt", byte_size=len(raw),
+                      sha256=hashlib.sha256(raw).hexdigest()),
+    )
+    pending = container.repository.get_upload(owner, uploaded["id"])
+    container.storage.put(pending["object_key"], raw, "text/plain")
+    container.repository.finish_upload(owner, uploaded["id"])
+    task, created = container.repository.create_task(
+        owner,
+        TaskCreate(
+            instruction="Summarize the selected synthetic private source.",
+            notes="",
+            document_ids=[uploaded["id"]],
+        ),
+        key,
+    )
+    assert created is True
+    return owner, uploaded, task
+
+
+def test_expired_uploaded_source_cannot_be_downloaded_or_admitted(source_repository):
+    from services.coworker.errors import CoworkerError
+    from services.coworker.models import DocumentVersion, utcnow
+    from datetime import timedelta
+
+    raw = b"Task D synthetic source expires before admission."
+    owner, uploaded, _ = _admitted_source_task(
+        source_repository, raw, "expired-source-admission",
+    )
+    with source_repository.repository.sessions.begin() as db:
+        db.get(DocumentVersion, uploaded["version_id"]).expires_at = utcnow() - timedelta(seconds=1)
+
+    with pytest.raises(CoworkerError) as download:
+        source_repository.repository.get_upload(owner, uploaded["id"])
+    assert download.value.code == "upload_expired"
+    with pytest.raises(CoworkerError) as admission:
+        _admitted_source_task(
+            source_repository, raw, "expired-source-new-admission",
+        ) if False else source_repository.repository.create_task(
+            owner,
+            __import__("services.coworker.schemas", fromlist=["TaskCreate"]).TaskCreate(
+                instruction="Summarize the selected synthetic private source.",
+                notes="",
+                document_ids=[uploaded["id"]],
+            ),
+            "expired-source-new-admission",
+        )
+    assert admission.value.code == "source_expired"
+
+
+def test_worker_rejects_source_expiry_after_task_admission(source_repository):
+    from services.coworker.errors import CoworkerError
+    from services.coworker.models import DocumentVersion, utcnow
+    from datetime import timedelta
+
+    raw = b"Task D synthetic source expires while queued."
+    _, uploaded, task = _admitted_source_task(
+        source_repository, raw, "expired-source-worker",
+    )
+    with source_repository.repository.sessions.begin() as db:
+        db.get(DocumentVersion, uploaded["version_id"]).expires_at = utcnow() - timedelta(seconds=1)
+
+    with pytest.raises(CoworkerError) as rejected:
+        source_repository.repository.worker_task(task["id"])
+    assert rejected.value.code == "source_expired"
+
+
+@pytest.mark.parametrize(
+    ("invalidation", "expected_code"),
+    [("expiry", "source_expired"), ("revocation", "not_found"), ("deletion", "not_found")],
+)
+def test_completion_revalidates_pinned_source_after_worker_snapshot(
+    source_repository, monkeypatch, invalidation, expected_code,
+):
+    from services.coworker.errors import CoworkerError
+    from services.coworker.models import Artifact, Document, DocumentVersion, Task, utcnow
+    from sqlalchemy import select
+    from datetime import timedelta
+
+    raw = b"Task D synthetic source invalidated before finalization."
+    _, uploaded, task = _admitted_source_task(
+        source_repository, raw, "source-invalidated-before-finalization",
+    )
+    repo = source_repository.repository
+    with repo.sessions.begin() as db:
+        db.get(Task, task["id"]).state = "running"
+
+    original_worker_task = repo.worker_task
+    invalidated = False
+
+    def worker_task_then_invalidate(task_id, check_live=True):
+        nonlocal invalidated
+        snapshot = original_worker_task(task_id, check_live)
+        if task_id == task["id"] and check_live is False and not invalidated:
+            with repo.sessions.begin() as db:
+                version = db.get(DocumentVersion, uploaded["version_id"])
+                if invalidation == "expiry":
+                    version.expires_at = utcnow() - timedelta(seconds=1)
+                elif invalidation == "revocation":
+                    version.state = "revoked"
+                else:
+                    db.get(Document, uploaded["id"]).deleted = True
+            invalidated = True
+        return snapshot
+
+    monkeypatch.setattr(repo, "worker_task", worker_task_then_invalidate)
+    artifact = {
+        "filename": "report.txt", "content_type": "text/plain",
+        "object_key": "synthetic/task-d/report.txt", "sha256": "a" * 64,
+        "byte_size": 4,
+    }
+    with pytest.raises(CoworkerError) as rejected:
+        repo.complete(task["id"], [artifact])
+    assert rejected.value.code == expected_code
+
+    with repo.sessions() as db:
+        assert db.get(Task, task["id"]).state == "running"
+        assert db.scalars(select(Artifact).where(Artifact.task_id == task["id"])).all() == []
