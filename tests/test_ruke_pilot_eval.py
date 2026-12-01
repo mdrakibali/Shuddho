@@ -958,6 +958,73 @@ def test_blind_comparison_uses_both_reviewers_and_swapped_positions():
         compare(tasks(), manifest(), comparator(), bad, blinding_key=BLIND_KEY)
 
 
+def test_blind_comparison_reports_language_outcomes_after_adjudication():
+    cases = tasks()
+    m = manifest()
+    rows = blind_votes(cases)
+    first_bn = cases[0]["case_id"]
+    first_en = next(case["case_id"] for case in cases if case["language"] == "en")
+    for row in rows:
+        if row["case_id"] == first_bn:
+            row["preference"] = "tie"
+        elif row["case_id"] == first_en:
+            row["preference"] = "B" if row["preference"] == "A" else "A"
+    # One swapped judgment conflicts; only the independent adjudication counts.
+    rows[0]["preference"] = "A"
+    partial = compare(cases, m, comparator(), rows, blinding_key=BLIND_KEY)
+    assert not partial["complete"]
+    assert partial["by_language"] == {
+        "bn": {"wins": 19, "ties": 0, "losses": 0, "unresolved": 1},
+        "en": {"wins": 19, "ties": 0, "losses": 1, "unresolved": 0},
+    }
+    resolved = compare(cases, m, comparator(), rows, [
+        {"case_id": first_bn, "adjudicator_id": "D3", "position": "AB",
+         "preference": "tie", "evidence_note": "Independent synthetic adjudication"},
+    ], blinding_key=BLIND_KEY)
+    assert resolved["complete"]
+    assert resolved["by_language"] == {
+        "bn": {"wins": 19, "ties": 1, "losses": 0, "unresolved": 0},
+        "en": {"wins": 19, "ties": 0, "losses": 1, "unresolved": 0},
+    }
+    assert (resolved["wins"], resolved["ties"], resolved["losses"]) == (38, 1, 1)
+    assert comparison_evidence_recorded(resolved)
+
+
+@pytest.mark.parametrize("change", [
+    {"by_language": None},
+    {"by_language": {"bn": {"wins": 20, "ties": 0, "losses": 0, "unresolved": 0}}},
+    {"wins": 39},
+    {"wins": True},
+    {"by_language": {
+        "bn": {"wins": 19, "ties": 0, "losses": 0, "unresolved": 1},
+        "en": {"wins": 20, "ties": 0, "losses": 0, "unresolved": 0},
+    }},
+    {"by_language": {
+        "bn": {"wins": 21, "ties": 0, "losses": -1, "unresolved": 0},
+        "en": {"wins": 19, "ties": 0, "losses": 1, "unresolved": 0},
+    }},
+    {"by_language": {
+        "bn": {"wins": 20.0, "ties": 0, "losses": 0, "unresolved": 0},
+        "en": {"wins": 20, "ties": 0, "losses": 0, "unresolved": 0},
+    }},
+])
+def test_completed_comparison_requires_exact_language_totals(change):
+    report = {"complete": True, "wins": 40, "ties": 0, "losses": 0,
+              "by_language": {
+                  lang: {"wins": 20, "ties": 0, "losses": 0, "unresolved": 0}
+                  for lang in ("bn", "en")
+              }}
+    assert comparison_evidence_recorded(report)
+    assert not comparison_evidence_recorded({**report, **change})
+
+
+def test_completed_comparison_cannot_claim_access_gap_to_bypass_counts():
+    assert not comparison_evidence_recorded({
+        "complete": True, "gap_reason": "competitor_access_unavailable",
+        "comparison_gap": "No competitor access",
+    })
+
+
 def test_blind_disagreement_detected_instead_of_silent_vote_merge():
     bad = blind_votes()
     bad[0]["preference"] = "B" if bad[0]["preference"] == "A" else "A"
