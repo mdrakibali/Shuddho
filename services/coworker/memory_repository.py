@@ -453,7 +453,8 @@ class MemoryRepository:
                 ):
                     continue
                 if (
-                    isinstance(reviewed, dict)
+                    "memory_pins" in brief_context
+                    and isinstance(reviewed, dict)
                     and reviewed_language_memory_conflict(
                         reviewed.get("output_language", "auto"), row.key, row.value,
                     )
