@@ -539,3 +539,60 @@ def test_memory_pin_resolver_rejects_excess_before_database_access(container, co
     with pytest.raises(CoworkerError) as denied:
         require_current_memory_pins(None, "owner", "workspace", pins, settings)
     assert denied.value.code == "memory_selection_limit"
+
+
+@pytest.mark.parametrize(
+    ("output_language", "expected_language_fact"),
+    [("bn", False), ("bn-BD", False), ("en", True), ("en-GB", True), ("auto", True)],
+)
+def test_reviewed_output_language_overrides_only_conflicting_language_memory(
+    container, output_language, expected_language_fact,
+):
+    alice, _, conv, conversations, dispatch, keep, omit, _ = seeded(container)
+    topic = container.memory.create(alice, MemoryFactCreate(
+        namespace="project", key="research_topic", value="English language teaching research.",
+    ))
+    ambiguous = container.memory.create(alice, MemoryFactCreate(
+        namespace="preferences", key="writing.language", value="English or Bangla",
+    ))
+    item = message(conversations, alice, conv, "Create a customer report for the project release.")
+    reviewed = TaskBrief(objective=item["text"], deliverables=["A customer report"],
+                         output_language=output_language)
+    selected = [pin(fact) for fact in (keep, omit, topic, ambiguous)]
+    service = ConversationTaskBriefService(dispatch.sessions, dispatch.settings)
+    preview = service.validate(alice, conv["id"], item["id"], expected_sequence=1,
+                               brief=reviewed, memory_pins=selected)
+    accepted, created = dispatch.dispatch(
+        alice, conv["id"], item["id"], expected_sequence=1,
+        reviewed_brief=reviewed, expected_digest=preview["canonical_digest"], memory_pins=selected,
+    )
+    assert created
+    context, _ = container.context.planner_context(alice, accepted["run_id"])
+    expected = {omit["id"], topic["id"], ambiguous["id"]}
+    if expected_language_fact:
+        expected.add(keep["id"])
+    assert {fact["id"] for fact in context["memory_provenance"]} == expected
+    assert (keep["value"] in str(context["explicit_memory"])) == expected_language_fact
+    saved = next(fact for fact in container.memory.list(alice) if fact["id"] == keep["id"])
+    assert saved["version"] == keep["version"] and saved["value"] == keep["value"]
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "output_language", "conflict"),
+    [
+        ("writing.language", "Bangla", "en", True),
+        ("output_language", "বাংলা", "en-GB", True),
+        ("output_language", "Bengali", "bn-BD", False),
+        ("writing.language", "en", "bn", True),
+        ("writing.language", "Usually write in English.", "bn", True),
+        ("writing.language", "English or Bangla", "bn", False),
+        ("writing.language", "Do not write in English.", "bn", False),
+        ("research_topic", "English", "bn", False),
+        ("writing.language", "English", "auto", False),
+        ("writing.language", "English", "fr", False),
+    ],
+)
+def test_reviewed_language_memory_conflict_is_conservative(key, value, output_language, conflict):
+    from services.coworker.context_policy import reviewed_language_memory_conflict
+
+    assert reviewed_language_memory_conflict(output_language, key, value) is conflict
