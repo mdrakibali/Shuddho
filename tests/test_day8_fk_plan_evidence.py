@@ -353,7 +353,8 @@ def test_project_push_workload_measures_real_owner_scoped_and_pending_query_shap
     assert "JOIN shuddho_coworker.cw_accounts" in push_sample
     assert "d.state = 'pending'" in push_sample
     assert "d.attempts < %s" in push_sample
-    assert "(d.lease_until IS NULL OR d.lease_until < %s)" in push_sample
+    assert "(d.lease_until IS NULL OR d.lease_until < CURRENT_TIMESTAMP)" in push_sample
+    assert db.calls[1][1] == (3,)
     assert "ORDER BY d.created_at LIMIT 1" in push_sample
 
     for statement, params in db.calls[5:8]:
