@@ -60,11 +60,13 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
                     synthetic_values.append(task["id"])
             with repository.sessions.begin() as db:
                 synthetic_values.extend(db.scalars(text("SELECT id FROM cw_workspaces")).all())
+                # Synthetic task-linked run IDs exercise current-run exclusion.
+                db.execute(text("UPDATE shuddho_coworker.cw_tasks SET agent_run_id = id, state = 'completed'"))
                 db.execute(text("ANALYZE shuddho_coworker.cw_tasks"))
         finally:
             repository.sessions.kw["bind"].dispose()
 
-        report = collect(url)
+        report = collect(url, application_workload=True)
         encoded = json.dumps(report, sort_keys=True, allow_nan=False)
         record_property("day8_fk_plan_evidence", encoded)
         assert report["finding_count"] == 32
@@ -77,6 +79,10 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
         assert tasks["columns"] == ["workspace_id"]
         assert tasks["measurement"]["actual_rows"] == 2
         assert report["measured_count"] >= 1
+        workload = report["task_context_workload"]
+        assert workload["status"] == "measured"
+        assert workload["repeat_count"] == len(workload["measurements"]) == 3
+        assert all(row["actual_rows"] == 1 for row in workload["measurements"])
         unavailable = [row for row in report["findings"] if row["status"] != "measured"]
         assert unavailable  # Most fixture tables intentionally contain no rows.
         assert all("measurement" not in row for row in unavailable)

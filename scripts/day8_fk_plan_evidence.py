@@ -125,12 +125,36 @@ def summarize_plan(raw: object) -> dict:
     }
 
 
-def collect(url: str) -> dict:
+def measure_task_context(db) -> dict:
+    """Repeat the owner-scoped prior-task query from context.py, not an FK-only lookup."""
+    result = {"query_id": "task_context_prior_tasks_v1", "repeat_count": 0}
+    sample = db.execute(
+        "SELECT owner_id, workspace_id, agent_run_id FROM shuddho_coworker.cw_tasks "
+        "WHERE agent_run_id IS NOT NULL ORDER BY id LIMIT 1"
+    ).fetchone()
+    if sample is None:
+        return {**result, "status": "unavailable_no_run_context"}
+    statement = (
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM shuddho_coworker.cw_tasks "
+        "WHERE owner_id = %s AND workspace_id = %s "
+        "AND (agent_run_id IS NULL OR agent_run_id <> %s) "
+        "AND state IN ('completed', 'needs_input') ORDER BY updated_at DESC LIMIT 12"
+    )
+    measurements = [summarize_plan(db.execute(statement, sample).fetchone()[0]) for _ in range(3)]
+    counts = [row["actual_rows"] for row in measurements]
+    if any(count != int(count) or count > 12 for count in counts) or len(set(counts)) != 1:
+        raise ValueError("Inconsistent or impossible task context row counts")
+    return {**result, "status": "measured", "repeat_count": len(measurements),
+            "measurements": measurements}
+
+
+def collect(url: str, *, application_workload: bool = False) -> dict:
     params = connection_parameters(url)  # Reject unsafe endpoints before importing or connecting.
     import psycopg
     from psycopg import sql
 
     findings = []
+    workload = None
     with psycopg.connect(**params) as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         version = db.execute("SHOW server_version_num").fetchone()[0]
@@ -182,7 +206,16 @@ def collect(url: str) -> dict:
             except ValueError:
                 entry["status"] = "unavailable_invalid_plan"
             findings.append(entry)
-    return {
+        if application_workload:
+            unavailable = {"query_id": "task_context_prior_tasks_v1", "repeat_count": 0}
+            try:
+                with db.transaction():
+                    workload = measure_task_context(db)
+            except psycopg.Error as exc:
+                workload = {**unavailable, "status": "unavailable_query_error", "sqlstate": exc.sqlstate}
+            except ValueError:
+                workload = {**unavailable, "status": "unavailable_invalid_plan"}
+    report = {
         "schema_version": 1,
         "advisor_snapshot_utc": "2026-11-27T19:54:21Z",
         "scope": "disposable_fk_equality_probe_not_workload_qualification",
@@ -193,20 +226,29 @@ def collect(url: str) -> dict:
         "findings": findings,
         "index_changes_authorized": False,
     }
+    if application_workload:
+        report["task_context_workload"] = workload
+    return report
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disposable-confirmed", action="store_true", required=True)
-    parser.parse_args()
+    parser.add_argument("--application-workload", action="store_true",
+                        help="Also measure the owner-scoped prior-task query three times")
+    args = parser.parse_args()
     try:
-        result = collect(os.environ.get("SHUDDHO_TEST_POSTGRES_URL", ""))
+        result = collect(os.environ.get("SHUDDHO_TEST_POSTGRES_URL", ""),
+                         application_workload=args.application_workload)
     except Exception:
         # Never echo a connection URL, database error, or bound key.
         print("FK plan collection failed; inspect the disposable test environment.", file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2, allow_nan=False))
-    return 0 if result["measured_count"] == result["finding_count"] else 2
+    complete = result["measured_count"] == result["finding_count"]
+    if args.application_workload:
+        complete = complete and result["task_context_workload"]["status"] == "measured"
+    return 0 if complete else 2
 
 
 if __name__ == "__main__":
