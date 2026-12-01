@@ -92,10 +92,45 @@ def _disposable_database():
             )
 
 
-def _readback(url: str) -> tuple[dict, set[tuple[str, str]], set[str], set[str]]:
+def _assert_worker_identity_guards(db, *, installed: bool) -> None:
+    """Check real catalog effects of 0073, including downgrade cleanup."""
+    checks = db.execute(
+        "SELECT contype::text, convalidated FROM pg_constraint "
+        "WHERE conrelid = 'shuddho_coworker.cw_worker_instances'::regclass "
+        "AND conname = 'ck_cw_worker_runtime_identity_complete'"
+    ).fetchall()
+    triggers = db.execute(
+        "SELECT t.tgenabled::text, t.tgtype, t.tgisinternal, n.nspname, p.proname "
+        "FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid "
+        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+        "WHERE t.tgrelid = 'shuddho_coworker.cw_worker_instances'::regclass "
+        "AND t.tgname = 'cw_worker_runtime_identity_guard'"
+    ).fetchall()
+    functions = db.execute(
+        "SELECT pronargs, prorettype::regtype::text FROM pg_proc "
+        "WHERE pronamespace = 'shuddho_coworker'::regnamespace "
+        "AND proname = 'cw_enforce_worker_runtime_identity'"
+    ).fetchall()
+    if installed:
+        assert checks == [("c", True)], "0073 worker identity CHECK must be validated"
+        # pg_trigger.tgtype bits: ROW (1), BEFORE (2), INSERT (4), UPDATE (16).
+        assert triggers == [
+            ("O", 23, False, "shuddho_coworker", "cw_enforce_worker_runtime_identity")
+        ], "0073 worker identity trigger must enforce INSERT and UPDATE"
+        assert functions == [(0, "trigger")]
+    else:
+        assert checks == [] and triggers == [] and functions == [], (
+            "0073 worker identity guards must not exist before upgrade or after rollback"
+        )
+
+
+def _readback(
+    url: str, *, expect_worker_identity: bool
+) -> tuple[dict, set[tuple[str, str]], set[str], set[str]]:
     with psycopg.connect(_psycopg_url(url)) as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         manifest = inventory(db)
+        _assert_worker_identity_guards(db, installed=expect_worker_identity)
         cols = {
             (table, column)
             for table, column in db.execute(
@@ -156,7 +191,9 @@ def test_dual_0071_first_parent_upgrade_merge_rollback_and_replay(first_parent):
         config = migration_config(url)
         command.upgrade(config, "0070")
         sample = _seed_synthetic_account(url)
-        baseline, initial_columns, initial_indexes, initial_constraints = _readback(url)
+        baseline, initial_columns, initial_indexes, initial_constraints = _readback(
+            url, expect_worker_identity=False
+        )
         assert baseline["revision"] == "0070"
         assert baseline["tables"]["cw_accounts"]["rows"] == 1
         assert not (NEW_COLUMNS & initial_columns)
@@ -164,7 +201,7 @@ def test_dual_0071_first_parent_upgrade_merge_rollback_and_replay(first_parent):
 
         # Both migrations really execute, starting from *different* parents.
         command.upgrade(config, first_parent)
-        single, columns, indexes, constraints = _readback(url)
+        single, columns, indexes, constraints = _readback(url, expect_worker_identity=False)
         assert single["revision"] == first_parent
         assert _data_only(single) == _data_only(baseline)
         if first_parent == "0071":
@@ -178,12 +215,12 @@ def test_dual_0071_first_parent_upgrade_merge_rollback_and_replay(first_parent):
         _old_reader(url, sample)
 
         command.upgrade(config, MERGE)
-        intermediate, columns, indexes, constraints = _readback(url)
+        intermediate, columns, indexes, constraints = _readback(url, expect_worker_identity=False)
         assert intermediate["revision"] == MERGE
         assert NEW_COLUMNS <= columns and not (IDENTITY_COLUMNS & columns)
         assert _data_only(intermediate) == _data_only(baseline)
         command.upgrade(config, "head")
-        merged, columns, indexes, constraints = _readback(url)
+        merged, columns, indexes, constraints = _readback(url, expect_worker_identity=True)
         assert merged["revision"] == HEAD
         assert IDENTITY_COLUMNS <= columns
         assert NEW_COLUMNS <= columns
@@ -194,10 +231,10 @@ def test_dual_0071_first_parent_upgrade_merge_rollback_and_replay(first_parent):
 
         # Idempotent replay must not duplicate data or change the ledger.
         command.upgrade(config, "head")
-        assert _readback(url)[0] == merged
+        assert _readback(url, expect_worker_identity=True)[0] == merged
 
         command.downgrade(config, "0070")
-        rolled_back, columns, indexes, constraints = _readback(url)
+        rolled_back, columns, indexes, constraints = _readback(url, expect_worker_identity=False)
         assert rolled_back["revision"] == "0070"
         assert _data_only(rolled_back) == _data_only(baseline)
         assert not ((NEW_COLUMNS | IDENTITY_COLUMNS) & columns)
@@ -207,7 +244,7 @@ def test_dual_0071_first_parent_upgrade_merge_rollback_and_replay(first_parent):
         _old_reader(url, sample)
 
         command.upgrade(config, "head")
-        replayed, columns, indexes, constraints = _readback(url)
+        replayed, columns, indexes, constraints = _readback(url, expect_worker_identity=True)
         assert replayed == merged
         assert (NEW_COLUMNS | IDENTITY_COLUMNS) <= columns
         assert INDEX in indexes and FK in constraints
