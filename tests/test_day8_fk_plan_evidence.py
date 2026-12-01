@@ -202,8 +202,9 @@ def test_task_context_rejects_inconsistent_or_impossible_row_counts(rows):
 @pytest.mark.parametrize("status,expected", [("measured", 0), ("unavailable_no_run_context", 2),
                                              ("unavailable_query_error", 2)])
 def test_cli_requires_requested_application_probe(monkeypatch, capsys, status, expected):
-    def collect_stub(url, *, application_workload=False, conversation_workload=False):
+    def collect_stub(url, *, application_workload=False, conversation_workload=False, project_push_workload=False):
         assert conversation_workload is False
+        assert project_push_workload is False
         assert url == "synthetic-test-url"
         assert application_workload is True
         return {"finding_count": 32, "measured_count": 32,
@@ -289,10 +290,11 @@ def test_conversation_workload_rejects_invalid_sequence(sequence):
 @pytest.mark.parametrize("status,expected", [("measured", 0), ("unavailable_no_conversation_context", 2),
                                              ("unavailable_query_error", 2), ("unavailable_invalid_plan", 2)])
 def test_cli_requires_requested_conversation_workload(monkeypatch, capsys, status, expected):
-    def collect_stub(url, *, application_workload=False, conversation_workload=False):
+    def collect_stub(url, *, application_workload=False, conversation_workload=False, project_push_workload=False):
         assert url == "synthetic-test-url"
         assert application_workload is False
         assert conversation_workload is True
+        assert project_push_workload is False
         return {"finding_count": 32, "measured_count": 32,
                 "conversation_workload": {"status": status}}
 
@@ -302,3 +304,119 @@ def test_cli_requires_requested_conversation_workload(monkeypatch, capsys, statu
                                       "--conversation-workload"])
     assert evidence.main() == expected
     assert json.loads(capsys.readouterr().out)["conversation_workload"]["status"] == status
+
+
+class ProjectPushPlanDatabase:
+    def __init__(self, project_sample=("private-project", "private-owner"),
+                 push_sample=("private-delivery", "synthetic-now"),
+                 rows=(1, 1, 1, 2, 2, 2)):
+        self.project_sample = project_sample
+        self.push_sample = push_sample
+        self.rows = iter(rows)
+        self.calls = []
+
+    def execute(self, statement, params=None):
+        self.calls.append((statement, params))
+        if statement.startswith("SELECT project_id, owner_id FROM shuddho_coworker.cw_project_resources"):
+            return SimpleNamespace(fetchone=lambda: self.project_sample)
+        if statement.startswith("SELECT d.id, CURRENT_TIMESTAMP FROM shuddho_coworker.cw_browser_push_deliveries"):
+            return SimpleNamespace(fetchone=lambda: self.push_sample)
+        return SimpleNamespace(fetchone=lambda: ([{
+            "Planning Time": 0.1, "Execution Time": 0.3,
+            "Plan": {"Node Type": "Limit", "Actual Rows": next(self.rows), "Actual Loops": 1,
+                     "Shared Hit Blocks": 2, "Shared Read Blocks": 0,
+                     "Filter": "private-owner private-project private-delivery"},
+        }],))
+
+
+def test_project_push_workload_measures_real_owner_scoped_and_pending_query_shapes():
+    db = ProjectPushPlanDatabase()
+    report = evidence.measure_project_push_workload(db)
+    assert report["status"] == "measured"
+    assert report["query_id"] == "project_resource_browser_push_reads_v1"
+    assert report["repeat_count"] == 6
+    assert report["browser_push_locking_clause_measured"] is False
+    assert len(db.calls) == 8
+
+    project_sample = db.calls[0][0]
+    assert "FROM shuddho_coworker.cw_project_resources" in project_sample
+    assert "ORDER BY project_id, resource_type, resource_id LIMIT 1" in project_sample
+    for statement, params in db.calls[2:5]:
+        assert "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)" in statement
+        assert "WHERE project_id = %s AND owner_id = %s" in statement
+        assert "ORDER BY resource_type, resource_id" in statement
+        assert params == db.project_sample
+
+    push_sample = db.calls[1][0]
+    assert "JOIN shuddho_coworker.cw_browser_push_subscriptions" in push_sample
+    assert "JOIN shuddho_coworker.cw_notifications" in push_sample
+    assert "JOIN shuddho_coworker.cw_accounts" in push_sample
+    assert "d.state = 'pending'" in push_sample
+    assert "d.attempts < %s" in push_sample
+    assert "(d.lease_until IS NULL OR d.lease_until < CURRENT_TIMESTAMP)" in push_sample
+    assert db.calls[1][1] == (3,)
+    assert "ORDER BY d.created_at LIMIT 1" in push_sample
+
+    for statement, params in db.calls[5:8]:
+        assert "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)" in statement
+        assert "d.state = 'pending'" in statement
+        assert "d.attempts < %s" in statement
+        assert "(d.lease_until IS NULL OR d.lease_until < %s)" in statement
+        assert "ORDER BY d.created_at LIMIT %s" in statement
+        assert "FOR UPDATE" not in statement
+        assert params == (3, "synthetic-now", 20)
+
+    cases = report["cases"]
+    assert list(cases) == ["project_resource_links", "browser_push_pending_candidates"]
+    assert cases["project_resource_links"]["repeat_count"] == 3
+    assert [m["actual_rows"] for m in cases["project_resource_links"]["measurements"]] == [1, 1, 1]
+    assert cases["browser_push_pending_candidates"]["repeat_count"] == 3
+    assert [m["actual_rows"] for m in cases["browser_push_pending_candidates"]["measurements"]] == [2, 2, 2]
+    encoded = json.dumps(report)
+    assert not any(value in encoded for value in ("private-project", "private-owner", "private-delivery"))
+
+
+@pytest.mark.parametrize("project_sample,push_sample,expected,calls", [
+    (None, ("private-delivery", "synthetic-now"), "unavailable_no_project_resource_context", 1),
+    (("private-project", "private-owner"), None, "unavailable_no_pending_delivery_context", 2),
+])
+def test_project_push_workload_missing_context_is_unavailable(project_sample, push_sample, expected, calls):
+    db = ProjectPushPlanDatabase(project_sample=project_sample, push_sample=push_sample)
+    report = evidence.measure_project_push_workload(db)
+    assert report["status"] == expected
+    assert report["repeat_count"] == 0
+    assert "cases" not in report
+    assert len(db.calls) == calls
+
+
+@pytest.mark.parametrize("rows,match", [
+    ((1, 0, 1, 2, 2, 2), "project resource row counts"),
+    ((1001, 1001, 1001, 2, 2, 2), "project resource row counts"),
+    ((1, 1, 1, 21, 21, 21), "browser push row counts"),
+    ((1, 1, 1, 2, 2.5, 2), "browser push row counts"),
+])
+def test_project_push_workload_rejects_invalid_row_counts(rows, match):
+    with pytest.raises(ValueError, match=match):
+        evidence.measure_project_push_workload(ProjectPushPlanDatabase(rows=rows))
+
+
+@pytest.mark.parametrize("status,expected", [
+    ("measured", 0), ("unavailable_no_project_resource_context", 2),
+    ("unavailable_no_pending_delivery_context", 2), ("unavailable_query_error", 2),
+    ("unavailable_invalid_plan", 2),
+])
+def test_cli_requires_requested_project_push_workload(monkeypatch, capsys, status, expected):
+    def collect_stub(url, *, application_workload=False, conversation_workload=False, project_push_workload=False):
+        assert url == "synthetic-test-url"
+        assert application_workload is False
+        assert conversation_workload is False
+        assert project_push_workload is True
+        return {"finding_count": 32, "measured_count": 32,
+                "project_push_workload": {"status": status}}
+
+    monkeypatch.setenv("SHUDDHO_TEST_POSTGRES_URL", "synthetic-test-url")
+    monkeypatch.setattr(evidence, "collect", collect_stub)
+    monkeypatch.setattr(sys, "argv", ["day8_fk_plan_evidence", "--disposable-confirmed",
+                                      "--project-push-workload"])
+    assert evidence.main() == expected
+    assert json.loads(capsys.readouterr().out)["project_push_workload"]["status"] == status
