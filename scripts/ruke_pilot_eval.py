@@ -1928,7 +1928,7 @@ def main(argv=None) -> int:
                         or not args.report or not args.packet_receipt):
                     raise EvidenceError("candidate/competitor outputs, D-only key, packet and private receipt paths required")
                 candidate_rows, candidate_digest = _read_jsonl_and_sha256(args.candidate)
-                _, candidate_usage = candidate_ledger(
+                candidate_hashes, candidate_usage = candidate_ledger(
                     cases, candidate_rows, manifest_sha256=manifest_digest, manifest=manifest
                 )
                 if not generation_identity_ok(evidence):
@@ -1941,6 +1941,12 @@ def main(argv=None) -> int:
                     candidate_outputs_sha256=candidate_digest,
                     competitor_outputs_sha256=competitor_digest,
                 )
+                receipt_candidate_hashes = {
+                    row["case_id"]: row["candidate_output_sha256"]
+                    for row in packet_receipt["case_bindings"]
+                }
+                if receipt_candidate_hashes != candidate_hashes:
+                    raise EvidenceError("candidate output hashes changed between ledger validation and packet creation")
                 # The packet remains anonymized; the mapping and source identities stay in D custody.
                 obj = rows
             else:
