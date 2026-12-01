@@ -2316,3 +2316,61 @@ def test_blind_packet_binds_exact_response_hashes_and_private_mapping_receipt():
     assert "candidate_position" not in first
     assert "candidate_output_sha256" not in first
     assert "competitor_output_sha256" not in first
+
+
+def test_comparison_votes_and_adjudication_echo_the_exact_blind_packet():
+    bundle = comparison_bundle()
+    cases = tasks()
+    rows = blind_votes(cases, bundle)
+    result = compare_with_blind(cases, manifest(), comparator(), rows, bundle=bundle)
+    assert result["complete"]
+    case = result["case_results"][0]
+    vote = case["judgments"][0]
+    assert vote["packet_sha256"] == bundle["receipt"]["packet_sha256"]
+    assert vote["response_a_sha256"] == case["packet_positions"][vote["position"]]["response_a_sha256"]
+    assert vote["response_b_sha256"] == case["packet_positions"][vote["position"]]["response_b_sha256"]
+
+    changed = deepcopy(rows)
+    changed[0]["response_a_sha256"] = "0" * 64
+    with pytest.raises(EvidenceError, match="packet|response"):
+        compare_with_blind(cases, manifest(), comparator(), changed, bundle=bundle)
+
+    disputed = deepcopy(rows)
+    disputed[0]["preference"] = "tie"
+    position = disputed[0]["position"]
+    packet_row = next(row for row in bundle["packet"]
+                      if row["case_id"] == disputed[0]["case_id"] and row["position"] == position)
+    adjudication = {
+        "case_id": disputed[0]["case_id"], "adjudicator_id": "D3",
+        "position": position, "preference": "tie", "evidence_note": "Independent rationale",
+        "rubric": blind_rubric(), "packet_sha256": bundle["receipt"]["packet_sha256"],
+        "response_a_sha256": packet_row["response_a_sha256"],
+        "response_b_sha256": packet_row["response_b_sha256"],
+    }
+    adjudicated = compare_with_blind(
+        cases, manifest(), comparator(), disputed, [adjudication], bundle=bundle,
+    )
+    assert adjudicated["case_results"][0]["adjudication"]["response_a_sha256"] == packet_row["response_a_sha256"]
+    bad_adjudication = deepcopy(adjudication)
+    bad_adjudication["response_b_sha256"] = "0" * 64
+    with pytest.raises(EvidenceError, match="packet|response"):
+        compare_with_blind(
+            cases, manifest(), comparator(), disputed, [bad_adjudication], bundle=bundle,
+        )
+
+
+def test_comparison_evidence_recorded_rejects_substituted_output_provenance():
+    bundle = comparison_bundle()
+    result = compare_with_blind(
+        tasks(), manifest(), comparator(), blind_votes(bundle=bundle), bundle=bundle,
+    )
+    assert comparison_evidence_recorded(result)
+    changed = deepcopy(result)
+    changed["case_results"][0]["candidate_output_sha256"] = "0" * 64
+    assert not comparison_evidence_recorded(changed)
+    changed = deepcopy(result)
+    changed["case_results"][0]["packet_positions"]["AB"]["response_a_sha256"] = "0" * 64
+    assert not comparison_evidence_recorded(changed)
+    changed = deepcopy(result)
+    changed["packet_receipt_sha256"] = "not-a-digest"
+    assert not comparison_evidence_recorded(changed)
