@@ -237,6 +237,29 @@ byte sizes, positive own-resource reads/downloads/list inclusion, and exact
 acceptance gate rejects missing directions and preserves the nested receipt
 unchanged through recovery and isolated restore checks.
 
+
+## Source expiry and invalidation boundary
+
+Each upload reservation carries a one-hour expiry. The API rejects an expired
+upload on read or completion; task admission rejects an already-expired
+version. Once admitted, the worker revalidates the exact immutable
+`DocumentVersion` pin, owner, uploaded state, parent-document deletion state
+and expiry at worker use. Final artifact publication repeats that validation
+while holding row locks on the pinned version and document, in the same
+transaction that inserts artifact metadata and marks the task complete. A
+source expiry, revocation or deletion racing the final worker snapshot must
+therefore fail closed: no artifact row and no terminal-success transition.
+
+The public document-delete endpoint intentionally returns
+`document_in_use` while an active task references the version. Cancel the
+task first, then delete the source; do not weaken that guard or mutate the
+document directly to force deletion. If a selected source expires or is
+revoked during execution, allow the worker failure path to record the failure,
+retain only the nonsecret audit/evidence metadata, and re-upload/re-admit a
+new task if work is still required. Do not extend an expired source's lifetime
+or reuse its extracted text to rescue an in-flight task.
+
+
 ## Separate restart and backup/restore gates
 
 These are **not** satisfied by the single document test.
