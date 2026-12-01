@@ -2490,3 +2490,22 @@ def test_prepare_blind_rejects_missing_or_nonobject_competitor_responses():
             manifest_sha256=digest, competitor_identity=competitor_identity,
             candidate_outputs_sha256="b" * 64, competitor_outputs_sha256="c" * 64,
         )
+
+
+def test_comparison_rejects_packet_receipt_bound_to_different_output_files():
+    bundle = comparison_bundle()
+    changed = deepcopy(bundle)
+    changed["receipt"]["candidate_outputs_sha256"] = "0" * 64
+    changed["receipt_sha256"] = _immutable_digest_for_test(changed["receipt"])
+    with pytest.raises(EvidenceError, match="not bound to exact files"):
+        compare_with_blind(
+            tasks(), manifest(), comparator(), blind_votes(bundle=bundle), bundle=changed,
+        )
+
+    changed = deepcopy(bundle)
+    changed["receipt"]["case_bindings"][0]["candidate_output_sha256"] = "0" * 64
+    changed["receipt_sha256"] = _immutable_digest_for_test(changed["receipt"])
+    with pytest.raises(EvidenceError, match="output hash differs"):
+        compare_with_blind(
+            tasks(), manifest(), comparator(), blind_votes(bundle=bundle), bundle=changed,
+        )
