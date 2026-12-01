@@ -2561,7 +2561,13 @@ def test_prepare_blind_cli_writes_separate_exact_packet_and_private_receipt(
     monkeypatch.setattr(module, "generation_identity_ok", lambda *args: True)
     monkeypatch.setattr(module, "_exact_checkout_revision", lambda *args: frozen["candidate_revision"])
     monkeypatch.setattr(module, "validate_manifest", lambda *args, **kwargs: cases)
-    monkeypatch.setattr(module, "candidate_ledger", lambda *args, **kwargs: ({}, {}))
+    monkeypatch.setattr(
+        module, "candidate_ledger",
+        lambda cases, rows, **kwargs: (
+            {row["case_id"]: module.canonical_sha256(row["output"]) for row in rows},
+            {"failed_case_ids": []},
+        ),
+    )
 
     assert module.main([
         "prepare-blind", "--manifest", str(manifest_path),
