@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 
 import pytest
 
 from scripts import staging_day2_acceptance as gate
+
+APPROVED_SOURCE_ORIGIN_DIGEST = hashlib.sha256(
+    b'https://shuddho-api-staging.onrender.com'
+).hexdigest()
 
 SHA = 'a' * 40
 SHA_OTHER = 'b' * 40
@@ -156,7 +161,7 @@ def proofs():
             'runtime_manifest_sha256': DIGEST,
             'worker_inventory_sha256': freeze['worker_inventory_sha256'],
             'worker_fleet_ready': True, 'blocked_worker_count': 0,
-            'source_api_origin_sha256': '1' * 64,
+            'source_api_origin_sha256': APPROVED_SOURCE_ORIGIN_DIGEST,
             'restored_api_origin_sha256': '2' * 64,
             'owner_a_document_sha256': 'c' * 64,
             'owner_a_document_bytes': 42,
@@ -588,7 +593,8 @@ def test_day2_rejects_legacy_restore_without_original_state_baseline():
     ("owner_b_task_denied", False),
     ("owner_a_identity_verified", False),
     ("owner_b_identity_verified", False),
-    ("restored_api_origin_sha256", "1" * 64),
+    ("restored_api_origin_sha256", APPROVED_SOURCE_ORIGIN_DIGEST),
+    ("source_api_origin_sha256", hashlib.sha256(b"https://unapproved.example.test").hexdigest()),
 ])
 def test_restored_api_access_is_mandatory_after_database_object_restore(field, invalid):
     proof_set = list(proofs())
