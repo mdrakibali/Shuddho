@@ -1,3 +1,10 @@
+## 1 December 2026 — WP05 Task D project-resource and Browser Push candidate-read hardening (Asia/Dhaka)
+
+Base `99b437721efe838e38bce7a8c09563eb6135c5be`; branch `codex/wp05-project-push-plan-20261201`; draft PR #1012. Hardens the paired probe already on main: active-project sampling, project+owner link retrieval, and Browser Push candidate joins with state/retry/one `utcnow()` lease timestamp/batch limit bound in production order. Three EXPLAINs per case; sanitized output only. Read-only; row-lock semantics and source hydration explicitly not measured.
+
+Exact workflow `46686558806`: PostgreSQL 18.7/schema-0073 disposable smoke and full PG18 qualification passed. Project links: 1 row x3, 0.037–0.042 ms planning, 0.014 ms execution, 1 hit/0 reads. Pending Browser Push candidates: 2 rows x3, 0.319–0.498 ms planning, 0.062–0.148 ms execution, 4 hits/0 reads. Synthetic fixture verifies exhausted and future-leased deliveries are excluded; redaction false positive fixed. Extracted harness 12/12 and local py_compile passed.
+
+CI: PR ancestry, frontend, browser qualification and PG18 passed. Full Python suite failed 60 / 5,291 passed / 125 skipped due `prepare_blind(competitor_identity=...)` TypeErrors in unchanged base `tests/test_ruke_pilot_eval.py`; Coworker Day 9 source-preflight failed on the same mismatch (59 failed / 262 passed). Merge gate failed on required Python/Coworker checks. Governance audit skipped. PR #1012 open/draft; no independent review (0 threads, 0 reviews), no merge. No staging/production DB, DDL, index, telemetry or deployment. Representative PG17 qualification and WP05 external gates remain blocked. SOURCE_ONLY / NO-GO. See [task evidence](DAY8_DISPOSABLE_FK_PLAN_EVIDENCE_2026-11-28.md#1-december-2026--wp05-task-d-project-resource-and-browser-push-candidate-read-hardening).
 
 ## 1 December 2026 — WP05 Task C conversation-message plan smoke (Asia/Dhaka)
 

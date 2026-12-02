@@ -188,29 +188,31 @@ def measure_project_push_workload(db) -> dict:
     """Measure project-detail links and pending Browser Push candidate reads."""
     result = {"query_id": "project_resource_browser_push_reads_v1", "repeat_count": 0}
     project_sample = db.execute(
-        "SELECT project_id, owner_id FROM shuddho_coworker.cw_project_resources "
-        "ORDER BY project_id, resource_type, resource_id LIMIT 1"
+        "SELECT r.project_id, r.owner_id FROM shuddho_coworker.cw_project_resources AS r "
+        "JOIN shuddho_coworker.cw_projects AS p ON p.id = r.project_id AND p.owner_id = r.owner_id "
+        "WHERE p.deleted IS FALSE "
+        "ORDER BY r.project_id, r.resource_type, r.resource_id LIMIT 1"
     ).fetchone()
     if project_sample is None:
         return {**result, "status": "unavailable_no_project_resource_context"}
 
     # Keep the retry ceiling tied to the production repository constant.
+    from services.coworker.models import utcnow
     from services.coworker.notification_repository import NotificationRepository
     max_attempts = NotificationRepository.BROWSER_PUSH_MAX_ATTEMPTS
+    now = utcnow()
     push_sample = db.execute(
-        "SELECT d.id, CURRENT_TIMESTAMP FROM shuddho_coworker.cw_browser_push_deliveries AS d "
+        "SELECT d.id FROM shuddho_coworker.cw_browser_push_deliveries AS d "
         "JOIN shuddho_coworker.cw_browser_push_subscriptions AS s ON s.id = d.subscription_id "
         "JOIN shuddho_coworker.cw_notifications AS n ON n.id = d.notification_id "
         "JOIN shuddho_coworker.cw_accounts AS a ON a.id = d.owner_id "
-        "WHERE d.state = 'pending' AND d.attempts < %s "
-        "AND (d.lease_until IS NULL OR d.lease_until < CURRENT_TIMESTAMP) "
+        "WHERE d.state = %s AND d.attempts < %s "
+        "AND (d.lease_until IS NULL OR d.lease_until < %s) "
         "ORDER BY d.created_at LIMIT 1",
-        (max_attempts,),
+        ("pending", max_attempts, now),
     ).fetchone()
     if push_sample is None:
         return {**result, "status": "unavailable_no_pending_delivery_context"}
-    _, now = push_sample
-
     project_statement = (
         "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * "
         "FROM shuddho_coworker.cw_project_resources "
@@ -232,12 +234,12 @@ def measure_project_push_workload(db) -> dict:
         "JOIN shuddho_coworker.cw_browser_push_subscriptions AS s ON s.id = d.subscription_id "
         "JOIN shuddho_coworker.cw_notifications AS n ON n.id = d.notification_id "
         "JOIN shuddho_coworker.cw_accounts AS a ON a.id = d.owner_id "
-        "WHERE d.state = 'pending' AND d.attempts < %s "
+        "WHERE d.state = %s AND d.attempts < %s "
         "AND (d.lease_until IS NULL OR d.lease_until < %s) "
         "ORDER BY d.created_at LIMIT %s"
     )
     push_measurements = [
-        summarize_plan(db.execute(push_statement, (max_attempts, now, 20)).fetchone()[0])
+        summarize_plan(db.execute(push_statement, ("pending", max_attempts, now, 20)).fetchone()[0])
         for _ in range(3)
     ]
     push_counts = [row["actual_rows"] for row in push_measurements]

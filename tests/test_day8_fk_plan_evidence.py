@@ -308,7 +308,7 @@ def test_cli_requires_requested_conversation_workload(monkeypatch, capsys, statu
 
 class ProjectPushPlanDatabase:
     def __init__(self, project_sample=("private-project", "private-owner"),
-                 push_sample=("private-delivery", "synthetic-now"),
+                 push_sample=("private-delivery",),
                  rows=(1, 1, 1, 2, 2, 2)):
         self.project_sample = project_sample
         self.push_sample = push_sample
@@ -317,9 +317,9 @@ class ProjectPushPlanDatabase:
 
     def execute(self, statement, params=None):
         self.calls.append((statement, params))
-        if statement.startswith("SELECT project_id, owner_id FROM shuddho_coworker.cw_project_resources"):
+        if statement.startswith("SELECT r.project_id, r.owner_id FROM shuddho_coworker.cw_project_resources AS r"):
             return SimpleNamespace(fetchone=lambda: self.project_sample)
-        if statement.startswith("SELECT d.id, CURRENT_TIMESTAMP FROM shuddho_coworker.cw_browser_push_deliveries"):
+        if statement.startswith("SELECT d.id FROM shuddho_coworker.cw_browser_push_deliveries"):
             return SimpleNamespace(fetchone=lambda: self.push_sample)
         return SimpleNamespace(fetchone=lambda: ([{
             "Planning Time": 0.1, "Execution Time": 0.3,
@@ -339,8 +339,10 @@ def test_project_push_workload_measures_real_owner_scoped_and_pending_query_shap
     assert len(db.calls) == 8
 
     project_sample = db.calls[0][0]
-    assert "FROM shuddho_coworker.cw_project_resources" in project_sample
-    assert "ORDER BY project_id, resource_type, resource_id LIMIT 1" in project_sample
+    assert "FROM shuddho_coworker.cw_project_resources AS r" in project_sample
+    assert "JOIN shuddho_coworker.cw_projects AS p ON p.id = r.project_id AND p.owner_id = r.owner_id" in project_sample
+    assert "WHERE p.deleted IS FALSE" in project_sample
+    assert "ORDER BY r.project_id, r.resource_type, r.resource_id LIMIT 1" in project_sample
     for statement, params in db.calls[2:5]:
         assert "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)" in statement
         assert "WHERE project_id = %s AND owner_id = %s" in statement
@@ -351,20 +353,23 @@ def test_project_push_workload_measures_real_owner_scoped_and_pending_query_shap
     assert "JOIN shuddho_coworker.cw_browser_push_subscriptions" in push_sample
     assert "JOIN shuddho_coworker.cw_notifications" in push_sample
     assert "JOIN shuddho_coworker.cw_accounts" in push_sample
-    assert "d.state = 'pending'" in push_sample
+    assert "d.state = %s" in push_sample
     assert "d.attempts < %s" in push_sample
-    assert "(d.lease_until IS NULL OR d.lease_until < CURRENT_TIMESTAMP)" in push_sample
-    assert db.calls[1][1] == (3,)
+    assert "(d.lease_until IS NULL OR d.lease_until < %s)" in push_sample
+    assert db.calls[1][1][:2] == ("pending", 3)
+    assert db.calls[1][1][2] is not None
     assert "ORDER BY d.created_at LIMIT 1" in push_sample
 
     for statement, params in db.calls[5:8]:
         assert "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)" in statement
-        assert "d.state = 'pending'" in statement
+        assert "d.state = %s" in statement
         assert "d.attempts < %s" in statement
         assert "(d.lease_until IS NULL OR d.lease_until < %s)" in statement
         assert "ORDER BY d.created_at LIMIT %s" in statement
         assert "FOR UPDATE" not in statement
-        assert params == (3, "synthetic-now", 20)
+        assert params[:2] == ("pending", 3)
+        assert params[2] == db.calls[1][1][2]
+        assert params[3] == 20
 
     cases = report["cases"]
     assert list(cases) == ["project_resource_links", "browser_push_pending_candidates"]
@@ -377,7 +382,7 @@ def test_project_push_workload_measures_real_owner_scoped_and_pending_query_shap
 
 
 @pytest.mark.parametrize("project_sample,push_sample,expected,calls", [
-    (None, ("private-delivery", "synthetic-now"), "unavailable_no_project_resource_context", 1),
+    (None, ("private-delivery",), "unavailable_no_project_resource_context", 1),
     (("private-project", "private-owner"), None, "unavailable_no_pending_delivery_context", 2),
 ])
 def test_project_push_workload_missing_context_is_unavailable(project_sample, push_sample, expected, calls):
