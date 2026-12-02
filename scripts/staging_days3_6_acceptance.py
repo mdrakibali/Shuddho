@@ -711,6 +711,9 @@ def check_day5(release: dict, data: object, frozen: datetime) -> datetime:
 
 def check_day6(release: dict, data: object, frozen: datetime) -> datetime:
     day, completed = bound(release, data, "day6", after=frozen)
+    day_started = when(day.get("started_at"), "day6.started_at")
+    latest_witness = day_started
+    run_intervals: dict[str, tuple[datetime, datetime]] = {}
     cases = day.get("cases")
     need(isinstance(cases, list) and len(cases) == 4, "day6 needs both workflows in both languages")
     keys, runs, requests = set(), set(), set()
@@ -728,6 +731,17 @@ def check_day6(release: dict, data: object, frozen: datetime) -> datetime:
         need(run not in runs and model_request not in requests, "day6 reused model/run identity")
         runs.add(run)
         requests.add(model_request)
+        need(row.get("owner_ref") == release["owner_a_ref"]
+             and row.get("provider") == release["provider"]
+             and row.get("model_id") == release["model_id"],
+             "day6 golden case owner/provider/model does not match frozen release")
+        case_started = when(row.get("run_started_at"), "day6.case.run_started_at")
+        case_finished = when(row.get("run_finished_at"), "day6.case.run_finished_at")
+        case_verified = when(row.get("verified_at"), "day6.case.verified_at")
+        need(day_started <= case_started < case_finished <= case_verified <= completed,
+             "day6 golden case run and readback are not in hosted chronological order")
+        run_intervals[run] = (case_started, case_finished)
+        latest_witness = max(latest_witness, case_verified)
         sha(row.get("output_sha256"), "day6.case.output_sha256")
         referenced(row.get("provider_receipt_ref"), "day6.case.provider_receipt_ref")
         need(row.get("factual_check") is True, "day6 lacks case-specific factual verification")
@@ -737,6 +751,10 @@ def check_day6(release: dict, data: object, frozen: datetime) -> datetime:
         run_artifacts: dict[str, str] = {}
         for f in files:
             native = obj(f, "day6.native_file")
+            need(native.get("run_id") == run
+                 and native.get("owner_a_ref") == release["owner_a_ref"]
+                 and native.get("owner_b_ref") == release["owner_b_ref"],
+                 "day6 native file readbacks do not match the owning run and frozen owners")
             ext = native.get("extension")
             need(ext in {"docx", "pdf"} and ext not in extensions,
                  "day6 must open actual DOCX and PDF outputs")
@@ -838,6 +856,8 @@ def check_day6(release: dict, data: object, frozen: datetime) -> datetime:
                 need(citation.get("quote_verified") is True, "day6 citation quote not verified")
         else:
             email = obj(row.get("email_draft"), "day6.email_draft")
+            need(email.get("run_id") == run and email.get("owner_ref") == release["owner_a_ref"],
+                 "day6 unsent email draft does not match the owning run and frozen owner A")
             need(email.get("state") == "unsent" and email.get("send_enabled") is False,
                  "day6 generated an external-send action")
             referenced(email.get("draft_receipt_ref"), "day6.draft_receipt_ref")
@@ -853,7 +873,6 @@ def check_day6(release: dict, data: object, frozen: datetime) -> datetime:
     # the repaired artifact to impersonate the first scored output.
     model_requests, all_runs = set(requests), set(runs)
     first_attempts: dict[str, dict] = {}
-    day_started = when(day.get("started_at"), "day6.started_at")
     for case in development:
         row = obj(case, "day6.development_case")
         key = (row.get("workflow"), row.get("language"))
@@ -881,6 +900,7 @@ def check_day6(release: dict, data: object, frozen: datetime) -> datetime:
         first_reviewed = when(row.get("first_reviewed_at"), "day6.development_case.first_reviewed_at")
         need(day_started <= first_started < first_finished <= first_reviewed <= completed,
              "day6 original attempt and quality review are not in hosted chronological order")
+        latest_witness = max(latest_witness, first_reviewed)
         need(row.get("factual_check") is True and row.get("owner_isolation") is True
              and row.get("citation_check") is True and row.get("no_send") is True,
              "day6 development case failed a hard factual/security boundary")
@@ -945,6 +965,7 @@ def check_day6(release: dict, data: object, frozen: datetime) -> datetime:
         reviewed = when(repair.get("reviewed_at"), "day6.repair_rerun.reviewed_at")
         need(day_started <= original["reviewed_at"] < start < finish <= reviewed <= completed,
              "day6 repair was not executed and reviewed after the original failure")
+        latest_witness = max(latest_witness, reviewed)
         referenced(repair.get("failure_category"), "day6.repair_rerun.failure_category")
         referenced(repair.get("repair_description"), "day6.repair_rerun.repair_description")
         for label in ("provider_receipt_ref", "repaired_output_readback_ref", "review_receipt_ref"):
@@ -971,8 +992,10 @@ def check_day6(release: dict, data: object, frozen: datetime) -> datetime:
     restarted = when(reconnect.get("worker_restarted_at"), "day6.worker_restarted_at")
     reconnected = when(reconnect.get("browser_reconnected_at"), "day6.reconnect.browser_reconnected_at")
     run_finished = when(reconnect.get("run_finished_at"), "day6.reconnect.run_finished_at")
-    need(frozen <= run_started < disconnected < restarted < reconnected < run_finished <= completed,
+    need(day_started <= run_started < disconnected < restarted < reconnected < run_finished <= completed,
          "day6 browser reconnect/worker replacement did not occur within the same active run")
+    need((run_started, run_finished) == run_intervals[reconnect["run_id_before"]],
+         "day6 reconnect interval does not match the golden case's original run")
 
     # Preserve already-published artifacts across the replacement, and
     # require exactly the final stored manifest for this SAME run after it
@@ -985,6 +1008,7 @@ def check_day6(release: dict, data: object, frozen: datetime) -> datetime:
     need(run_started <= before_at <= disconnected
          and run_finished <= after_at <= completed,
          "day6 recovery artifact readbacks do not bracket the active interruption")
+    latest_witness = max(latest_witness, after_at)
 
     def read_artifact_snapshot(label: str) -> dict[str, str]:
         entries = reconnect.get(label)
@@ -1017,9 +1041,10 @@ def check_day6(release: dict, data: object, frozen: datetime) -> datetime:
     send = obj(day.get("provider_send_audit"), "day6.provider_send_audit")
     before_at = when(send.get("before_at"), "day6.provider_send_audit.before_at")
     after_at = when(send.get("after_at"), "day6.provider_send_audit.after_at")
-    need(frozen <= before_at <= when(day["started_at"], "day6.started_at")
-         and restarted < after_at <= completed,
-         "day6 external send audit does not bracket the operated exercise")
+    # Zero sends must be witnessed through the last golden-case readback,
+    # original/repair quality review and recovery readback, not merely restart.
+    need(frozen <= before_at <= day_started and latest_witness <= after_at <= completed,
+         "day6 external send audit does not bracket the entire operated exercise")
     count(send.get("before"), "day6.provider_send_audit.before", 0)
     count(send.get("after"), "day6.provider_send_audit.after", 0)
     referenced(send.get("external_provider_receipt_ref"), "day6.provider_send_audit.external_provider_receipt_ref")
