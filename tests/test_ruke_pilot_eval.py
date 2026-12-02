@@ -1034,7 +1034,8 @@ def test_blind_comparison_uses_both_reviewers_and_swapped_positions():
 def test_blind_comparison_reports_language_outcomes_after_adjudication():
     cases = tasks()
     m = manifest()
-    rows = blind_votes(cases)
+    bundle = comparison_bundle(cases, m)
+    rows = blind_votes(cases, bundle)
     first_bn = cases[0]["case_id"]
     first_en = next(case["case_id"] for case in cases if case["language"] == "en")
     for row in rows:
@@ -1044,16 +1045,21 @@ def test_blind_comparison_reports_language_outcomes_after_adjudication():
             row["preference"] = "B" if row["preference"] == "A" else "A"
     # One swapped judgment conflicts; only the independent adjudication counts.
     rows[0]["preference"] = "A"
-    partial = compare_with_blind(cases, m, comparator(), rows, blinding_key=BLIND_KEY)
+    partial = compare_with_blind(cases, m, comparator(), rows, blinding_key=BLIND_KEY, bundle=bundle)
     assert not partial["complete"]
     assert partial["by_language"] == {
         "bn": {"wins": 19, "ties": 0, "losses": 0, "unresolved": 1},
         "en": {"wins": 19, "ties": 0, "losses": 1, "unresolved": 0},
     }
+    packet_row = next(row for row in bundle["packet"]
+                      if row["case_id"] == first_bn and row["position"] == "AB")
     resolved = compare_with_blind(cases, m, comparator(), rows, [
         {"case_id": first_bn, "adjudicator_id": "D3", "position": "AB",
-         "preference": "tie", "evidence_note": "Independent synthetic adjudication", "rubric": blind_rubric()},
-    ], blinding_key=BLIND_KEY)
+         "preference": "tie", "evidence_note": "Independent synthetic adjudication",
+         "rubric": blind_rubric(), "packet_sha256": bundle["receipt"]["packet_sha256"],
+         "response_a_sha256": packet_row["response_a_sha256"],
+         "response_b_sha256": packet_row["response_b_sha256"]},
+    ], blinding_key=BLIND_KEY, bundle=bundle)
     assert resolved["complete"]
     assert resolved["by_language"] == {
         "bn": {"wins": 19, "ties": 1, "losses": 0, "unresolved": 0},
@@ -1332,22 +1338,29 @@ def test_blind_disagreement_detected_instead_of_silent_vote_merge():
 
 
 def test_blind_comparative_disagreement_requires_independent_adjudicator():
-    judgments = blind_votes()
+    cases, frozen = tasks(), manifest()
+    bundle = comparison_bundle(cases, frozen)
+    judgments = blind_votes(cases, bundle)
     judgments[0]["preference"] = "B" if judgments[0]["preference"] == "A" else "A"
-    cid = tasks()[0]["case_id"]
-    unresolved = compare_with_blind(tasks(), manifest(), comparator(), judgments, blinding_key=BLIND_KEY)
+    cid = cases[0]["case_id"]
+    unresolved = compare_with_blind(cases, frozen, comparator(), judgments, bundle=bundle)
     assert not unresolved["complete"] and unresolved["remaining_disagreements"] == [cid]
+    packet_row = next(row for row in bundle["packet"]
+                      if row["case_id"] == cid and row["position"] == "AB")
     resolution = {"case_id": cid, "adjudicator_id": "D3", "position": "AB",
-                  "preference": ("A" if position_map(cid, manifest()["corpus_sha256"], blinding_key=BLIND_KEY)["AB"][0] == "candidate" else "B"),
-                  "evidence_note": "Separate evaluation of source-grounded factual claims", "rubric": blind_rubric()}
-    accepted = compare_with_blind(tasks(), manifest(), comparator(), judgments, [resolution], blinding_key=BLIND_KEY)
+                  "preference": ("A" if position_map(cid, frozen["corpus_sha256"], blinding_key=BLIND_KEY)["AB"][0] == "candidate" else "B"),
+                  "evidence_note": "Separate evaluation of source-grounded factual claims",
+                  "rubric": blind_rubric(), "packet_sha256": bundle["receipt"]["packet_sha256"],
+                  "response_a_sha256": packet_row["response_a_sha256"],
+                  "response_b_sha256": packet_row["response_b_sha256"]}
+    accepted = compare_with_blind(cases, frozen, comparator(), judgments, [resolution], bundle=bundle)
     assert accepted["complete"] and accepted["disagreements_adjudicated"] == 1
     assert accepted["wins"] == 40
     denial = dict(resolution, adjudicator_id="D1")
     with pytest.raises(EvidenceError, match="independent third"):
-        compare_with_blind(tasks(), manifest(), comparator(), judgments, [denial], blinding_key=BLIND_KEY)
+        compare_with_blind(cases, frozen, comparator(), judgments, [denial], bundle=bundle)
     with pytest.raises(EvidenceError, match="duplicate"):
-        compare_with_blind(tasks(), manifest(), comparator(), judgments, [resolution, resolution], blinding_key=BLIND_KEY)
+        compare_with_blind(cases, frozen, comparator(), judgments, [resolution, resolution], bundle=bundle)
 
 
 def test_packet_has_both_positions_without_product_labels():
@@ -2400,7 +2413,8 @@ def test_blind_packet_binds_exact_response_hashes_and_private_mapping_receipt():
     assert "competitor_output_sha256" not in first
 
 
-def test_comparison_votes_and_adjudication_echo_the_exact_blind_packet():
+@pytest.mark.parametrize("digest_field", ["packet_sha256", "response_a_sha256", "response_b_sha256"])
+def test_comparison_votes_and_adjudication_echo_the_exact_blind_packet(digest_field):
     bundle = comparison_bundle()
     cases = tasks()
     rows = blind_votes(cases, bundle)
@@ -2412,10 +2426,14 @@ def test_comparison_votes_and_adjudication_echo_the_exact_blind_packet():
     assert vote["response_a_sha256"] == case["packet_positions"][vote["position"]]["response_a_sha256"]
     assert vote["response_b_sha256"] == case["packet_positions"][vote["position"]]["response_b_sha256"]
 
-    changed = deepcopy(rows)
-    changed[0]["response_a_sha256"] = "0" * 64
-    with pytest.raises(EvidenceError, match="packet|response"):
-        compare_with_blind(cases, manifest(), comparator(), changed, bundle=bundle)
+    for wrong_value in (None, "0" * 64):
+        changed = deepcopy(rows)
+        if wrong_value is None:
+            changed[0].pop(digest_field)
+        else:
+            changed[0][digest_field] = wrong_value
+        with pytest.raises(EvidenceError, match="packet|response"):
+            compare_with_blind(cases, manifest(), comparator(), changed, bundle=bundle)
 
     disputed = deepcopy(rows)
     disputed[0]["preference"] = "tie"
@@ -2433,12 +2451,16 @@ def test_comparison_votes_and_adjudication_echo_the_exact_blind_packet():
         cases, manifest(), comparator(), disputed, [adjudication], bundle=bundle,
     )
     assert adjudicated["case_results"][0]["adjudication"]["response_a_sha256"] == packet_row["response_a_sha256"]
-    bad_adjudication = deepcopy(adjudication)
-    bad_adjudication["response_b_sha256"] = "0" * 64
-    with pytest.raises(EvidenceError, match="packet|response"):
-        compare_with_blind(
-            cases, manifest(), comparator(), disputed, [bad_adjudication], bundle=bundle,
-        )
+    for wrong_value in (None, "0" * 64):
+        bad_adjudication = deepcopy(adjudication)
+        if wrong_value is None:
+            bad_adjudication.pop(digest_field)
+        else:
+            bad_adjudication[digest_field] = wrong_value
+        with pytest.raises(EvidenceError, match="packet|response"):
+            compare_with_blind(
+                cases, manifest(), comparator(), disputed, [bad_adjudication], bundle=bundle,
+            )
 
 
 def test_comparison_evidence_recorded_rejects_substituted_output_provenance():
