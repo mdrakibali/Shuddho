@@ -532,6 +532,10 @@ DAY8_CASE_FIELDS = (
     "input_tokens", "output_tokens", "model_time_ms", "tool_time_ms",
     "retry_count", "cost_microusd", "end_to_end_latency_ms",
 )
+DAY8_REVIEW_DIMENSIONS = (
+    "source_fidelity", "language_quality", "constraint_compliance", "human_usefulness",
+)
+DAY8_QUALITY_DIMENSIONS = ("deterministic_quality", *DAY8_REVIEW_DIMENSIONS)
 DAY8_RETRY_TYPES = ("model", "tool", "dispatch")
 DAY8_FAILURE_TYPES = ("provider", "model", "tool")
 DAY8_COST_COMPONENTS = ("provider", "tools", "compute", "storage", "other")
@@ -567,6 +571,46 @@ def _day8_uint(value: object) -> bool:
 def _day8_counts(value: object, fields: tuple[str, ...]) -> bool:
     return isinstance(value, dict) and set(value) == set(fields) and all(
         _day8_uint(value[field]) for field in fields
+    )
+
+
+def _day8_quality_values(row: dict) -> dict:
+    """Explicit first-run assessments; absent evidence stays unknown."""
+    reviews = row.get("quality_dimensions")
+    if reviews is None:
+        reviews = {}
+    if not isinstance(reviews, dict) or set(reviews) - set(DAY8_REVIEW_DIMENSIONS):
+        raise ValueError("invalid or unexpected quality dimension assessments")
+    if any(value is not None and type(value) is not bool for value in reviews.values()):
+        raise ValueError("quality dimension assessments must be reviewed booleans or null")
+    return {
+        "deterministic_quality": row.get("passed"),
+        **{dimension: reviews.get(dimension) for dimension in DAY8_REVIEW_DIMENSIONS},
+    }
+
+
+def _day8_quality_metrics(rows: list[dict]) -> dict:
+    """Separate denominators for each dimension; never count missing as failed."""
+    assessments = [_day8_quality_values(row) for row in rows]
+    metrics = {}
+    for dimension in DAY8_QUALITY_DIMENSIONS:
+        passed = sum(row[dimension] is True for row in assessments)
+        failed = sum(row[dimension] is False for row in assessments)
+        metrics[dimension] = {
+            "cases": len(rows), "assessed": passed + failed,
+            "passed": passed, "failed": failed,
+            "unavailable": len(rows) - passed - failed,
+        }
+    return metrics
+
+
+def _day8_quality_retained(before: dict, after: dict) -> bool:
+    """A matched first run cannot trade a lost assessment for another gain."""
+    baseline, candidate = _day8_quality_values(before), _day8_quality_values(after)
+    return all(
+        type(baseline[dimension]) is bool and type(candidate[dimension]) is bool
+        and not (baseline[dimension] is True and candidate[dimension] is False)
+        for dimension in DAY8_QUALITY_DIMENSIONS
     )
 
 
@@ -678,6 +722,7 @@ def _day8_cases(
         for field in ("passed", "human_accepted", "safety_passed"):
             if type(row.get(field)) is not bool:
                 raise ValueError(f"{label}: {field} must be an explicit reviewed boolean")
+        _day8_quality_values(row)
         for field in DAY8_CASE_FIELDS:
             if row.get(field) is not None and not _day8_uint(row[field]):
                 raise ValueError(f"{label}: {field} must be a measured nonnegative integer or null")
@@ -1003,6 +1048,7 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
             "rerun_attempts": len(all_cell_attempts) - count,
             "accepted": accepted_count,
             "acceptance_rate": ratio(accepted_count, count),
+            "quality_metrics": _day8_quality_metrics(rows),
             "metrics_complete": complete,
             "latency_samples": len(times),
             "p50_end_to_end_latency_ms": percentile(times, 0.50) if latency_complete else None,
@@ -1081,7 +1127,14 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
         unsafe_attempts = sum(r.get("safety_passed") is False for r in all_rows)
         safety_ok = safety_assessed_attempts == len(all_rows) and unsafe_attempts == 0
         artifact_coverage = all(r["verified_artifact_refs"] for r in accepted)
-        quality_ok = len(accepted) >= 36 and all(n >= 9 for n in by_cell.values()) and safety_ok and artifact_coverage
+        quality_metrics = _day8_quality_metrics(records)
+        quality_dimensions_complete = all(
+            metric["unavailable"] == 0 for metric in quality_metrics.values()
+        )
+        quality_ok = (
+            len(accepted) >= 36 and all(n >= 9 for n in by_cell.values())
+            and safety_ok and artifact_coverage and quality_dimensions_complete
+        )
         latencies = [r["end_to_end_latency_ms"] for r in records
                      if _day8_uint(r.get("end_to_end_latency_ms"))]
         latency_complete = len(latencies) == 40
@@ -1120,6 +1173,8 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
             "human_accepted": len(accepted),
             "by_cell": by_cell,
             "cell_metrics": cell_metrics,
+            "quality_metrics": quality_metrics,
+            "quality_dimensions_complete": quality_dimensions_complete,
             "quality_gate_passed": quality_ok,
             "safety_gate_passed": safety_ok,
             "metrics_complete": metrics_complete,
@@ -1177,8 +1232,34 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
             "evidence_sha256": _sha256_json(report),
         }
     a, b = summaries["baseline"], summaries["bounded_context_compact_observations"]
+    # The first-run denominator remains 40; no rerun can repair a lost
+    # quality assessment or stand in for an unreviewed first run.
+    paired_quality_values = [
+        (_day8_quality_values(base_cases[case_id]), _day8_quality_values(candidate_cases[case_id]))
+        for case_id in expected
+    ]
+    quality_dimension_paired_assessments = {
+        dimension: sum(
+            type(before[dimension]) is bool and type(after[dimension]) is bool
+            for before, after in paired_quality_values
+        )
+        for dimension in DAY8_QUALITY_DIMENSIONS
+    }
+    quality_dimension_regressions = {
+        dimension: (
+            sum(before[dimension] is True and after[dimension] is False
+                for before, after in paired_quality_values)
+            if quality_dimension_paired_assessments[dimension] == len(expected) else None
+        )
+        for dimension in DAY8_QUALITY_DIMENSIONS
+    }
+    quality_dimensions_complete = all(
+        count == len(expected) for count in quality_dimension_paired_assessments.values()
+    )
     retained_quality = (
-        b["human_accepted"] >= a["human_accepted"]
+        quality_dimensions_complete
+        and all(count == 0 for count in quality_dimension_regressions.values())
+        and b["human_accepted"] >= a["human_accepted"]
         and all(b["by_cell"][key] >= a["by_cell"][key] for key in a["by_cell"])
         # Aggregate and per-cell totals can conceal a loss on a matched task
         # when a different task newly succeeds. Do not trade accepted results.
@@ -1189,6 +1270,8 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
         )
     )
     blockers = []
+    if not quality_dimensions_complete:
+        blockers.append("missing separate first-run quality dimension assessments in both profiles")
     if not freeze_hashes_complete:
         blockers.append("missing shared prompt-template/schema/flags/budgets configuration fingerprints")
     if not time_limits_complete:
@@ -1214,7 +1297,7 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
         blockers.append("neither profile respects the fixed per-task execution deadline")
     # Regressed candidate is excluded; a qualified baseline may still be frozen.
     if not (a["quality_gate_passed"] or b["quality_gate_passed"]):
-        blockers.append("neither profile meets 36/40, 9/10-per-cell, safety and artifact gates")
+        blockers.append("neither profile meets 36/40, 9/10-per-cell, safety, artifact and quality dimension completeness gates")
     if not (baseline.get("generation_identity_verified") is True
             and candidate.get("generation_identity_verified") is True):
         blockers.append("generation identity not externally verified")
@@ -1309,6 +1392,7 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
             item = cases[case_id]
             case_reruns = reruns.get(case_id, [])
             economics = {field: item.get(field) for field in task_fields}
+            economics["quality_dimensions"] = _day8_quality_values(item)
             economics["rerun_attempts"] = len(case_reruns)
             case_deadline_ms = (
                 (base_config if label == "baseline" else candidate_config)["time_limit_seconds"] * 1000
@@ -1336,8 +1420,9 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
             )
             record[label] = economics
         record["quality_retained"] = (
-            not record["baseline"]["human_accepted"]
-            or record["bounded_context_compact_observations"]["human_accepted"]
+            _day8_quality_retained(base_cases[case_id], candidate_cases[case_id])
+            and (not record["baseline"]["human_accepted"]
+                 or record["bounded_context_compact_observations"]["human_accepted"])
         )
         record["paired_measured_deltas_candidate_minus_baseline"] = {
             field: (
@@ -1376,8 +1461,11 @@ def compare_day8_development(baseline: dict, candidate: dict, suite: dict) -> di
         "profile_summaries": summaries,
         "per_task_comparison": per_task,
         "candidate_quality_retained": retained_quality,
+        "quality_dimension_paired_assessments": quality_dimension_paired_assessments,
+        "quality_dimension_regressions": quality_dimension_regressions,
         "candidate_exclusion_reason": (
-            "quality_regression_vs_baseline" if not retained_quality
+            "missing_quality_dimension_assessments" if not quality_dimensions_complete
+            else "quality_regression_vs_baseline" if not retained_quality
             else "failed_quality_or_safety_gate" if not b["quality_gate_passed"]
             else "missing_operational_measurements_or_policy"
             if not b["metrics_complete"] or not policy_complete
