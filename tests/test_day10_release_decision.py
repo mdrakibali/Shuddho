@@ -11,6 +11,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from day9_custody_fixtures import CUSTODY_KEY_SETTING, configure_test_custodian, sign_test_custody
 from scripts import day10_release_decision as day10
 from scripts.ruke_pilot_eval import OPERATED, RUBRIC, compare, position_map, prepare_blind
 
@@ -23,13 +24,18 @@ RESTORED = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
 NOW = datetime.now(timezone.utc).isoformat()
 
 
+@pytest.fixture(autouse=True)
+def pin_synthetic_custodian(monkeypatch):
+    configure_test_custodian(monkeypatch)
+
+
 def proof():
     return {"release_id": RELEASE, "source_revision": REV,
             "rollout_manifest_sha256": HASH, "status": "passed",
             "evidence_ref": "https://evidence.example.test/receipt", "verified_at": NOW}
 
 
-def evidence(schema_revision="0073_worker_runtime_identity"):
+def evidence(schema_revision="0073_worker_runtime_identity", *, custodian_id="independent-D"):
     # A schema-v2 release must enumerate every runtime capability (including false).
     capabilities = {key: key in {"coworker", "agent_runtime"}
                     for key in day10.RUNTIME_CAPABILITY_KEYS}
@@ -86,7 +92,7 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
                "reviewers": ["human-D1", "human-D2"],
                "custody_receipt": {**proof(), "verified_at": "2026-11-11T23:59:00Z",
                                    "evidence_ref": "sha256:" + "c" * 64,
-                                   "custodian_id": "independent-D",
+                                   "custodian_id": custodian_id,
                                    "developer_id": "developer-A",
                                    "corpus_author_id": "corpus-author-B",
                                    "independent_d_controls_access": True,
@@ -254,6 +260,17 @@ def evidence(schema_revision="0073_worker_runtime_identity"):
         identity[f"{role}_readback_sha256"] = digest
     first.update(candidate_revision=REV, candidate_model="model-r", generated_at=RESTORED,
                  candidate_identity=identity, candidate_readbacks=readbacks)
+    first.update(
+        candidate_product_version="synthetic-1", prompt_version="synthetic-prompt",
+        tool_version="synthetic-tools", time_limit_seconds=60, source_set_sha256="3" * 64,
+    )
+    first["custody_attestation"] = sign_test_custody(
+        first, first["manifest_sha256"],
+        custodian_id=custodian_id,
+        receipt_sha256=first["custody_receipt_sha256"],
+        access_log_sha256=first["custody_access_log_sha256"],
+        exposure_history_sha256=first["custody_exposure_history_sha256"],
+    )
     artifacts["final_runtime_readbacks"] = {
         **proof(), "evidence_ref": "sha256:" + "8" * 64,
         "readbacks": deepcopy(readbacks),
@@ -280,6 +297,36 @@ def test_not_a_production_activation_even_when_qualified(monkeypatch):
     assert result["canonical_decision"] == "GO_CONTROLLED_COHORT"
     assert result["pilot_activated"] is False
     assert result["blockers"] == []
+
+
+def test_day10_cannot_qualify_unsigned_day9_custody(monkeypatch):
+    rollout, artifacts = evidence()
+    artifacts["day9_first_run"].pop("custody_attestation", None)
+    assert day10.holdout_ok(artifacts["holdout"], RELEASE, REV, HASH)
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "authenticated_day9_custody" in result["blockers"]
+
+
+@pytest.mark.parametrize("mutation", ["missing_pin", "signed_access_log", "export_identity", "runtime_identity"])
+def test_day10_rechecks_custody_signature_and_exact_bindings(monkeypatch, mutation):
+    rollout, artifacts = evidence()
+    first = artifacts["day9_first_run"]
+    assert day10.authenticated_day9_custody_ok(first, artifacts["holdout"])
+    if mutation == "missing_pin":
+        monkeypatch.delenv(CUSTODY_KEY_SETTING)
+    elif mutation == "signed_access_log":
+        first["custody_access_log_sha256"] = "5" * 64
+        first["custody_attestation"]["access_log_sha256"] = "5" * 64
+    elif mutation == "export_identity":
+        artifacts["holdout"]["custody_receipt"]["custodian_id"] = "substituted-D"
+        first["day10_holdout"] = deepcopy(artifacts["holdout"])
+    elif mutation == "runtime_identity":
+        first["candidate_identity"]["prompt_registry_sha256"] = "5" * 64
+
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "authenticated_day9_custody" in result["blockers"]
 
 
 @pytest.mark.parametrize("mutation", [
@@ -1719,11 +1766,8 @@ def test_day10_holdout_excludes_developer_and_corpus_author_from_review_roles(
 
 
 def test_day10_independent_custodian_may_also_review_if_distinct_from_developer_and_author(monkeypatch):
-    rollout, artifacts = evidence()
-    holdout = artifacts["holdout"]
-    holdout["custody_receipt"]["custodian_id"] = "HUMAN-D1"
-    artifacts["day9_first_run"]["day10_holdout"] = deepcopy(holdout)
-    assert day10.holdout_ok(holdout, RELEASE, REV, HASH)
+    rollout, artifacts = evidence(custodian_id="HUMAN-D1")
+    assert day10.holdout_ok(artifacts["holdout"], RELEASE, REV, HASH)
     assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
 
 

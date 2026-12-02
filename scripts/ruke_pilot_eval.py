@@ -35,6 +35,24 @@ MAX_BYTES = 4_000_000
 SHA = re.compile(r"^[0-9a-f]{64}$")
 REV = re.compile(r"^[0-9a-f]{40}$")
 BUILD_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+_CUSTODY_KEY_ENV = "SHUDDHO_DAY9_CUSTODIAN_ED25519_PUBLIC_KEY"
+_CUSTODY_ROLES = ("custodian_id", "developer_id", "corpus_author_id")
+_CUSTODY_DIGESTS = (
+    "frozen_inputs_sha256", "frozen_answers_sha256", "rubric_sha256",
+    "exposure_history_sha256", "access_log_sha256", "receipt_sha256",
+)
+_CUSTODY_CLAIMS = frozenset((
+    *_CUSTODY_ROLES, *_CUSTODY_DIGESTS,
+    "independent_operator_review", "custodian_positive_read_test",
+    "developer_negative_read_test", "exposure_history_reviewed",
+    "replacement_of_exposed_cases", "verified_at",
+))
+_CUSTODY_CANDIDATE_FIELDS = (
+    "schema_version", "release_id", "candidate_revision", "rollout_manifest_sha256",
+    "run_id", "run_started_at", "candidate_product_version", "candidate_model",
+    "prompt_version", "tool_version", "time_limit_seconds", "source_set_sha256",
+    "candidate_identity",
+)
 # These are requirements, not simulated success records.
 OPERATED = {
     1: ("private_upload_retrieval", ("postgres", "object_storage")),
@@ -198,15 +216,18 @@ def read_jsonl(path: Path) -> list[dict]:
     return _read_jsonl_and_sha256(path)[0]
 
 
-def canonical_sha256(value: dict) -> str:
-    """Canonical digest for a release-bound JSON readback object."""
+def _canonical_json_bytes(value: dict) -> bytes:
     try:
         _require_bounded_json_nesting(value)
-        encoded = json.dumps(value, ensure_ascii=False, sort_keys=True,
-                             separators=(",", ":"), allow_nan=False).encode("utf-8")
+        return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"), allow_nan=False).encode("utf-8")
     except (TypeError, ValueError, RecursionError) as exc:
         raise EvidenceError("candidate readback is not canonical JSON") from exc
-    return hashlib.sha256(encoded).hexdigest()
+
+
+def canonical_sha256(value: dict) -> str:
+    """Canonical digest for a release-bound JSON readback object."""
+    return hashlib.sha256(_canonical_json_bytes(value)).hexdigest()
 
 
 def _readback_digest(value: object) -> str:
@@ -294,7 +315,7 @@ def source_checks_ok(evidence: object, manifest: dict | None = None) -> bool:
     )
 
 def custody_receipt_ok(custody: object, manifest: dict | None = None) -> bool:
-    """Fail closed unless D's independent access boundary binds the frozen corpus/answers/rubric."""
+    """Validate the structure and freeze binding of D's custody claims."""
     if not isinstance(custody, dict):
         return False
     # The same case/Unicode-width alias rules already used for the 80 human
@@ -302,7 +323,7 @@ def custody_receipt_ok(custody: object, manifest: dict | None = None) -> bool:
     # turn one person into a distinct custodian, developer and corpus author.
     identities = [
         reviewer_identity(custody.get(role))
-        for role in ("custodian_id", "developer_id", "corpus_author_id")
+        for role in _CUSTODY_ROLES
     ]
     if None in identities or len(set(identities)) != 3:
         return False
@@ -313,12 +334,8 @@ def custody_receipt_ok(custody: object, manifest: dict | None = None) -> bool:
             or custody.get("replacement_of_exposed_cases") is not True
             or not timestamp_ok(custody.get("verified_at"))):
         return False
-    digest_fields = (
-        "frozen_inputs_sha256", "frozen_answers_sha256", "rubric_sha256",
-        "exposure_history_sha256", "access_log_sha256", "receipt_sha256",
-    )
     if not all(isinstance(custody.get(field), str) and SHA.fullmatch(custody[field])
-               for field in digest_fields):
+               for field in _CUSTODY_DIGESTS):
         return False
     if manifest is not None and (
         custody["frozen_inputs_sha256"] != manifest.get("corpus_sha256")
@@ -334,6 +351,42 @@ def custody_receipt_ok(custody: object, manifest: dict | None = None) -> bool:
     ):
         return False
     return True
+
+
+def custody_attestation_ok(custody: object, manifest: object, manifest_sha256: object) -> bool:
+    """Authenticate non-secret custody metadata against the operator's pinned D key."""
+    signature_field = "signature_ed25519_hex"
+    if (not isinstance(custody, dict) or not isinstance(manifest, dict)
+            or set(custody) != _CUSTODY_CLAIMS | {signature_field}
+            or not _trace_sha_ok(manifest_sha256)
+            or not custody_receipt_ok(custody, manifest)):
+        return False
+    pinned_key = os.environ.get(_CUSTODY_KEY_ENV, "")
+    signature = custody[signature_field]
+    if (not SHA.fullmatch(pinned_key) or not isinstance(signature, str)
+            or re.fullmatch(r"[0-9a-f]{128}", signature) is None):
+        return False
+    # The operator controls the verification environment. Submitted evidence
+    # supplies the signature and claims, while the key comes from that environment.
+    try:
+        from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError:
+        return False
+    try:
+        message = _canonical_json_bytes({
+            "schema": "shuddho.day9.custody.v1",
+            "manifest_sha256": manifest_sha256,
+            "candidate": {field: manifest[field] for field in _CUSTODY_CANDIDATE_FIELDS},
+            "custody": {field: custody[field] for field in _CUSTODY_CLAIMS},
+        })
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(pinned_key)).verify(
+            bytes.fromhex(signature), message,
+        )
+    except (InvalidSignature, UnsupportedAlgorithm, KeyError, ValueError):
+        return False
+    return True
+
 
 def require_review_role_separation(evidence: dict, custody: dict) -> None:
     """Reject known conflicts in claimed identities before protected corpus access.
@@ -431,7 +484,7 @@ def registry_cases(path: Path = REGISTRY) -> list[dict]:
     rows = read_jsonl(path)
     if len(rows) != 40 or Counter((r.get("workflow"), r.get("language")) for r in rows) != MATRIX:
         raise EvidenceError("development registry must contain 40 tasks, 10 per cell")
-    suite = load_suite()
+    suite = load_suite(development_only=True)
     expected = {c["id"]: c for c in suite["cases"] if c["split"] == "development"}
     if len({r.get("case_id") for r in rows}) != 40 or set(r["case_id"] for r in rows) != set(expected):
         raise EvidenceError("development registry ID mismatch")
@@ -465,11 +518,8 @@ def outside_repo(path: Path, repo_root: Path = ROOT) -> None:
         raise EvidenceError("symlinked custody path is prohibited")
 
 
-def external_heldout(path: Path, *, corpus_sha256: str, repo_root: Path = ROOT,
-                    custody_verified: bool = False) -> list[dict]:
-    """Validate corpus structure only after the independent custodian gate passes."""
-    if custody_verified is not True:
-        raise EvidenceError("independent D custody must be verified before reading heldout bytes")
+def _read_external_heldout(path: Path, *, corpus_sha256: str, repo_root: Path = ROOT) -> list[dict]:
+    """Read the frozen corpus after the caller has authenticated custody."""
     outside_repo(path, repo_root)
     # Mode, digest and parsing must refer to the same opened inode.
     corpus_bytes, corpus_mode = _read_evidence_bytes(path)
@@ -516,56 +566,42 @@ def external_heldout(path: Path, *, corpus_sha256: str, repo_root: Path = ROOT,
     return rows
 
 
-def validate_manifest(manifest: dict, corpus: Path, *, allow_legacy: bool = False,
-                      custody_verified: bool = False) -> list[dict]:
-    """Validate a frozen candidate identity; legacy manifests are read-only."""
+def validate_manifest(manifest: dict, corpus: Path, *, custody: object = None,
+                      manifest_sha256: str | None = None) -> list[dict]:
+    """Authenticate custody and validate the frozen candidate before opening the corpus."""
     if not isinstance(manifest, dict) or manifest.get("split") != "holdout":
         raise EvidenceError("invalid run manifest")
     version = manifest.get("schema_version")
     if type(version) is not int:
         raise EvidenceError("invalid run manifest schema_version")
     if version == 1:
-        if not allow_legacy:
-            raise EvidenceError("legacy manifest cannot qualify a new independent holdout")
-        if not isinstance(manifest.get("candidate_revision"), str) or not REV.fullmatch(manifest["candidate_revision"]):
-            raise EvidenceError("unbound candidate revision")
-        if not isinstance(manifest.get("corpus_sha256"), str) or not SHA.fullmatch(manifest["corpus_sha256"]):
-            raise EvidenceError("missing frozen corpus digest")
-        for key in ("candidate_product_version", "candidate_model", "prompt_version", "tool_version",
-                    "source_set_sha256", "run_started_at"):
-            if not isinstance(manifest.get(key), str) or not manifest[key].strip():
-                raise EvidenceError("missing frozen generation identity: " + key)
-        if not isinstance(manifest["source_set_sha256"], str) or not SHA.fullmatch(manifest["source_set_sha256"]):
-            raise EvidenceError("invalid source-set digest")
-    elif version == 2:
-        if not isinstance(manifest.get("candidate_revision"), str) or not REV.fullmatch(manifest["candidate_revision"]):
-            raise EvidenceError("unbound candidate revision")
-        if not isinstance(manifest.get("corpus_sha256"), str) or not SHA.fullmatch(manifest["corpus_sha256"]):
-            raise EvidenceError("missing frozen corpus digest")
-        for key in ("release_id", "run_id", "candidate_product_version", "candidate_model",
-                    "prompt_version", "tool_version", "source_set_sha256", "run_started_at",
-                    "answer_key_sha256", "rubric_sha256"):
-            if not isinstance(manifest.get(key), str) or not manifest[key].strip():
-                raise EvidenceError("missing frozen generation identity: " + key)
-        if not isinstance(manifest["source_set_sha256"], str) or not SHA.fullmatch(manifest["source_set_sha256"]):
-            raise EvidenceError("invalid source-set digest")
-        if (not SHA.fullmatch(manifest["answer_key_sha256"])
-                or not SHA.fullmatch(manifest["rubric_sha256"])):
-            raise EvidenceError("missing frozen answer-key or rubric digest")
-        if (not isinstance(manifest.get("rollout_manifest_sha256"), str)
-                or not SHA.fullmatch(manifest["rollout_manifest_sha256"])):
-            raise EvidenceError("missing frozen rollout-manifest digest")
-        validate_candidate_identity(manifest)
-    else:
+        raise EvidenceError("legacy manifest cannot qualify a new independent holdout")
+    if version != 2:
         raise EvidenceError("unsupported run manifest schema_version")
+    if not isinstance(manifest.get("candidate_revision"), str) or not REV.fullmatch(manifest["candidate_revision"]):
+        raise EvidenceError("unbound candidate revision")
+    if not _trace_sha_ok(manifest.get("corpus_sha256")):
+        raise EvidenceError("missing frozen corpus digest")
+    for key in ("release_id", "run_id", "candidate_product_version", "candidate_model",
+                "prompt_version", "tool_version", "source_set_sha256", "run_started_at",
+                "answer_key_sha256", "rubric_sha256"):
+        if not isinstance(manifest.get(key), str) or not manifest[key].strip():
+            raise EvidenceError("missing frozen generation identity: " + key)
+    if not _trace_sha_ok(manifest["source_set_sha256"]):
+        raise EvidenceError("invalid source-set digest")
+    if not _trace_sha_ok(manifest["answer_key_sha256"]) or not _trace_sha_ok(manifest["rubric_sha256"]):
+        raise EvidenceError("missing frozen answer-key or rubric digest")
+    if not _trace_sha_ok(manifest.get("rollout_manifest_sha256")):
+        raise EvidenceError("missing frozen rollout-manifest digest")
+    validate_candidate_identity(manifest)
     if not timestamp_ok(manifest.get("run_started_at")):
         raise EvidenceError("manifest run_started_at must be a timezone-aware, non-future timestamp")
     limit = manifest.get("time_limit_seconds")
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 3600:
         raise EvidenceError("invalid comparable time limit")
-    if custody_verified is not True:
-        raise EvidenceError("independent D custody must be verified before reading heldout bytes")
-    return external_heldout(corpus, corpus_sha256=manifest["corpus_sha256"], custody_verified=True)
+    if not custody_attestation_ok(custody, manifest, manifest_sha256):
+        raise EvidenceError("independent D custody signature could not be verified; heldout corpus was not read")
+    return _read_external_heldout(corpus, corpus_sha256=manifest["corpus_sha256"])
 
 def _unique_rows(rows: list[dict], key: str, allowed: set[str], count: int) -> dict:
     if not isinstance(rows, list) or len(rows) != count:
@@ -1050,7 +1086,7 @@ def day10_holdout_receipt(manifest: dict, scores: dict, custody: dict, *,
                           case_run_receipts: list[dict],
                           manifest_sha256: str, generation_identity_verified: bool,
                           generation_identity_receipt_sha256: str | None) -> dict:
-    custody_ok = custody_receipt_ok(custody, manifest)
+    custody_ok = custody_attestation_ok(custody, manifest, manifest_sha256)
     return {
         "release_id": manifest["release_id"],
         "source_revision": manifest["candidate_revision"],
@@ -1857,7 +1893,8 @@ def main(argv=None) -> int:
     parser.add_argument("--packet-receipt", type=Path, help="D-only packet receipt: output for prepare-blind, input for evaluate")
     parser.add_argument("--blinding-key", type=Path,
                         help="D-only secret 32-byte file outside checkout; never share with judges")
-    parser.add_argument("--evidence", type=Path, help="D custody/readbacks plus, for evaluate, reviews, deterministic, operations and comparison")
+    parser.add_argument("--evidence", type=Path,
+                        help="D-signed custody and readbacks plus, for evaluate, reviews, deterministic, operations and comparison")
     parser.add_argument("--report", type=Path, help="New main output file; overwrite is forbidden")
     parser.add_argument("--recovery-report", type=Path,
                         help="New Day 10 recovery artifact output (evaluate only; overwrite is forbidden)")
@@ -1922,7 +1959,9 @@ def main(argv=None) -> int:
                 raise EvidenceError("manifest revision differs from exact checkout head; heldout corpus was not read")
             if args.action == "evaluate":
                 require_review_role_separation(evidence, evidence["custody"])
-            cases = validate_manifest(manifest, args.heldout, custody_verified=True)
+            cases = validate_manifest(
+                manifest, args.heldout, custody=evidence["custody"], manifest_sha256=manifest_digest,
+            )
             if args.action == "prepare-blind":
                 if (not args.candidate or not args.competitor_outputs or not args.blinding_key
                         or not args.report or not args.packet_receipt):
@@ -2006,16 +2045,11 @@ def main(argv=None) -> int:
                         manifest_sha256=manifest_digest,
                         access_gap=evidence.get("competitor_access_gap"),
                     )
-                custody = evidence.get("custody", {})
-                isolated = custody_receipt_ok(custody, manifest)
+                custody = evidence["custody"]
                 source_gate = source_checks_ok(evidence, manifest)
                 high_severity = evidence.get("unresolved_high_severity_failures", None)
                 if not isinstance(high_severity, list):
                     raise EvidenceError("high-severity findings inventory required")
-                eligible = bool(readback_status["consistent"] and generation_verified
-                                and scores["outcome_gate_pass"] and faults["fault_gate_pass"]
-                                and comparison_evidence_recorded(comparative)
-                                and isolated and source_gate and not high_severity)
                 first_run_scores = day10_first_run_scores(scores, case_run_receipts=usage["case_run_receipts"])
                 holdout_receipt = day10_holdout_receipt(
                     manifest, scores, custody, case_run_receipts=usage["case_run_receipts"],
@@ -2023,6 +2057,10 @@ def main(argv=None) -> int:
                     generation_identity_verified=generation_verified,
                     generation_identity_receipt_sha256=evidence.get("generation_identity_receipt_sha256"),
                 )
+                eligible = bool(readback_status["consistent"] and generation_verified
+                                and scores["outcome_gate_pass"] and faults["fault_gate_pass"]
+                                and comparison_evidence_recorded(comparative)
+                                and holdout_receipt["custody_established"] and source_gate and not high_severity)
                 obj = {
                     "schema_version": 2,
                     "result_kind": "regression_validation" if args.regression_rerun else "operator_submitted_first_run",
@@ -2062,7 +2100,8 @@ def main(argv=None) -> int:
                     "operations": faults,
                     "day10_recovery": faults["day10_recovery"],
                     "comparison": comparative,
-                    "custody_claim_submitted": bool(isolated),
+                    "custody_claim_submitted": holdout_receipt["custody_established"],
+                    "custody_attestation": custody,
                     "custody_receipt_sha256": custody.get("receipt_sha256"),
                     "custody_access_log_sha256": custody.get("access_log_sha256"),
                     "custody_exposure_history_sha256": custody.get("exposure_history_sha256"),

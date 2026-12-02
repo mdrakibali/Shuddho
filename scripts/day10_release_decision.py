@@ -21,7 +21,7 @@ from scripts.cohort_release_gate import evaluate_release  # noqa: E402
 from scripts.release_contract import pilot_canonical_only_capabilities_disabled  # noqa: E402
 from scripts.ruke_pilot_eval import (  # noqa: E402
     BUILD_DIGEST, OPERATED, REQUIRED_DAY9_CI, RUBRIC, canonical_sha256, operated_trace_ok,
-    comparison_evidence_recorded,
+    comparison_evidence_recorded, custody_attestation_ok,
     validate_candidate_readbacks,
     _read_json_and_sha256 as read_bounded_json_with_sha,
     immutable_write, reviewer_identity, sha256 as sha256_bounded,
@@ -528,6 +528,30 @@ def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
     )
 
 
+def authenticated_day9_custody_ok(first_run: object, holdout: object) -> bool:
+    """Recheck D's signature and reconcile the exported custody summary."""
+    if not isinstance(first_run, dict) or not isinstance(holdout, dict):
+        return False
+    signed = first_run.get("custody_attestation")
+    summary = holdout.get("custody_receipt")
+    manifest_digest = first_run.get("manifest_sha256")
+    if (not isinstance(signed, dict) or not isinstance(summary, dict)
+            or holdout.get("manifest_sha256") != manifest_digest
+            or first_run.get("candidate_revision") != first_run.get("source_revision")
+            or not custody_attestation_ok(signed, first_run, manifest_digest)):
+        return False
+    return (
+        all(summary.get(field) == signed[field] for field in (
+            "custodian_id", "developer_id", "corpus_author_id", "verified_at",
+        ))
+        and summary.get("evidence_ref") == "sha256:" + signed["receipt_sha256"]
+        and all(first_run.get("custody_" + field) == signed[field] for field in (
+            "receipt_sha256", "access_log_sha256", "exposure_history_sha256",
+            "frozen_inputs_sha256", "frozen_answers_sha256", "rubric_sha256",
+        ))
+    )
+
+
 def first_run_matches_holdout(
     first_run: object, holdout: object, release: str, revision: str, rollout_hash: str,
 ) -> bool:
@@ -942,6 +966,7 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
     need("preserved_day9_first_run", first_run_matches_holdout(
         first_run, artifacts.get("holdout"), release, revision, rollout_hash,
     ))
+    need("authenticated_day9_custody", authenticated_day9_custody_ok(first_run, artifacts.get("holdout")))
     need("separate_final_rerun", golden_ok(golden, release, revision, rollout_hash)
          and isinstance(first_run, dict) and first_run.get("run_id") != golden.get("run_id"))
     need("independent_day9_holdout_36_of_40", holdout_ok(artifacts.get("holdout"), release, revision, rollout_hash))

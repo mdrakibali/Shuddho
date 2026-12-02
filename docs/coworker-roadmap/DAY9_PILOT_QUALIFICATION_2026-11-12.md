@@ -112,6 +112,7 @@ uv run --extra coworker python -m scripts.ruke_pilot_eval prepare-blind \
   --candidate /secure/d/day9/candidate-outputs.jsonl \
   --competitor-outputs /secure/d/day9/competitor-outputs.jsonl \
   --blinding-key /secure/d/day9/blind.key \
+  --evidence /secure/d/day9/custody-and-generation-evidence.json \
   --report /secure/d/day9/first-blind-packet.json \
   --packet-receipt /secure/d/day9/first-blind-packet.receipt.json
 ```
@@ -186,13 +187,54 @@ The external `evidence.json` has these keys:
 - `competitor`: identity fields and comparable limits described above plus the same `manifest_sha256`, `release_id` and `rollout_manifest_sha256`; if access is unavailable, omit competitor/comparison rows and provide a nonempty `competitor_access_gap` explanation. A missing judgment file when a competitor was available is incomplete evidence, not an access gap.
 - `comparisons`: 160 blinded judgment records with complete A/B `rubric` and private evidence notes as described above (or omitted, with gap disclosed).
 - `comparison_adjudications`: independent third-reviewer A/B decisions with their own complete A/B `rubric` and source rationales for every unresolved comparative disagreement; omit or use an empty array for an access gap.
-- `custody`: three distinct pseudonymous IDs `custodian_id`, `developer_id`, `corpus_author_id`; independent operator review=`verified`; custodian positive-read test=`allowed`; developer negative-read test=`denied`; exposure-history review=`true`; replacement of exposed cases=`true`; timezone-aware `verified_at`; and SHA-256 digests for frozen inputs, frozen answers, rubric, exposure history, access log and custody receipt. These are **unverified operator statements to this CLI**, not cryptographic attestations.
+- `custody` contains the signed metadata defined below.
 
 **Independent custody role identity (new qualifying Day 9/10 handoff):** All three role IDs must be printable, nonempty, trimmed, bounded pseudonymous identifiers. Day 9 and Day 10 normalize Unicode compatibility-width and case (`NFKC` + `casefold`) when checking their **distinctness**: `developer-A`, `DEVELOPER-A` and `ｄｅｖｅｌｏｐｅｒ－Ａ` are one claimed identity, never separate humans. The Day 9 evaluator emits these original three IDs in `day10_holdout.custody_receipt` alongside the custody digest and access-test decisions. Day 10 independently requires all three distinct, well-formed claims in the separately exported holdout. The full Day 9 first-run receipt still must match the complete exported holdout object, so changed aliases cannot replace the original handoff. Do **not** write legal names, user IDs, credentials, raw access logs or protected prompts into these fields. Human D/C must authenticate the role bindings from separately retained private access/audit evidence; these syntax checks cannot prove the people actually differ. Legacy holdouts missing those role IDs remain **archival / NO-GO**, not retroactively patched into qualification evidence.
 
-The CLI requires this complete receipt and the candidate readbacks before it reads any holdout bytes. The frozen-input, answer-key and rubric digests in the custody receipt must exactly match the corresponding manifest digests. Both `evaluate` and `prepare-blind` require the external custody/readback evidence JSON. C/D must independently authenticate the human identities, positive/negative access tests, source access logs and isolated storage; the CLI's digest checks are not proof of custody.
 - `required_repository_checks`: exact map containing `test-and-build`, `Frontend tests and builds`, `coworker`, `browser-qualification`, `PostgreSQL 18 staging compatibility`, `governance-audit` and `ci-merge-gate`, each `success`; `ci_source_revision` must equal the manifest candidate SHA and `ci_evidence_sha256` must identify the exact-head workflow evidence.
 - `canonical_release_contract=passed`, `release_contract_source_revision` equal to the same candidate SHA, and a valid `release_contract_evidence_sha256`; `unresolved_high_severity_failures` is a required array.
+
+### D-signed custody metadata
+
+Owner C verifies D's public key through the independent custody process and pins
+its 32 raw Ed25519 public-key bytes as 64 lowercase hex characters in
+`SHUDDHO_DAY9_CUSTODIAN_ED25519_PUBLIC_KEY`. Set the pin in the protected Day 9
+and Day 10 runners. D keeps the signing key and the original custody artifacts
+in separately controlled storage. The evidence JSON supplies no key material.
+
+The following fields are required in the signed `custody` claims.
+
+| Fields | Required value |
+| --- | --- |
+| `custodian_id`, `developer_id`, `corpus_author_id` | Distinct pseudonymous role IDs |
+| `independent_operator_review` | `verified` |
+| `custodian_positive_read_test`, `developer_negative_read_test` | `allowed`, `denied` |
+| `exposure_history_reviewed`, `replacement_of_exposed_cases` | JSON `true` for both |
+| `verified_at` | Timezone-aware timestamp strictly before the frozen `run_started_at` |
+| `frozen_inputs_sha256`, `frozen_answers_sha256`, `rubric_sha256` | Exact digests from the frozen manifest |
+| `exposure_history_sha256`, `access_log_sha256`, `receipt_sha256` | Digests of D's private audit and original custody records |
+
+D signs canonical UTF-8 JSON with sorted keys, compact separators, Unicode
+preserved and no trailing newline. The signed object has four keys.
+
+- `schema` is `shuddho.day9.custody.v1`.
+- `manifest_sha256` is the SHA-256 of the exact frozen manifest bytes.
+- `candidate` contains the manifest's `schema_version`, `release_id`,
+  `candidate_revision`, `rollout_manifest_sha256`, `run_id`, `run_started_at`,
+  `candidate_product_version`, `candidate_model`, `prompt_version`,
+  `tool_version`, `time_limit_seconds`, `source_set_sha256` and full
+  `candidate_identity`.
+- `custody` contains the claims in the table above. D adds the resulting
+  64-byte signature as `signature_ed25519_hex` (128 lowercase hex characters)
+  to the evidence file's `custody` object.
+
+Both Day 9 commands verify the signed metadata before opening the corpus. The
+private first-run report retains it as `custody_attestation`. Day 10 rechecks
+the signature against the pinned key and reconciles it with the exported
+custody summary. An absent pin or invalid signature blocks qualification.
+Preserve earlier unsigned evidence as historical records. C and D still
+verify the human role bindings, access tests and private audit records through
+the independent process.
 
 ```bash
 # Create the reviewer-facing packet. The packet file contains no candidate identity.

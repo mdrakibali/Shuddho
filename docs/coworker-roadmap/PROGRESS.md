@@ -1,3 +1,29 @@
+## 2 December 2026 — WP05 Task D signed custody receipt (Asia/Dhaka)
+
+Base `fe292de2ce7a293d48a2c3b880c8cd9ce157956f`, branch
+`codex/wp05-signed-custody`. The receipt previously established shape,
+timestamp and digest consistency. The Day 9 evaluator now verifies D's
+Ed25519 signature over the exact manifest digest, candidate identity and
+custody claims before opening the corpus. Day 10 verifies that signature again
+against the preserved first run and reconciles the exported custody summary.
+The development registry reads only development fixtures.
+
+The test-only change `58df705fb797e13a74bb5176e1d89908a5dcf564` reproduced 13
+failures with synthetic receipt metadata and a guarded read boundary. Source
+tests cover valid signatures, absent or wrong key pins, altered metadata, and
+manifest replay. The canonical release contract and the 40-case development
+registry validation passed locally. Fixture-dependent CI and independent
+source review are pending.
+
+**SOURCE_ONLY / NO-GO.** Owner C must verify and pin D's public key in
+`SHUDDHO_DAY9_CUSTODIAN_ED25519_PUBLIC_KEY` in the independent runners. Human D
+owns the signed custody receipt and the original access audit in
+[#665](https://github.com/rumman52/Shuddho/issues/665). The
+[Day 9 runbook](DAY9_PILOT_QUALIFICATION_2026-11-12.md#d-signed-custody-metadata)
+defines the handoff. Operated qualification and pilot admission remain pending.
+This work used zero private holdout reads, telemetry sends, live DDL,
+deployments, paid provisions or pilot admissions.
+
 ## 2 December 2026 — WP05 Task B separate quality dimensions (Asia/Dhaka)
 
 Draft [PR #1014](https://github.com/rumman52/Shuddho/pull/1014), branch `codex/wp05-day8-quality-dimensions-20261202`. Test-only commit `7cd309c2dd65ef39848cad22401073df0af4984c`: [RED CI 46817241456](https://github.com/rumman52/Shuddho/actions/runs/46817241456), 15 new regression failures, two unrelated existing blind-comparison packet-binding failures; 5,355 passed / 125 skipped. Source commit `f7e53630e4b99d6fb2898d26c5b036a9a0225ec6` adds separate first-run quality counts, strict reviewed boolean/null values, complete paired coverage and zero matched quality-dimension losses before candidate selection; existing acceptance/security thresholds, independent receipt requirements and original first-run denominators preserved. Additional rerun/legacy receipt regressions `eedf0f3f647a7ab0d6c1f902a649630ce1c0c65c`; evidence contract `fe31c52edee5055b20699afe7de45fc23bcc786c`. Historical incomplete assessments are readable but cannot freeze. Full exact-head verification and independent review required. No actual provider experiment, human assessment, holdout access, database or telemetry mutation, deployment or activation. SOURCE_ONLY / NO-GO.

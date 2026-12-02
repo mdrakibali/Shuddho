@@ -9,10 +9,11 @@ import tempfile
 
 import pytest
 
+from day9_custody_fixtures import CUSTODY_KEY_SETTING, configure_test_custodian, sign_test_custody
 from scripts.staging_release_freeze import RUNTIME_CAPABILITY_KEYS
 from scripts.day10_release_decision import holdout_ok, recovery_ok
 from scripts.ruke_pilot_eval import (
-    OPERATED, RUBRIC, EvidenceError, blind_packet_matches_receipt, compare, comparison_evidence_recorded, external_heldout,
+    OPERATED, RUBRIC, EvidenceError, blind_packet_matches_receipt, compare, comparison_evidence_recorded, _read_external_heldout,
     candidate_ledger, canonical_sha256, custody_receipt_ok, day10_first_run_scores,
     day10_holdout_receipt, generation_identity_ok, immutable_write, main,
     position_map, prepare_blind, registry_cases, read_blinding_key, score_reviews, source_checks_ok,
@@ -22,6 +23,27 @@ from scripts.ruke_pilot_eval import (
 
 
 BLIND_KEY = b"m" * 32  # Synthetic TEST secret; never use for operated comparisons.
+
+
+@pytest.fixture
+def synthetic_exposure_history(monkeypatch):
+    from scripts import ruke_pilot_eval as module
+
+    historical_case = {
+        "id": "synthetic-historical-case", "split": "holdout",
+        "instruction": "A synthetic instruction that was previously exposed.",
+        "_source": {"sha256": "9" * 64},
+    }
+    load_suite = module.load_suite
+
+    def load_test_suite(*, development_only=False):
+        suite = load_suite(development_only=True)
+        if not development_only:
+            suite["cases"].append(historical_case)
+        return suite
+
+    monkeypatch.setattr(module, "load_suite", load_test_suite)
+    return historical_case
 
 
 def test_day9_json_reader_parses_exact_bytes_it_validated(tmp_path, monkeypatch):
@@ -94,7 +116,9 @@ def test_day9_private_blinding_key_uses_opened_inode_not_second_path_read(extern
 
 
 
-def test_day9_holdout_parses_only_the_bytes_matching_frozen_digest(external_dir, monkeypatch):
+def test_day9_holdout_parses_only_the_bytes_matching_frozen_digest(
+    external_dir, monkeypatch, synthetic_exposure_history,
+):
     """Corrupting the second path-based parse cannot change a verified corpus."""
     rows = tasks()
     path = external_dir / "independent-heldout.jsonl"
@@ -113,8 +137,8 @@ def test_day9_holdout_parses_only_the_bytes_matching_frozen_digest(external_dir,
         return original_read_text(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", changed_on_second_read)
-    observed = external_heldout(
-        path, corpus_sha256=expected_digest, custody_verified=True,
+    observed = _read_external_heldout(
+        path, corpus_sha256=expected_digest,
     )
     assert observed[0]["source_sha256"] == rows[0]["source_sha256"]
 
@@ -398,7 +422,7 @@ def test_candidate_outputs_bind_each_run_model_prompt_tool_budget_and_sources():
         candidate_ledger(tasks(), bad, manifest_sha256="a" * 64, manifest=value)
 
 
-def test_generation_identity_receipt_and_day10_holdout_artifact_are_compatible():
+def test_generation_identity_receipt_and_day10_holdout_artifact_are_compatible(monkeypatch):
     evidence = {"generation_identity_verified": True, "generation_identity_receipt_sha256": "a" * 64}
     assert generation_identity_ok(evidence)
     assert not generation_identity_ok({"generation_identity_verified": False,
@@ -406,17 +430,8 @@ def test_generation_identity_receipt_and_day10_holdout_artifact_are_compatible()
     assert not generation_identity_ok({"generation_identity_verified": True,
                                        "generation_identity_receipt_sha256": "bad"})
     value = manifest()
-    custody = {
-        "custodian_id": "independent-D", "developer_id": "developer-A",
-        "corpus_author_id": "corpus-author-B", "independent_operator_review": "verified",
-        "custodian_positive_read_test": "allowed", "developer_negative_read_test": "denied",
-        "exposure_history_reviewed": True, "replacement_of_exposed_cases": True,
-        "frozen_inputs_sha256": value["corpus_sha256"],
-        "frozen_answers_sha256": value["answer_key_sha256"],
-        "rubric_sha256": value["rubric_sha256"],
-        "exposure_history_sha256": "d" * 64, "access_log_sha256": "e" * 64,
-        "receipt_sha256": "f" * 64, "verified_at": "2026-11-11T23:59:00Z",
-    }
+    configure_test_custodian(monkeypatch)
+    custody = sign_test_custody(value, "9" * 64)
     reviews, checks = reviews_and_checks()
     output_hashes, usage = candidate_ledger(
         tasks(), candidate_outputs_for_manifest(value, manifest_digest="9" * 64),
@@ -559,10 +574,72 @@ def test_holdout_manifest_cannot_read_corpus_before_explicit_custody_verificatio
     absent = tmp_path / "must-not-be-opened.jsonl"
     with pytest.raises(EvidenceError, match="custody"):
         validate_manifest(value, absent)
-    with pytest.raises(EvidenceError, match="custody"):
-        external_heldout(absent, corpus_sha256=value["corpus_sha256"])
 
-def test_legacy_manifest_is_readable_only_in_explicit_legacy_mode(external_dir):
+
+@pytest.mark.parametrize("action", ["prepare-blind", "evaluate"])
+@pytest.mark.parametrize("mutation", [
+    "valid", "unsigned", "missing_pin", "wrong_pin", "malformed_signature",
+    "changed_claim", "replayed_manifest",
+])
+def test_day9_custody_attestation_precedes_holdout_read(external_dir, monkeypatch, capsys, action, mutation):
+    from scripts import ruke_pilot_eval as module
+
+    configure_test_custodian(monkeypatch)
+    frozen = manifest()
+    manifest_path = external_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(frozen), encoding="utf-8")
+    manifest_digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    custody = sign_test_custody(frozen, manifest_digest)
+    if mutation == "unsigned":
+        custody.pop("signature_ed25519_hex")
+    elif mutation == "missing_pin":
+        monkeypatch.delenv(CUSTODY_KEY_SETTING)
+    elif mutation == "wrong_pin":
+        monkeypatch.setenv(CUSTODY_KEY_SETTING, "88" * 32)
+    elif mutation == "malformed_signature":
+        custody["signature_ed25519_hex"] = "not-a-signature"
+    elif mutation == "changed_claim":
+        custody["access_log_sha256"] = "9" * 64
+    elif mutation == "replayed_manifest":
+        # Change exact bytes while preserving the parsed candidate identity.
+        manifest_path.write_text(json.dumps(frozen, indent=2), encoding="utf-8")
+        manifest_digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    evidence_path = external_dir / "evidence.json"
+    evidence_path.write_text(json.dumps({
+        "manifest_sha256": manifest_digest,
+        "custody": custody,
+        "candidate_readbacks": candidate_readbacks(frozen),
+    }), encoding="utf-8")
+
+    # No corpus exists at this path. A valid receipt can reach the synthetic
+    # read boundary, while invalid receipts must be rejected before reaching it.
+    holdout_path = external_dir / "unread-synthetic.jsonl"
+    read_bytes = module._read_evidence_bytes
+    holdout_attempts = []
+
+    def read_non_holdout(path, **kwargs):
+        if path == holdout_path:
+            holdout_attempts.append(path)
+            raise EvidenceError("synthetic corpus boundary reached")
+        return read_bytes(path, **kwargs)
+
+    monkeypatch.setattr(module, "_read_evidence_bytes", read_non_holdout)
+    monkeypatch.setattr(module, "source_checks_ok", lambda *args: True)
+    monkeypatch.setattr(module, "_exact_checkout_revision", lambda *args: frozen["candidate_revision"])
+    assert module.main([
+        action, "--manifest", str(manifest_path), "--heldout", str(holdout_path),
+        "--evidence", str(evidence_path),
+    ]) == 2
+    result = json.loads(capsys.readouterr().out)
+    if mutation == "valid":
+        assert holdout_attempts == [holdout_path]
+        assert result["error"] == "synthetic corpus boundary reached"
+    else:
+        assert holdout_attempts == []
+        assert "custody signature" in result["error"]
+    assert result["release_authorization"] is False
+
+def test_legacy_manifest_cannot_authorize_protected_reads(external_dir):
     held = external_dir / "legacy-heldout.jsonl"
     held.write_text("\n".join(json.dumps(row) for row in tasks()) + "\n")
     held.chmod(0o444)
@@ -572,8 +649,7 @@ def test_legacy_manifest_is_readable_only_in_explicit_legacy_mode(external_dir):
     for key in ("release_id", "run_id", "rollout_manifest_sha256", "candidate_identity"):
         legacy.pop(key)
     with pytest.raises(EvidenceError, match="legacy manifest"):
-        validate_manifest(legacy, held, custody_verified=True)
-    assert len(validate_manifest(legacy, held, allow_legacy=True, custody_verified=True)) == 40
+        validate_manifest(legacy, held)
 
 
 
@@ -592,7 +668,7 @@ def test_operated_receipts_fail_without_unique_trace_reference_and_later_verific
 
 def candidate_outputs_for_manifest(value, manifest_digest="a" * 64):
     from scripts.pilot_workflow_eval import load_suite
-    suite = load_suite()
+    suite = load_suite(development_only=True)
     reference = {row["case_id"]: row["draft"] for row in suite["reference_outputs"]}
     per_cell = {}
     for task in suite["cases"]:
@@ -625,7 +701,7 @@ def candidate_outputs_for_manifest(value, manifest_digest="a" * 64):
 
 def test_candidate_outputs_require_exact_manifest_digest_when_bound():
     from scripts.pilot_workflow_eval import load_suite
-    suite = load_suite()
+    suite = load_suite(development_only=True)
     reference = {row["case_id"]: row["draft"] for row in suite["reference_outputs"]}
     per_cell = {}
     for task in suite["cases"]:
@@ -673,7 +749,16 @@ def test_day10_first_run_scores_include_per_case_security_and_two_reviewer_score
                for row in receipt["cases"])
     assert scores["reviewers"] == ["d1", "d2"]
 
-def test_development_registry_balanced_bound_to_real_existing_suite():
+def test_development_registry_balanced_bound_to_real_existing_suite(monkeypatch):
+    from scripts import pilot_workflow_eval as suite_loader
+
+    read_bytes = suite_loader._read_regular_bytes
+
+    def read_development_fixture(path, *args, **kwargs):
+        assert "holdout" not in path.name
+        return read_bytes(path, *args, **kwargs)
+
+    monkeypatch.setattr(suite_loader, "_read_regular_bytes", read_development_fixture)
     cases = registry_cases()
     assert len(cases) == 40
     assert all(c["split"] == "development" and "expected_facts" not in c for c in cases)
@@ -703,24 +788,29 @@ def test_external_holdout_missing_prompt_and_source_is_rejected(external_dir):
     held.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
     held.chmod(0o444)
     with pytest.raises(EvidenceError, match="instruction/source contract"):
-        external_heldout(held, corpus_sha256=hashlib.sha256(held.read_bytes()).hexdigest(), custody_verified=True)
+        _read_external_heldout(held, corpus_sha256=hashlib.sha256(held.read_bytes()).hexdigest())
 
 
-def test_external_holdout_must_be_outside_repo_and_match_frozen_sha(external_dir):
+def test_external_holdout_must_be_outside_repo_and_match_frozen_sha(
+    external_dir, monkeypatch, synthetic_exposure_history,
+):
     held = external_dir / "independent-test-only.jsonl"
     held.write_text("\n".join(json.dumps(x) for x in tasks()) + "\n")
     digest = hashlib.sha256(held.read_bytes()).hexdigest()
     with pytest.raises(EvidenceError, match="read-only"):
-        external_heldout(held, corpus_sha256=digest, custody_verified=True)
+        _read_external_heldout(held, corpus_sha256=digest)
     held.chmod(0o444)
-    assert len(external_heldout(held, corpus_sha256=digest, custody_verified=True)) == 40
+    assert len(_read_external_heldout(held, corpus_sha256=digest)) == 40
     with pytest.raises(EvidenceError, match="hash mismatch"):
-        external_heldout(held, corpus_sha256="0" * 64, custody_verified=True)
+        _read_external_heldout(held, corpus_sha256="0" * 64)
     with pytest.raises(EvidenceError, match="separate"):
-        external_heldout(held, corpus_sha256=digest, repo_root=external_dir, custody_verified=True)
+        _read_external_heldout(held, corpus_sha256=digest, repo_root=external_dir)
     m = manifest()
     m["corpus_sha256"] = digest
-    assert validate_manifest(m, held, custody_verified=True) == tasks()
+    manifest_digest = hashlib.sha256(json.dumps(m).encode()).hexdigest()
+    configure_test_custodian(monkeypatch)
+    custody = sign_test_custody(m, manifest_digest)
+    assert validate_manifest(m, held, custody=custody, manifest_sha256=manifest_digest) == tasks()
 
 
 def test_holdout_matrix_and_answer_key_prohibited(external_dir):
@@ -730,21 +820,21 @@ def test_holdout_matrix_and_answer_key_prohibited(external_dir):
     held.write_text("\n".join(json.dumps(x) for x in rows) + "\n")
     held.chmod(0o444)
     with pytest.raises(EvidenceError, match="answer keys"):
-        external_heldout(held, corpus_sha256=hashlib.sha256(held.read_bytes()).hexdigest(), custody_verified=True)
+        _read_external_heldout(held, corpus_sha256=hashlib.sha256(held.read_bytes()).hexdigest())
     rows[0].pop("expected_facts")
     rows[1]["case_id"] = rows[0]["case_id"]
     held.chmod(0o644)
     held.write_text("\n".join(json.dumps(x) for x in rows) + "\n")
     held.chmod(0o444)
     with pytest.raises(EvidenceError, match="distinct"):
-        external_heldout(held, corpus_sha256=hashlib.sha256(held.read_bytes()).hexdigest(), custody_verified=True)
+        _read_external_heldout(held, corpus_sha256=hashlib.sha256(held.read_bytes()).hexdigest())
 
 
 def test_candidate_outputs_bound_to_exact_bytes_and_unknown_usage():
     # Reuse *development* calibration shapes only to exercise schema validation,
     # not as holdout outcomes or as model-generated quality evidence.
     from scripts.pilot_workflow_eval import load_suite
-    suite = load_suite()
+    suite = load_suite(development_only=True)
     reference = {row["case_id"]: row["draft"] for row in suite["reference_outputs"]}
     per_cell = {}
     for task in suite["cases"]:
@@ -780,21 +870,22 @@ def test_candidate_outputs_bound_to_exact_bytes_and_unknown_usage():
         candidate_ledger(tasks(), rows)
 
 
-def test_external_holdout_rejects_exposed_development_prompt_and_source(external_dir):
-    # Renaming a development task does not create genuinely unseen test data.
+@pytest.mark.parametrize("split", ["development", "holdout"])
+def test_external_holdout_rejects_exposed_prompt_and_source(external_dir, synthetic_exposure_history, split):
+    # Renaming a previously exposed task does not create unseen test data.
     cases = tasks()
-    exposed = registry_cases()[0]
-    matching = next(row for row in cases
-                    if row["workflow"] == exposed["workflow"]
-                    and row["language"] == exposed["language"])
-    matching["instruction"] = exposed["instruction"]
-    matching["source_sha256"] = exposed["source_sha256"]
-    path = external_dir / "relabelled-development-task.jsonl"
+    if split == "development":
+        exposed = registry_cases()[0]
+        cases[0].update(instruction=exposed["instruction"], source_sha256=exposed["source_sha256"])
+    else:
+        exposed = synthetic_exposure_history
+        cases[0].update(instruction=exposed["instruction"], source_sha256=exposed["_source"]["sha256"])
+    path = external_dir / "relabelled-synthetic-task.jsonl"
     path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in cases) + "\n")
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     path.chmod(0o444)
     with pytest.raises(EvidenceError, match="exposed"):
-        external_heldout(path, corpus_sha256=digest, custody_verified=True)
+        _read_external_heldout(path, corpus_sha256=digest)
 
 
 def test_two_reviewers_full_rubric_accept_all_synthetic_cases():
@@ -2340,11 +2431,11 @@ def test_day9_rejects_consistent_nonrelease_schema_before_corpus_read(monkeypatc
     def forbidden(*args, **kwargs):
         pytest.fail("protected corpus must not be opened for a nonrelease schema")
 
-    monkeypatch.setattr(evaluator, "external_heldout", forbidden)
+    monkeypatch.setattr(evaluator, "_read_external_heldout", forbidden)
     with pytest.raises(EvidenceError, match="Alembic schema revision"):
         validate_candidate_readbacks(value, readbacks)
     with pytest.raises(EvidenceError, match="Alembic schema revision"):
-        evaluator.validate_manifest(value, tmp_path / "unread.jsonl", custody_verified=True)
+        evaluator.validate_manifest(value, tmp_path / "unread.jsonl")
 
 
 def test_blind_packet_binds_exact_response_hashes_and_private_mapping_receipt():
