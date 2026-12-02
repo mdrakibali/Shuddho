@@ -347,3 +347,23 @@ receipts against immutable storage and the actual provider generations,
 including the source/version and evaluation policy bindings, before marking
 `receipts_independently_verified=true`. It does not authorize a Day 9
 freeze, PostHog transmission or staging/production promotion.
+
+
+### Day 8 separate first-run quality evidence — 2 December 2026 (WP05 Task B)
+
+The existing `compare_day8_development` input envelopes (v1/v2) remain readable. Before a freeze, each of the 40 primary results per arm must carry `quality_dimensions` with these four separately assessed keys:
+
+```json
+{
+  "source_fidelity": true,
+  "language_quality": true,
+  "constraint_compliance": true,
+  "human_usefulness": true
+}
+```
+
+The example is a synthetic illustration, not a real score. Each value is a literal reviewed boolean under the same owner-approved `quality_rubric_sha256` and independently authenticated review ledger. The existing `passed` value supplies the deterministic-quality dimension. `human_accepted`, artifact verification and `safety_passed` remain distinct; do not derive the four assessments from acceptance, or infer a human judgment from a deterministic check. This patch sets no new absolute rubric cutoff and does not change the existing 36/40 and 9/10-per-cell acceptance thresholds. The authorized operator must obtain the exact rubric before generating assessments.
+
+Unknown/missing values (including an absent object or key) stay unavailable and block both freeze and qualified savings; unexpected keys, non-object assessments and non-boolean/non-null values are invalid evidence. No review notes or raw source text are copied into the dimension report. The output has separate `quality_metrics` per arm and per cell with cases, assessed, passed, failed and unavailable counts; `quality_dimension_paired_assessments` reports the number of matched assessed cases for each of the five dimensions. `quality_dimension_regressions` counts baseline-true to candidate-false matched losses, or null when that dimension lacks complete paired coverage. A candidate with even one matched loss is ineligible and cannot claim qualified cost savings; an independently eligible baseline may still be selected. Equal aggregate/cell totals cannot mask a loss on a specific case. Missing assessments in either arm block the entire comparison. Per-task quality retention also requires complete matched assessments and the existing acceptance-retention condition.
+
+Only first-run rows contribute to these quality denominators. Reruns may be retained separately but do not overwrite a missing or failed first-run assessment; all existing rerun usage, time, cost, safety and provenance checks remain. The comparator still hashes the exact input reports and source file for the freeze and requires independent receipt verification. This is source-level consistency validation, not proof of any human rating, provider generation, owner approval or independent holdout. The new evidence contract authorizes no provider call, PostHog transmission or deployment.
