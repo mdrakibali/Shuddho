@@ -485,6 +485,8 @@ def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
     receipt = first_run.get("generation_identity_receipt_sha256")
     comparison = first_run.get("comparison")
     expected_cases = None
+    expected_candidate_output_hashes = None
+    expected_candidate_outputs_sha256 = None
     if isinstance(comparison, dict) and comparison.get("complete") is True:
         rows = holdout.get("cases")
         if (not isinstance(rows, list) or len(rows) != 40
@@ -495,12 +497,34 @@ def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
         expected_cases = {row["id"]: row["language"] for row in rows}
         if (len(expected_cases) != 40 or comparison.get("manifest_sha256") != first_run.get("manifest_sha256")):
             return False
+        case_receipts = first_run.get("case_run_receipts")
+        if not isinstance(case_receipts, list) or len(case_receipts) != 40:
+            return False
+        expected_candidate_output_hashes = {}
+        for receipt_row in case_receipts:
+            if (not isinstance(receipt_row, dict)
+                    or not isinstance(receipt_row.get("case_id"), str)
+                    or receipt_row["case_id"] not in expected_cases
+                    or receipt_row["case_id"] in expected_candidate_output_hashes
+                    or not isinstance(receipt_row.get("output_sha256"), str)
+                    or DIGEST.fullmatch(receipt_row["output_sha256"]) is None):
+                return False
+            expected_candidate_output_hashes[receipt_row["case_id"]] = receipt_row["output_sha256"]
+        expected_candidate_outputs_sha256 = first_run.get("candidate_outputs_sha256")
+        if (set(expected_candidate_output_hashes) != set(expected_cases)
+                or not isinstance(expected_candidate_outputs_sha256, str)
+                or DIGEST.fullmatch(expected_candidate_outputs_sha256) is None):
+            return False
     return (
         isinstance(findings, list) and not findings
         and isinstance(receipt, str) and DIGEST.fullmatch(receipt) is not None
         and holdout.get("generation_identity_verified") is True
         and holdout.get("generation_identity_receipt_sha256") == receipt
-        and comparison_evidence_recorded(comparison, expected_cases=expected_cases)
+        and comparison_evidence_recorded(
+            comparison, expected_cases=expected_cases,
+            expected_candidate_output_hashes=expected_candidate_output_hashes,
+            expected_candidate_outputs_sha256=expected_candidate_outputs_sha256,
+        )
     )
 
 

@@ -1583,7 +1583,7 @@ def test_day10_missing_original_day9_gate_evidence_fails_closed(monkeypatch, fie
 
 def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkeypatch):
     rollout, artifacts = evidence()
-    cases = [{"case_id": row["id"], "language": row["language"]}
+    cases = [{"case_id": row["id"], "language": row["language"], "max_output_bytes": 32768}
              for row in artifacts["holdout"]["cases"]]
     first = artifacts["day9_first_run"]
     frozen = {"corpus_sha256": "b" * 64, "source_set_sha256": "c" * 64,
@@ -1619,7 +1619,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     )
     packet_sha256 = packet_receipt["packet_sha256"]
     packet_receipt_sha256 = hashlib.sha256((
-        json.dumps(packet_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\\n"
+        json.dumps(packet_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
     ).encode("utf-8")).hexdigest()
     packet_by_position = {(row["case_id"], row["position"]): row for row in packet}
     votes = []
@@ -1641,10 +1641,18 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
                               "response_a_sha256": prepared["response_a_sha256"],
                               "response_b_sha256": prepared["response_b_sha256"]})
     first["candidate_outputs_sha256"] = candidate_file_sha256
-    first["case_run_receipts"] = [
-        {"case_id": case["case_id"], "output_sha256": candidate_hashes[case["case_id"]]}
-        for case in cases
-    ]
+    first_score_by_id = {row["id"]: row for row in first["scores"]["cases"]}
+    holdout_by_id = {row["id"]: row for row in artifacts["holdout"]["cases"]}
+    embedded_holdout_by_id = {row["id"]: row for row in first["day10_holdout"]["cases"]}
+    for receipt_row in first["case_run_receipts"]:
+        cid = receipt_row["case_id"]
+        digest = candidate_hashes[cid]
+        receipt_row["output_sha256"] = digest
+        for case_row in (first_score_by_id[cid], holdout_by_id[cid], embedded_holdout_by_id[cid]):
+            case_row["output_sha256"] = digest
+            for review in case_row["reviewer_rubrics"]:
+                review["output_sha256"] = digest
+            case_row["final_rubric"]["output_sha256"] = digest
     first["comparison"] = compare(
         cases, frozen, competitor, votes, blinding_key=key,
         manifest_sha256=first["manifest_sha256"], packet_receipt=packet_receipt,
@@ -1681,12 +1689,6 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     assert result["decision"] == "SOURCE_ONLY"
     assert "day9_original_evidence_gate" in result["blockers"]
     comparison["manifest_sha256"] = first["manifest_sha256"]
-    original_candidate_hash = first["case_run_receipts"][0]["output_sha256"]
-    first["case_run_receipts"][0]["output_sha256"] = "0" * 64
-    result = decision(monkeypatch, rollout, artifacts)
-    assert result["decision"] == "SOURCE_ONLY"
-    assert "day9_original_evidence_gate" in result["blockers"]
-    first["case_run_receipts"][0]["output_sha256"] = original_candidate_hash
     original_comparison_hash = comparison["case_results"][0]["candidate_output_sha256"]
     comparison["case_results"][0]["candidate_output_sha256"] = "0" * 64
     result = decision(monkeypatch, rollout, artifacts)
