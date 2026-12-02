@@ -16,6 +16,14 @@ It requires:
 - **Day 6:** both workflows in both languages; owner A opens and hashes native DOCX and PDF files, owner B is denied each, three confirmed citations per research case, 40 independently recorded development invocations (10 per workflow/language; at least 9/10 quality score 7/8 per cell); one same-run restart/reconnect with zero new effects; unsent email draft and **independent external provider-side** 0→0 send audit.
 - **D verification:** non-operator reviewer, platform readbacks and verified timestamp after all four days. This is a *consistency check on supplied receipts*, not proof of the reviewer's identity or real platform access.
 
+### Day 6 run-bound receipt contract (WP03 Task F)
+
+Each of the four golden workflow/language cases must record the frozen owner A (`owner_ref`), provider and model (`provider`, `model_id`), unique `run_id` and `provider_request_id`, and timezone-aware `run_started_at`, `run_finished_at`, and `verified_at`. The run must begin within Day 6 and finish before or at its verified readback. These fields refer to the actual hosted run and readback, not reconstructed timestamps.
+
+Each native file receipt must repeat its case's `run_id`, `owner_a_ref` and `owner_b_ref`, as well as the existing artifact ID, storage object, byte counts, digests, positive A readback and negative B readback. Each unsent email draft must repeat its owning `run_id` and `owner_ref`. The same-run reconnect receipt must match the case's original run start and finish times, and preserve the existing active interruption, effect-count and artifact snapshot checks.
+
+The independent external provider-side zero-send audit must start no later than Day 6's beginning (and no earlier than the freeze) and end at or after the latest of all four case readbacks, all 40 original development quality reviews, every repair review and the post-recovery artifact snapshot, no later than Day 6 completion. Ending the audit immediately after worker restart is insufficient. Missing or mismatched fields are rejected; do not fill in missing historic evidence by assumption. These checks reconcile reported identifiers and timestamps only; independently authenticated private platform records remain mandatory.
+
 The machine verdict is intentionally `evidence_internally_consistent_not_live_attested`, **never PASS/GO**. A manually synthesized JSON file can satisfy a JSON contract; only actual independent, authenticated API/Render/Temporal/Supabase/S3/provider readbacks and source code comparison can substantiate the claims.
 
 ## Operator invocation (only after the separately authorized staging release)
