@@ -1684,6 +1684,8 @@ def test_day8_missing_separate_quality_assessment_blocks_freeze(missing):
     assert any("quality dimension" in blocker for blocker in result["blockers"])
     summary = result["profile_summaries"]["bounded_context_compact_observations"]
     assert summary["quality_dimensions_complete"] is False
+    assert result["quality_dimension_paired_assessments"]["source_fidelity"] == 39
+    assert result["quality_dimension_regressions"]["source_fidelity"] is None
     assert summary["quality_metrics"]["source_fidelity"] == {
         "cases": 40, "assessed": 39, "passed": 39, "failed": 0, "unavailable": 1,
     }
@@ -1704,9 +1706,13 @@ def test_day8_quality_dimensions_report_first_runs_per_cell_not_reruns():
     for report in (baseline, candidate):
         report["results"][0]["quality_dimensions"]["source_fidelity"] = False
         report["results"][0]["human_accepted"] = False
+        rerun = _day8_synthetic_rerun(report, cost=1)
+        rerun["quality_dimensions"] = dict(report["results"][0]["quality_dimensions"], source_fidelity=True)
+        report["reruns"].append(rerun)
     result = compare_day8_development(baseline, candidate, suite)
     summary = result["profile_summaries"]["bounded_context_compact_observations"]
     assert summary["quality_dimensions_complete"] is True
+    assert summary["rerun_attempts"] == 1
     assert summary["quality_metrics"]["source_fidelity"] == {
         "cases": 40, "assessed": 40, "passed": 39, "failed": 1, "unavailable": 0,
     }
@@ -1731,3 +1737,33 @@ def test_day8_equal_dimension_totals_do_not_hide_matched_case_regression():
     assert result["quality_dimension_regressions"]["language_quality"] == 1
     assert result["selected_least_cost_qualified_profile"] == "baseline"
     assert result["measured_cost_savings_microusd"] is None
+
+
+def test_day8_reviewed_rerun_cannot_replace_missing_first_run_dimension():
+    suite, baseline, candidate = _day8_fixture()
+    baseline["results"][0]["quality_dimensions"]["human_usefulness"] = None
+    rerun = _day8_synthetic_rerun(baseline, cost=1)
+    rerun["quality_dimensions"] = dict(baseline["results"][0]["quality_dimensions"], human_usefulness=True)
+    baseline["reruns"].append(rerun)
+    result = compare_day8_development(baseline, candidate, suite)
+    assert result["status"] == "BLOCKED"
+    assert result["freeze"] is None
+    assert result["quality_dimension_paired_assessments"]["human_usefulness"] == 39
+    assert result["quality_dimension_regressions"]["human_usefulness"] is None
+    assert result["profile_summaries"]["baseline"]["quality_metrics"]["human_usefulness"]["unavailable"] == 1
+
+
+def test_day8_legacy_receipts_without_any_dimensions_remain_readable_but_not_freezable():
+    suite, baseline, candidate = _day8_fixture()
+    for report in (baseline, candidate):
+        for row in report["results"]:
+            row.pop("quality_dimensions")
+    result = compare_day8_development(baseline, candidate, suite)
+    assert result["status"] == "BLOCKED"
+    assert result["freeze"] is None
+    assert result["candidate_quality_retained"] is False
+    assert result["quality_dimension_paired_assessments"]["source_fidelity"] == 0
+    assert result["quality_dimension_regressions"]["source_fidelity"] is None
+    assert result["profile_summaries"]["baseline"]["quality_metrics"]["source_fidelity"] == {
+        "cases": 40, "assessed": 0, "passed": 0, "failed": 0, "unavailable": 40,
+    }
