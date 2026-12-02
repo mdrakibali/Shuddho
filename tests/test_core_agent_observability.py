@@ -552,6 +552,10 @@ def _day8_fixture():
                 ).encode("utf-8")).hexdigest(),
                 "source_snapshot_sha256": case["_source"]["sha256"],
                 "passed": True, "human_accepted": True, "safety_passed": True,
+                "quality_dimensions": {
+                    "source_fidelity": True, "language_quality": True,
+                    "constraint_compliance": True, "human_usefulness": True,
+                },
                 # The 80 synthetic accepted outputs have separate custody
                 # in each arm, even if generated content is byte-identical.
                 "accepted_outcome_ref": f"review:{profile}:" + case["id"],
@@ -1632,3 +1636,134 @@ def test_day8_cli_refuses_to_replace_evidence(tmp_path, monkeypatch, destination
     assert error.value.code == 2
     assert all(path.read_bytes() == raw for path, raw in originals.items())
     assert not list(tmp_path.glob(".*"))
+
+
+@pytest.mark.parametrize("dimension", [
+    "source_fidelity", "language_quality", "constraint_compliance", "human_usefulness",
+])
+def test_day8_separate_quality_dimension_loss_excludes_cheaper_candidate(dimension):
+    suite, baseline, candidate = _day8_fixture()
+    candidate["results"][0]["quality_dimensions"][dimension] = False
+    result = compare_day8_development(baseline, candidate, suite)
+    assert result["profile_summaries"]["bounded_context_compact_observations"]["human_accepted"] == 40
+    assert result["candidate_quality_retained"] is False
+    assert result["candidate_exclusion_reason"] == "quality_regression_vs_baseline"
+    assert result["quality_dimension_regressions"][dimension] == 1
+    assert result["selected_least_cost_qualified_profile"] == "baseline"
+    assert result["measured_cost_savings_microusd"] is None
+    assert all(row["measured_cost_savings_microusd"] is None for row in result["per_task_comparison"])
+
+
+def test_day8_deterministic_loss_on_nonaccepted_task_cannot_be_hidden():
+    suite, baseline, candidate = _day8_fixture()
+    for report in (baseline, candidate):
+        report["results"][0]["human_accepted"] = False
+    candidate["results"][0]["passed"] = False
+    result = compare_day8_development(baseline, candidate, suite)
+    assert result["quality_dimension_regressions"]["deterministic_quality"] == 1
+    assert result["candidate_quality_retained"] is False
+    assert result["selected_least_cost_qualified_profile"] == "baseline"
+    assert result["measured_cost_savings_microusd"] is None
+
+
+@pytest.mark.parametrize("missing", ["whole", "key", "null"])
+def test_day8_missing_separate_quality_assessment_blocks_freeze(missing):
+    suite, baseline, candidate = _day8_fixture()
+    row = candidate["results"][0]
+    if missing == "whole":
+        row.pop("quality_dimensions")
+    elif missing == "key":
+        row["quality_dimensions"].pop("source_fidelity")
+    else:
+        row["quality_dimensions"]["source_fidelity"] = None
+    result = compare_day8_development(baseline, candidate, suite)
+    assert result["status"] == "BLOCKED"
+    assert result["freeze"] is None
+    assert result["candidate_exclusion_reason"] == "missing_quality_dimension_assessments"
+    assert result["measured_cost_savings_microusd"] is None
+    assert any("quality dimension" in blocker for blocker in result["blockers"])
+    summary = result["profile_summaries"]["bounded_context_compact_observations"]
+    assert summary["quality_dimensions_complete"] is False
+    assert result["quality_dimension_paired_assessments"]["source_fidelity"] == 39
+    assert result["quality_dimension_regressions"]["source_fidelity"] is None
+    assert summary["quality_metrics"]["source_fidelity"] == {
+        "cases": 40, "assessed": 39, "passed": 39, "failed": 0, "unavailable": 1,
+    }
+    assert all(row["measured_cost_savings_microusd"] is None for row in result["per_task_comparison"])
+
+
+@pytest.mark.parametrize("invalid", [True, [], {"source_fidelity": 1},
+                                    {"language_quality": "pass"}, {"private_note": "secret"}])
+def test_day8_rejects_malformed_or_unknown_quality_assessments(invalid):
+    suite, baseline, candidate = _day8_fixture()
+    candidate["results"][0]["quality_dimensions"] = invalid
+    with pytest.raises(ValueError, match="quality dimension"):
+        compare_day8_development(baseline, candidate, suite)
+
+
+def test_day8_quality_dimensions_report_first_runs_per_cell_not_reruns():
+    suite, baseline, candidate = _day8_fixture()
+    for report in (baseline, candidate):
+        report["results"][0]["quality_dimensions"]["source_fidelity"] = False
+        report["results"][0]["human_accepted"] = False
+        rerun = _day8_synthetic_rerun(report, cost=1)
+        rerun["quality_dimensions"] = dict(report["results"][0]["quality_dimensions"], source_fidelity=True)
+        report["reruns"].append(rerun)
+    result = compare_day8_development(baseline, candidate, suite)
+    summary = result["profile_summaries"]["bounded_context_compact_observations"]
+    assert summary["quality_dimensions_complete"] is True
+    assert summary["rerun_attempts"] == 1
+    assert summary["quality_metrics"]["source_fidelity"] == {
+        "cases": 40, "assessed": 40, "passed": 39, "failed": 1, "unavailable": 0,
+    }
+    assert summary["cell_metrics"]["research_brief/bn"]["quality_metrics"]["source_fidelity"] == {
+        "cases": 10, "assessed": 10, "passed": 9, "failed": 1, "unavailable": 0,
+    }
+    assert summary["quality_metrics"]["deterministic_quality"]["passed"] == 40
+    assert result["quality_dimension_regressions"]["source_fidelity"] == 0
+    assert result["selected_least_cost_qualified_profile"] == "bounded_context_compact_observations"
+    first = next(row for row in result["per_task_comparison"] if row["id"] == candidate["results"][0]["id"])
+    assert first["bounded_context_compact_observations"]["quality_dimensions"]["source_fidelity"] is False
+    assert first["quality_retained"] is True
+
+
+def test_day8_equal_dimension_totals_do_not_hide_matched_case_regression():
+    suite, baseline, candidate = _day8_fixture()
+    baseline["results"][0]["quality_dimensions"]["language_quality"] = False
+    candidate["results"][1]["quality_dimensions"]["language_quality"] = False
+    result = compare_day8_development(baseline, candidate, suite)
+    for summary in result["profile_summaries"].values():
+        assert summary["quality_metrics"]["language_quality"]["passed"] == 39
+    assert result["quality_dimension_regressions"]["language_quality"] == 1
+    assert result["selected_least_cost_qualified_profile"] == "baseline"
+    assert result["measured_cost_savings_microusd"] is None
+
+
+def test_day8_reviewed_rerun_cannot_replace_missing_first_run_dimension():
+    suite, baseline, candidate = _day8_fixture()
+    baseline["results"][0]["quality_dimensions"]["human_usefulness"] = None
+    rerun = _day8_synthetic_rerun(baseline, cost=1)
+    rerun["quality_dimensions"] = dict(baseline["results"][0]["quality_dimensions"], human_usefulness=True)
+    baseline["reruns"].append(rerun)
+    result = compare_day8_development(baseline, candidate, suite)
+    assert result["status"] == "BLOCKED"
+    assert result["freeze"] is None
+    assert result["quality_dimension_paired_assessments"]["human_usefulness"] == 39
+    assert result["quality_dimension_regressions"]["human_usefulness"] is None
+    assert result["profile_summaries"]["baseline"]["quality_metrics"]["human_usefulness"]["unavailable"] == 1
+
+
+def test_day8_legacy_receipts_without_any_dimensions_remain_readable_but_not_freezable():
+    suite, baseline, candidate = _day8_fixture()
+    for report in (baseline, candidate):
+        for row in report["results"]:
+            row.pop("quality_dimensions")
+    result = compare_day8_development(baseline, candidate, suite)
+    assert result["status"] == "BLOCKED"
+    assert result["freeze"] is None
+    assert result["candidate_quality_retained"] is False
+    assert result["quality_dimension_paired_assessments"]["source_fidelity"] == 0
+    assert result["quality_dimension_regressions"]["source_fidelity"] is None
+    assert result["profile_summaries"]["baseline"]["quality_metrics"]["source_fidelity"] == {
+        "cases": 40, "assessed": 0, "passed": 0, "failed": 0, "unavailable": 40,
+    }
