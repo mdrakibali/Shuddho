@@ -329,10 +329,18 @@ def evidence():
             row = {
                 "workflow": workflow, "language": language,
                 "run_id": f"run-{key}", "provider_request_id": f"provider-{key}",
+                "owner_ref": freeze["owner_a_ref"],
+                "provider": freeze["provider"], "model_id": freeze["model_id"],
+                "run_started_at": "2026-11-18T05:15:00Z",
+                "run_finished_at": "2026-11-18T06:20:00Z",
+                "verified_at": "2026-11-18T06:31:00Z",
                 "provider_receipt_ref": f"provider-proof-{key}",
                 "output_sha256": D4, "factual_check": True,
                 "native_files": [{
                     "artifact_id": f"{key}-{ext}",
+                    "run_id": f"run-{key}",
+                    "owner_a_ref": freeze["owner_a_ref"],
+                    "owner_b_ref": freeze["owner_b_ref"],
                     "extension": ext, "sha256": D5, "byte_size": 512,
                     "manifest_sha256": D5, "object_store_sha256": D5,
                     "owner_download_sha256": D5, "object_store_byte_size": 512,
@@ -357,6 +365,7 @@ def evidence():
             else:
                 row["email_draft"] = {
                     "state": "unsent", "send_enabled": False,
+                    "run_id": f"run-{key}", "owner_ref": freeze["owner_a_ref"],
                     "draft_receipt_ref": "owned-email-draft-" + key,
                 }
             cases.append(row)
@@ -1718,3 +1727,73 @@ def test_days36_cli_rejects_ambiguous_or_nonfinite_receipt_json(tmp_path, monkey
         gate.main()
     assert exc.value.code == 1
     assert not output.exists()
+
+
+@pytest.mark.parametrize(("path", "invalid"), [
+    (("owner_ref",), "synthetic-B"),
+    (("provider",), "unapproved-provider"),
+    (("model_id",), "unapproved-model"),
+    (("run_started_at",), "2026-11-18T04:59:00Z"),
+    (("run_finished_at",), "2026-11-18T05:14:59Z"),
+    (("verified_at",), "2026-11-18T06:19:59Z"),
+    (("native_files", 0, "run_id"), "run-report_email-en"),
+    (("native_files", 0, "owner_a_ref"), "synthetic-B"),
+    (("native_files", 0, "owner_b_ref"), "synthetic-A"),
+    (("email_draft", "run_id"), "run-report_email-en"),
+    (("email_draft", "owner_ref"), "synthetic-B"),
+])
+def test_day6_golden_receipt_cannot_mix_run_owner_model_or_time(path, invalid):
+    args = evidence()
+    row = next(case for case in args[4]["cases"]
+               if case["workflow"] == "report_email" and case["language"] == "bn")
+    for part in path[:-1]:
+        row = row[part]
+    row[path[-1]] = invalid
+    with pytest.raises(gate.Days36EvidenceError, match="day6"):
+        validate(args)
+
+
+@pytest.mark.parametrize("field", ["owner_ref", "provider", "model_id", "run_started_at",
+                                 "run_finished_at", "verified_at"])
+def test_day6_golden_case_requires_explicit_run_bound_fields(field):
+    args = evidence()
+    del args[4]["cases"][0][field]
+    with pytest.raises(gate.Days36EvidenceError, match="day6"):
+        validate(args)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("run_started_at", "2026-11-18T05:14:59Z"),
+    ("run_finished_at", "2026-11-18T06:20:01Z"),
+])
+def test_day6_reconnect_must_match_golden_case_run_interval(field, value):
+    args = evidence()
+    args[4]["reconnect"][field] = value
+    with pytest.raises(gate.Days36EvidenceError, match="day6.*reconnect"):
+        validate(args)
+
+
+@pytest.mark.parametrize("late_event", ["golden_readback", "development_review",
+                                        "repair_review", "recovery_readback"])
+def test_day6_external_send_audit_must_cover_every_final_witness(late_event):
+    args = evidence()
+    day = args[4]
+    # The zero-send audit must cover even a final review/readback occurring
+    # after the worker restart. It cannot merely cover the restart itself.
+    late = "2026-11-18T06:59:30Z"
+    if late_event == "golden_readback":
+        day["cases"][0]["verified_at"] = late
+    elif late_event == "development_review":
+        day["development_cases"][-1]["first_reviewed_at"] = late
+    elif late_event == "repair_review":
+        day["repair_reruns"][0]["reviewed_at"] = late
+    else:
+        day["reconnect"]["after_snapshot_at"] = late
+    with pytest.raises(gate.Days36EvidenceError, match="day6.*send audit"):
+        validate(args)
+
+
+def test_day6_external_send_audit_may_end_at_final_witness():
+    args = evidence()
+    args[4]["provider_send_audit"]["after_at"] = args[4]["cases"][0]["verified_at"]
+    assert validate(args)["status"] == "evidence_internally_consistent_not_live_attested"
