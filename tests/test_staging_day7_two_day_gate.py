@@ -1074,3 +1074,54 @@ def test_two_day_gate_rejects_skipped_pause_revision():
         verify_two_day(first, second, paused)
     with pytest.raises(GateFailure, match="Pause must follow"):
         verify_two_day(first, second, paused, require_paused_opportunity=False)
+
+
+@pytest.mark.parametrize("language", [
+    None, "", 42, True, ["en"], {"lang": "en"}, "english", "en_US", "en-",
+    " en", "en\n", "en-" + "abcdefgh-" * 4 + "ab",
+])
+def test_day7_gate_rejects_matching_invalid_output_language(language):
+    from scripts.staging_pa10_scheduled_profile import (
+        ScheduledProfileProbeFailure, require_prepared_daily_profile,
+    )
+
+    first, second, paused = valid_pair()
+    for item in (first, second):
+        item["output_language"] = language
+    with pytest.raises(GateFailure, match="output language"):
+        verify_two_day(first, second, paused, require_paused_opportunity=False)
+    with pytest.raises(GateFailure, match="output language"):
+        verify_two_day(first, second, paused)
+    with pytest.raises(ScheduledProfileProbeFailure, match="output language"):
+        require_prepared_daily_profile(first, second)
+
+
+def test_day7_gate_rejects_missing_output_language_in_both_receipts():
+    from scripts.staging_pa10_scheduled_profile import (
+        ScheduledProfileProbeFailure, require_daily_policy,
+    )
+
+    first, second, paused = valid_pair()
+    for item in (first, second):
+        del item["output_language"]
+    with pytest.raises(GateFailure, match="output language"):
+        verify_two_day(first, second, paused, require_paused_opportunity=False)
+    with pytest.raises(GateFailure, match="output language"):
+        verify_two_day(first, second, paused)
+    with pytest.raises(ScheduledProfileProbeFailure, match="output language"):
+        require_daily_policy(first)
+
+
+@pytest.mark.parametrize("language", [
+    "en", "bn", "auto", "bn-BD", "en-US", "zh-Hant-TW", "eng",
+    "en-abcdefgh-abcdefgh-abcdefgh-abcde",
+])
+def test_day7_gate_preserves_valid_runtime_output_language(language):
+    from scripts.staging_pa10_scheduled_profile import require_prepared_daily_profile
+
+    first, second, paused = valid_pair()
+    for item in (first, second):
+        item["output_language"] = language
+    require_prepared_daily_profile(first, second)
+    verify_two_day(first, second, paused, require_paused_opportunity=False)
+    verify_two_day(first, second, paused)
