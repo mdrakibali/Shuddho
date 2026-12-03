@@ -497,6 +497,17 @@ def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
         expected_cases = {row["id"]: row["language"] for row in rows}
         if (len(expected_cases) != 40 or comparison.get("manifest_sha256") != first_run.get("manifest_sha256")):
             return False
+        identity = comparison.get("competitor_identity")
+        if (not isinstance(identity, dict)
+                or type(first_run.get("time_limit_seconds")) is not int
+                or not isinstance(first_run.get("candidate_product_version"), str)
+                or not first_run["candidate_product_version"].strip()
+                or comparison.get("candidate_product_version") != first_run["candidate_product_version"]
+                or any(identity.get(field) != first_run.get(field) for field in (
+                    "manifest_sha256", "source_set_sha256", "time_limit_seconds",
+                    "release_id", "rollout_manifest_sha256",
+                ))):
+            return False
         case_receipts = first_run.get("case_run_receipts")
         if not isinstance(case_receipts, list) or len(case_receipts) != 40:
             return False
