@@ -1849,3 +1849,33 @@ def test_day10_invalid_report_generation_cannot_qualify_recovery(monkeypatch, in
     assert "preserved_day9_first_run" in result["blockers"]
     assert "twenty_operated_recovery_scenarios" in result["blockers"]
     assert result["scorecard"]["recovery_passed"] is None
+
+
+@pytest.mark.parametrize("case_index", [0, 19, 39])
+def test_final_golden_cannot_reuse_an_individual_day9_first_attempt(monkeypatch, case_index):
+    rollout, artifacts = evidence()
+    artifacts["golden"]["run_id"] = artifacts["day9_first_run"]["case_run_receipts"][case_index]["run_id"]
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "separate_final_rerun" in result["blockers"]
+
+
+@pytest.mark.parametrize("offset_seconds", [-1, 0])
+def test_final_golden_verification_must_follow_preserved_day9_report(monkeypatch, offset_seconds):
+    rollout, artifacts = evidence()
+    report_at = day10.timestamp(artifacts["day9_first_run"]["generated_at"])
+    artifacts["golden"]["verified_at"] = (
+        report_at + timedelta(seconds=offset_seconds)
+    ).astimezone(timezone(timedelta(hours=6))).isoformat()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "separate_final_rerun" in result["blockers"]
+
+
+@pytest.mark.parametrize("bad_id", [" golden-final", "golden-final ", "x" * 129])
+def test_final_golden_requires_a_bounded_canonical_run_identity(monkeypatch, bad_id):
+    rollout, artifacts = evidence()
+    artifacts["golden"]["run_id"] = bad_id
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "final_sha_integrated_golden" in result["blockers"]
