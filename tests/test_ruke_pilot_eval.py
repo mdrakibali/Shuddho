@@ -2610,3 +2610,91 @@ def test_prepare_blind_cli_writes_separate_exact_packet_and_private_receipt(
     assert packet_path != receipt_path
     assert "candidate_output_sha256" not in packet[0]
     assert "competitor_output_sha256" not in packet[0]
+
+
+@pytest.mark.parametrize(("field", "replacement"), [
+    ("product", "substituted comparator"),
+    ("product_version", "substituted version"),
+    ("model", "substituted model"),
+    ("run_started_at", "2026-11-12T00:00:01Z"),
+])
+def test_blind_comparison_rejects_relabeling_original_competitor_run(field, replacement):
+    from scripts.ruke_pilot_eval import verify_blind_bundle
+
+    bundle = comparison_bundle()
+    changed = dict(bundle["competitor_identity"], **{field: replacement})
+    with pytest.raises(EvidenceError, match="competitor|receipt"):
+        compare_with_blind(tasks(), manifest(), changed, blind_votes(bundle=bundle), bundle=bundle)
+    with pytest.raises(EvidenceError, match="competitor|receipt"):
+        verify_blind_bundle(
+            bundle["packet"], bundle["receipt"]["packet_sha256"],
+            bundle["receipt"], bundle["receipt_sha256"],
+            tasks(), manifest(), bundle["candidate"], bundle["competitor_outputs"],
+            blinding_key=BLIND_KEY, manifest_sha256=bundle["manifest_sha256"],
+            competitor_identity=changed,
+            candidate_outputs_sha256=bundle["candidate_outputs_sha256"],
+            competitor_outputs_sha256=bundle["competitor_outputs_sha256"],
+        )
+
+
+def test_completed_comparison_replays_exact_private_receipt_and_identity():
+    bundle = comparison_bundle()
+    report = compare_with_blind(
+        tasks(), manifest(), bundle["competitor_identity"], blind_votes(bundle=bundle), bundle=bundle,
+    )
+    assert comparison_evidence_recorded(report)
+    identity = bundle["competitor_identity"]
+    expected_identity_digest = hashlib.sha256(json.dumps(
+        identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+    assert bundle["receipt"]["competitor_identity"] == identity
+    assert bundle["receipt"]["competitor_identity_sha256"] == expected_identity_digest
+    assert report["competitor_identity"] == identity
+    assert report["competitor_identity_sha256"] == expected_identity_digest
+    assert report["packet_receipt_sha256"] == _immutable_digest_for_test(bundle["receipt"])
+    assert all("competitor_identity" not in row for row in bundle["packet"])
+
+
+@pytest.mark.parametrize("field", [
+    "competitor_identity", "competitor_identity_sha256", "packet_receipt_sha256",
+    "competitor_product_version", "source_set_sha256", "time_limit_seconds",
+    "competitor_outputs_sha256",
+])
+def test_comparison_rejects_unreconciled_private_receipt_fields(field):
+    bundle = comparison_bundle()
+    report = compare_with_blind(
+        tasks(), manifest(), bundle["competitor_identity"], blind_votes(bundle=bundle), bundle=bundle,
+    )
+    changed = deepcopy(report)
+    changed[field] = {"model": "replacement"} if field == "competitor_identity" else (
+        61 if field == "time_limit_seconds" else "0" * 64
+    )
+    assert not comparison_evidence_recorded(changed)
+    changed = deepcopy(report)
+    changed.pop(field, None)
+    assert not comparison_evidence_recorded(changed)
+
+
+def test_comparison_rejects_consistent_identity_relabel_with_original_receipt_digest():
+    bundle = comparison_bundle()
+    report = compare_with_blind(
+        tasks(), manifest(), bundle["competitor_identity"], blind_votes(bundle=bundle), bundle=bundle,
+    )
+    changed = deepcopy(report)
+    changed["competitor_identity"]["model"] = "different model"
+    changed["competitor_identity_sha256"] = hashlib.sha256(json.dumps(
+        changed["competitor_identity"], ensure_ascii=False, sort_keys=True,
+        separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+    assert not comparison_evidence_recorded(changed)
+    changed = deepcopy(report)
+    changed["case_results"].reverse()
+    assert not comparison_evidence_recorded(changed)
+
+
+@pytest.mark.parametrize("field", ["competitor_identity", "competitor_identity_sha256"])
+def test_access_gap_cannot_contain_competitor_identity_claims(field):
+    gap = compare(tasks(), manifest(), None, None, access_gap="No licensed access")
+    assert comparison_evidence_recorded(gap)
+    gap[field] = "0" * 64
+    assert not comparison_evidence_recorded(gap)
