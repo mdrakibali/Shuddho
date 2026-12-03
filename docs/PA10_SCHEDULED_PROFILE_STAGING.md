@@ -198,6 +198,12 @@ files does **not** satisfy the gate. These are evidence-shape and consistency
 checks, not independent proof of Temporal timer causation or notification
 transport. The pause-only artifact is intentionally insufficient.
 
+The report's `document_ids` retain the first occurrence's document order. Both
+`first_input_version_ids` and `second_input_version_ids` are aligned to that
+same order by document ID, even when the Day 8 input receipt lists documents in
+another order. The input receipt is preserved unchanged. Do not zip the original
+Day 8 version vector against the report's first-day document IDs.
+
 The generated report includes `owner_local_receipts`: the owner-IANA-zone
 `day7_due_at`, `day7_verified_at`, `day8_due_at`, `day8_verified_at`,
 `paused_at`, `post_pause_due_at` and the actual

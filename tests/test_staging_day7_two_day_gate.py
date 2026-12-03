@@ -145,8 +145,15 @@ def test_two_day_gate_tracks_changed_document_across_reordered_sources():
     second["document_ids"] = ["doc-2", "doc-1"]
     second["prior_run_input_version_ids"] = ["v1", "other-v1"]
     second["input_version_ids"] = ["other-v1", "v2"]
+    original_second = deepcopy(second)
     result = verify_two_day(first, second, paused)
     assert result["changed_document_id"] == "doc-1"
+    # The report has one document ordering, so both version vectors must
+    # be aligned to that ordering rather than the second receipt's order.
+    assert result["document_ids"] == ["doc-1", "doc-2"]
+    assert result["first_input_version_ids"] == ["v1", "other-v1"]
+    assert result["second_input_version_ids"] == ["v2", "other-v1"]
+    assert second == original_second
 
 
 def test_two_day_gate_accepts_unchanged_scope_fresh_pins_and_pause():
