@@ -348,8 +348,11 @@ def verify_two_day(
         "first_occurrence_id": first["occurrence_id"],
         "second_occurrence_id": second["occurrence_id"],
         "first_run_id": first["run_id"], "second_run_id": second["run_id"],
+        # Both reported pin vectors use the single reported document order.
+        # Day 8's original receipt may list the same documents differently.
         "document_ids": docs_first,
-        "first_input_version_ids": pins_first, "second_input_version_ids": pins_second,
+        "first_input_version_ids": pins_first,
+        "second_input_version_ids": [second_versions[document_id] for document_id in docs_first],
         "changed_document_id": changed_document_ids[0],
         "authorized_source_edit": {
             "edited_at": edit["edited_at"],
