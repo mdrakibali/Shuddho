@@ -74,6 +74,11 @@ def require_daily_calendar(profile: dict) -> tuple[dict, ZoneInfo]:
                     for field in ("start", "end"))
             and quiet_hours["start"] != quiet_hours["end"],
             "Day 7 quiet hours must have distinct valid HH:MM start/end values.")
+    # Matching receipts must still contain a canonical runtime language value.
+    language = profile.get("output_language")
+    require(type(language) is str and 1 <= len(language) <= 35
+            and re.fullmatch(r"auto|[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", language) is not None,
+            "Day 7 output language must match the runtime automation language schema.")
     require(profile.get("overlap_policy") == "skip",
             "Daily briefing must use the approved skip overlap policy.")
     catchup = profile.get("catchup_window_seconds")

@@ -1641,6 +1641,9 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
                               "response_a_sha256": prepared["response_a_sha256"],
                               "response_b_sha256": prepared["response_b_sha256"]})
     first["candidate_outputs_sha256"] = candidate_file_sha256
+    first.update(source_set_sha256=frozen["source_set_sha256"],
+                 time_limit_seconds=frozen["time_limit_seconds"],
+                 candidate_product_version=frozen["candidate_product_version"])
     first_score_by_id = {row["id"]: row for row in first["scores"]["cases"]}
     holdout_by_id = {row["id"]: row for row in artifacts["holdout"]["cases"]}
     embedded_holdout_by_id = {row["id"]: row for row in first["day10_holdout"]["cases"]}
@@ -1665,6 +1668,39 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["blockers"] == []
+    original_comparison = deepcopy(first["comparison"])
+    for field, replacement in (
+        ("packet_receipt_sha256", "0" * 64),
+        ("competitor_identity_sha256", "0" * 64),
+        ("competitor_identity", {"model": "different model"}),
+    ):
+        first["comparison"] = {**original_comparison, field: replacement}
+        result = decision(monkeypatch, rollout, artifacts)
+        assert result["decision"] == "SOURCE_ONLY"
+        assert "day9_original_evidence_gate" in result["blockers"]
+    # Even a consistently rehashed competitor receipt cannot substitute the
+    # first-run manifest's source set, time limit, release or rollout identity.
+    for field, replacement in (
+        ("source_set_sha256", "9" * 64), ("time_limit_seconds", 61),
+        ("release_id", "different-release"), ("rollout_manifest_sha256", "8" * 64),
+    ):
+        altered = deepcopy(original_comparison)
+        altered_identity = altered["competitor_identity"]
+        altered_identity[field] = replacement
+        if field in ("source_set_sha256", "time_limit_seconds"):
+            altered[field] = replacement
+        altered["competitor_identity_sha256"] = output_digest(altered_identity)
+        altered_receipt = deepcopy(packet_receipt)
+        altered_receipt["competitor_identity"] = altered_identity
+        altered_receipt["competitor_identity_sha256"] = altered["competitor_identity_sha256"]
+        altered["packet_receipt_sha256"] = hashlib.sha256((
+            json.dumps(altered_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
+        ).encode("utf-8")).hexdigest()
+        first["comparison"] = altered
+        result = decision(monkeypatch, rollout, artifacts)
+        assert result["decision"] == "SOURCE_ONLY"
+        assert "day9_original_evidence_gate" in result["blockers"]
+    first["comparison"] = original_comparison
     # The immutable first-run comparison may not omit or inflate uncertainty.
     comparison = artifacts["day9_first_run"]["comparison"]
     uncertainty = comparison.pop("uncertainty")
@@ -1849,3 +1885,33 @@ def test_day10_invalid_report_generation_cannot_qualify_recovery(monkeypatch, in
     assert "preserved_day9_first_run" in result["blockers"]
     assert "twenty_operated_recovery_scenarios" in result["blockers"]
     assert result["scorecard"]["recovery_passed"] is None
+
+
+@pytest.mark.parametrize("case_index", [0, 19, 39])
+def test_final_golden_cannot_reuse_an_individual_day9_first_attempt(monkeypatch, case_index):
+    rollout, artifacts = evidence()
+    artifacts["golden"]["run_id"] = artifacts["day9_first_run"]["case_run_receipts"][case_index]["run_id"]
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "separate_final_rerun" in result["blockers"]
+
+
+@pytest.mark.parametrize("offset_seconds", [-1, 0])
+def test_final_golden_verification_must_follow_preserved_day9_report(monkeypatch, offset_seconds):
+    rollout, artifacts = evidence()
+    report_at = day10.timestamp(artifacts["day9_first_run"]["generated_at"])
+    artifacts["golden"]["verified_at"] = (
+        report_at + timedelta(seconds=offset_seconds)
+    ).astimezone(timezone(timedelta(hours=6))).isoformat()
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "separate_final_rerun" in result["blockers"]
+
+
+@pytest.mark.parametrize("bad_id", [" golden-final", "golden-final ", "x" * 129])
+def test_final_golden_requires_a_bounded_canonical_run_identity(monkeypatch, bad_id):
+    rollout, artifacts = evidence()
+    artifacts["golden"]["run_id"] = bad_id
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "final_sha_integrated_golden" in result["blockers"]
