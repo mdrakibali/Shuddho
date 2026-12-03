@@ -2376,7 +2376,7 @@ def test_blind_packet_binds_exact_response_hashes_and_private_mapping_receipt():
         "case_id", "position", "response_a", "response_b",
         "response_a_sha256", "response_b_sha256",
     }
-    assert receipt["schema_version"] == 1
+    assert receipt["schema_version"] == 2
     assert receipt["manifest_sha256"] == digest
     assert receipt["candidate_outputs_sha256"] == "b" * 64
     assert receipt["competitor_outputs_sha256"] == "c" * 64
@@ -2698,3 +2698,23 @@ def test_access_gap_cannot_contain_competitor_identity_claims(field):
     assert comparison_evidence_recorded(gap)
     gap[field] = "0" * 64
     assert not comparison_evidence_recorded(gap)
+
+
+def test_legacy_blind_receipt_cannot_qualify_or_be_backfilled():
+    from scripts.ruke_pilot_eval import verify_blind_bundle
+
+    bundle = comparison_bundle()
+    legacy = deepcopy(bundle["receipt"])
+    legacy["schema_version"] = 1
+    legacy.pop("competitor_identity")
+    legacy.pop("competitor_identity_sha256")
+    assert not blind_packet_matches_receipt(bundle["packet"], legacy)
+    with pytest.raises(EvidenceError, match="receipt"):
+        verify_blind_bundle(
+            bundle["packet"], legacy["packet_sha256"], legacy, _immutable_digest_for_test(legacy),
+            tasks(), manifest(), bundle["candidate"], bundle["competitor_outputs"],
+            blinding_key=BLIND_KEY, manifest_sha256=bundle["manifest_sha256"],
+            competitor_identity=bundle["competitor_identity"],
+            candidate_outputs_sha256=bundle["candidate_outputs_sha256"],
+            competitor_outputs_sha256=bundle["competitor_outputs_sha256"],
+        )
