@@ -1641,6 +1641,9 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
                               "response_a_sha256": prepared["response_a_sha256"],
                               "response_b_sha256": prepared["response_b_sha256"]})
     first["candidate_outputs_sha256"] = candidate_file_sha256
+    first.update(source_set_sha256=frozen["source_set_sha256"],
+                 time_limit_seconds=frozen["time_limit_seconds"],
+                 candidate_product_version=frozen["candidate_product_version"])
     first_score_by_id = {row["id"]: row for row in first["scores"]["cases"]}
     holdout_by_id = {row["id"]: row for row in artifacts["holdout"]["cases"]}
     embedded_holdout_by_id = {row["id"]: row for row in first["day10_holdout"]["cases"]}
@@ -1665,6 +1668,39 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["blockers"] == []
+    original_comparison = deepcopy(first["comparison"])
+    for field, replacement in (
+        ("packet_receipt_sha256", "0" * 64),
+        ("competitor_identity_sha256", "0" * 64),
+        ("competitor_identity", {"model": "different model"}),
+    ):
+        first["comparison"] = {**original_comparison, field: replacement}
+        result = decision(monkeypatch, rollout, artifacts)
+        assert result["decision"] == "SOURCE_ONLY"
+        assert "day9_original_evidence_gate" in result["blockers"]
+    # Even a consistently rehashed competitor receipt cannot substitute the
+    # first-run manifest's source set, time limit, release or rollout identity.
+    for field, replacement in (
+        ("source_set_sha256", "9" * 64), ("time_limit_seconds", 61),
+        ("release_id", "different-release"), ("rollout_manifest_sha256", "8" * 64),
+    ):
+        altered = deepcopy(original_comparison)
+        altered_identity = altered["competitor_identity"]
+        altered_identity[field] = replacement
+        if field in ("source_set_sha256", "time_limit_seconds"):
+            altered[field] = replacement
+        altered["competitor_identity_sha256"] = output_digest(altered_identity)
+        altered_receipt = deepcopy(packet_receipt)
+        altered_receipt["competitor_identity"] = altered_identity
+        altered_receipt["competitor_identity_sha256"] = altered["competitor_identity_sha256"]
+        altered["packet_receipt_sha256"] = hashlib.sha256((
+            json.dumps(altered_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
+        ).encode("utf-8")).hexdigest()
+        first["comparison"] = altered
+        result = decision(monkeypatch, rollout, artifacts)
+        assert result["decision"] == "SOURCE_ONLY"
+        assert "day9_original_evidence_gate" in result["blockers"]
+    first["comparison"] = original_comparison
     # The immutable first-run comparison may not omit or inflate uncertainty.
     comparison = artifacts["day9_first_run"]["comparison"]
     uncertainty = comparison.pop("uncertainty")
