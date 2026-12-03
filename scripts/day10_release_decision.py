@@ -460,11 +460,40 @@ def golden_ok(value: object, release: str, revision: str, digest: str) -> bool:
     return (proof_ok(value, release, revision, digest)
             and value.get("scenario") == "integrated_multi_turn"
             and isinstance(value.get("run_id"), str) and bool(value["run_id"].strip())
+            and value["run_id"] == value["run_id"].strip()
+            and len(value["run_id"]) <= 128
             and type(value.get("turns")) is int and value["turns"] >= 2
             and value.get("cancellation_checked") is True
             and value.get("owner_isolation_checked") is True)
 
 
+
+
+def separate_final_rerun_ok(
+    golden: object, first_run: object, release: str, revision: str, rollout_hash: str,
+) -> bool:
+    """Reject reuse of the batch or any of its original 40 individual attempts."""
+    if not golden_ok(golden, release, revision, rollout_hash) or not isinstance(first_run, dict):
+        return False
+    report_at = timestamp(first_run.get("generated_at"))
+    golden_at = timestamp(golden.get("verified_at"))
+    if report_at is None or golden_at is None or golden_at <= report_at:
+        return False
+    batch_id = first_run.get("run_id")
+    if (not isinstance(batch_id, str) or not batch_id.strip()
+            or batch_id != batch_id.strip() or len(batch_id) > 128):
+        return False
+    receipts = first_run.get("case_run_receipts")
+    if not isinstance(receipts, list) or len(receipts) != 40:
+        return False
+    run_ids: set[str] = set()
+    for row in receipts:
+        run_id = row.get("run_id") if isinstance(row, dict) else None
+        if (not isinstance(run_id, str) or not run_id.strip()
+                or run_id != run_id.strip() or len(run_id) > 128 or run_id in run_ids):
+            return False
+        run_ids.add(run_id)
+    return golden["run_id"] != batch_id and golden["run_id"] not in run_ids
 
 
 def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
@@ -942,8 +971,9 @@ def decide(rollout: dict, rollout_hash: str, *, revision: str, artifacts: dict[s
     need("preserved_day9_first_run", first_run_matches_holdout(
         first_run, artifacts.get("holdout"), release, revision, rollout_hash,
     ))
-    need("separate_final_rerun", golden_ok(golden, release, revision, rollout_hash)
-         and isinstance(first_run, dict) and first_run.get("run_id") != golden.get("run_id"))
+    need("separate_final_rerun", separate_final_rerun_ok(
+        golden, first_run, release, revision, rollout_hash,
+    ))
     need("independent_day9_holdout_36_of_40", holdout_ok(artifacts.get("holdout"), release, revision, rollout_hash))
     recovery = artifacts.get("recovery")
     # The Day 9 first-run report embeds this exact recovery artifact before
