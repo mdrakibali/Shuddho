@@ -75,10 +75,6 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
                         str(uuid4()),
                     )
                     synthetic_values.append(task["id"])
-                    with repository.sessions.begin() as db:
-                        db.execute(text(
-                            "UPDATE shuddho_coworker.cw_tasks SET state = 'completed' WHERE id = :task_id"
-                        ), {"task_id": task["id"]})
             with repository.sessions.begin() as db:
                 synthetic_values.extend(db.scalars(text("SELECT id FROM cw_workspaces")).all())
                 # Synthetic task-linked run IDs exercise current-run exclusion.
@@ -208,10 +204,15 @@ def test_fk_fanout_workload_samples_low_median_high_on_disposable_database(recor
                         str(uuid4()),
                     )
                     synthetic_values.append(task["id"])
+                    with repository.sessions.begin() as db:
+                        db.execute(text(
+                            "UPDATE shuddho_coworker.cw_tasks SET state = 'completed' WHERE id = :task_id"
+                        ), {"task_id": task["id"]})
             with repository.sessions.begin() as db:
                 synthetic_values.extend(db.scalars(text(
                     "SELECT id FROM shuddho_coworker.cw_workspaces"
                 )).all())
+                db.execute(text("ANALYZE shuddho_coworker.cw_tasks"))
         finally:
             repository.sessions.kw["bind"].dispose()
 
