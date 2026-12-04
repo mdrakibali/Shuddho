@@ -238,3 +238,60 @@ def test_fk_fanout_workload_samples_low_median_high_on_disposable_database(recor
         assert report["index_changes_authorized"] is False
         assert fanout["status"] == "incomplete"  # Other FK findings have no seeded keys.
         assert not any(value in encoded for value in synthetic_values)
+
+
+def test_fk_fanout_ties_select_three_distinct_child_keys(record_property):
+    connection_parameters(os.environ["SHUDDHO_TEST_POSTGRES_URL"])
+    with _disposable_database() as url:
+        upgrade(url)
+        settings = Settings(
+            database_url=url,
+            auth_issuer="https://identity.example.test/auth/v1",
+            environment="development",
+            storage_backend="local",
+        )
+        repository = Repository(session_factory(url), settings)
+        synthetic_values = []
+        try:
+            for _ in range(3):
+                subject = "day8-fanout-tie-synthetic-" + uuid4().hex
+                owner = repository.ensure_account(
+                    Principal(settings.auth_issuer, subject, 9999999999)
+                )["account_id"]
+                synthetic_values.extend((subject, owner))
+                for _ in range(2):
+                    task, _created = repository.create_task(
+                        owner,
+                        TaskCreate(instruction="Synthetic tied FK fan-out fixture", notes="No real data"),
+                        str(uuid4()),
+                    )
+                    synthetic_values.append(task["id"])
+                    with repository.sessions.begin() as db:
+                        db.execute(text(
+                            "UPDATE shuddho_coworker.cw_tasks SET state = 'completed' WHERE id = :task_id"
+                        ), {"task_id": task["id"]})
+            with repository.sessions.begin() as db:
+                synthetic_values.extend(db.scalars(text(
+                    "SELECT id FROM shuddho_coworker.cw_workspaces"
+                )).all())
+                db.execute(text("ANALYZE shuddho_coworker.cw_tasks"))
+        finally:
+            repository.sessions.kw["bind"].dispose()
+
+        report = collect(url, fanout_workload=True)
+        encoded = json.dumps(report, sort_keys=True, allow_nan=False)
+        record_property("day8_fk_fanout_tie_evidence", encoded)
+        fanout = report["fk_fanout_workload"]
+        task_finding = next(
+            row for row in fanout["findings"]
+            if row["table"] == "cw_tasks" and row["constraint"] == "cw_tasks_workspace_id_fkey"
+        )
+        assert task_finding["status"] == "measured"
+        assert task_finding["distinct_key_count"] == 3
+        assert task_finding["nonnull_child_rows"] == 6
+        assert [task_finding["samples"][name]["child_rows"] for name in ("low", "median", "high")] == [2, 2, 2]
+        assert all(task_finding["samples"][name]["repeat_count"] == 3 for name in ("low", "median", "high"))
+        assert fanout["representative_workload_confirmed"] is False
+        assert report["index_changes_authorized"] is False
+        assert fanout["status"] == "incomplete"
+        assert not any(value in encoded for value in synthetic_values)
