@@ -2669,7 +2669,7 @@ def test_completed_comparison_replays_exact_private_receipt_and_identity():
 
 @pytest.mark.parametrize("field", [
     "competitor_identity", "competitor_identity_sha256", "packet_receipt_sha256",
-    "competitor_product_version", "source_set_sha256", "time_limit_seconds",
+    "packet_prepared_at", "competitor_product_version", "source_set_sha256", "time_limit_seconds",
     "competitor_outputs_sha256",
 ])
 def test_comparison_rejects_unreconciled_private_receipt_fields(field):
@@ -2730,6 +2730,22 @@ def test_legacy_blind_receipt_cannot_qualify_or_be_backfilled():
             candidate_outputs_sha256=bundle["candidate_outputs_sha256"],
             competitor_outputs_sha256=bundle["competitor_outputs_sha256"],
         )
+    # Schema 2 binds identity but predates the packet-preparation chronology;
+    # it is archival and must not be silently upgraded.
+    legacy_v2 = deepcopy(bundle["receipt"])
+    legacy_v2["schema_version"] = 2
+    legacy_v2.pop("packet_prepared_at")
+    assert not blind_packet_matches_receipt(bundle["packet"], legacy_v2)
+    with pytest.raises(EvidenceError, match="receipt"):
+        verify_blind_bundle(
+            bundle["packet"], legacy_v2["packet_sha256"], legacy_v2,
+            _immutable_digest_for_test(legacy_v2), tasks(), manifest(),
+            bundle["candidate"], bundle["competitor_outputs"],
+            blinding_key=BLIND_KEY, manifest_sha256=bundle["manifest_sha256"],
+            competitor_identity=bundle["competitor_identity"],
+            candidate_outputs_sha256=bundle["candidate_outputs_sha256"],
+            competitor_outputs_sha256=bundle["competitor_outputs_sha256"],
+        )
 
 
 @pytest.mark.parametrize("mutation", ["missing", "before_packet", "malformed", "future"])
@@ -2781,4 +2797,24 @@ def test_prepare_blind_rejects_candidate_output_without_original_attempt_finish(
             competitor_identity=bundle["competitor_identity"],
             candidate_outputs_sha256=bundle["candidate_outputs_sha256"],
             competitor_outputs_sha256=bundle["competitor_outputs_sha256"],
+        )
+
+
+def test_prepare_blind_rejects_packet_preparation_before_candidate_or_competitor_run():
+    bundle = comparison_bundle()
+    common = dict(
+        blinding_key=BLIND_KEY, manifest_sha256=bundle["manifest_sha256"],
+        competitor_identity=bundle["competitor_identity"],
+        candidate_outputs_sha256=bundle["candidate_outputs_sha256"],
+        competitor_outputs_sha256=bundle["competitor_outputs_sha256"],
+    )
+    with pytest.raises(EvidenceError, match="candidate attempt finish"):
+        prepare_blind(
+            tasks(), manifest(), bundle["candidate"], bundle["competitor_outputs"],
+            packet_prepared_at="2026-11-12T00:07:59Z", **common,
+        )
+    with pytest.raises(EvidenceError, match="competitor run start"):
+        prepare_blind(
+            tasks(), manifest(), bundle["candidate"], bundle["competitor_outputs"],
+            packet_prepared_at="2026-11-12T00:00:00Z", **common,
         )
