@@ -1596,7 +1596,9 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     key = b"m" * 32
     candidate_outputs = [
         {"case_id": case["case_id"], "output": {"answer": "candidate-" + case["case_id"]},
-         "manifest_sha256": first["manifest_sha256"]}
+         "manifest_sha256": first["manifest_sha256"],
+         "attempt_started_at": "2026-11-12T00:01:00Z",
+         "attempt_finished_at": "2026-11-12T00:02:00Z"}
         for case in cases
     ]
     competitor_outputs = [
@@ -1617,6 +1619,8 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
         candidate_outputs_sha256=candidate_file_sha256,
         competitor_outputs_sha256=competitor_file_sha256,
     )
+    if "packet_prepared_at" in packet_receipt:
+        packet_receipt["packet_prepared_at"] = "2026-11-12T00:05:00Z"
     packet_sha256 = packet_receipt["packet_sha256"]
     packet_receipt_sha256 = hashlib.sha256((
         json.dumps(packet_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
@@ -1635,6 +1639,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
             for reviewer in ("D1", "D2"):
                 votes.append({"case_id": cid, "position": order, "reviewer_id": reviewer,
                               "preference": preference, "evidence_note": "Synthetic comparative rationale",
+                              "reviewed_at": "2026-11-12T00:06:00Z" if reviewer == "D1" else "2026-11-12T00:07:00Z",
                               "rubric": {side: {"scores": dict.fromkeys(RUBRIC, 2),
                                                 "source_supported": True} for side in ("A", "B")},
                               "packet_sha256": packet_sha256,
