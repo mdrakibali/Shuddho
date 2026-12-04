@@ -263,7 +263,129 @@ def measure_project_push_workload(db) -> dict:
     }
 
 
-def collect(url: str, *, application_workload: bool = False, conversation_workload: bool = False, project_push_workload: bool = False) -> dict:
+
+def measure_fk_fanout_workload(db, sql, table: str, columns: list[str]) -> dict:
+    """Measure deterministic low/median/high child-key fan-out without returning keys."""
+    result = {
+        "query_id": "fk_child_key_fanout_v1",
+        "repeat_count": 0,
+        "sample_strategy": "low_median_high_child_fanout",
+    }
+    if not isinstance(columns, list) or not columns or any(
+        not isinstance(column, str) or not column for column in columns
+    ):
+        raise ValueError("Invalid FK fan-out columns")
+
+    identifiers = [sql.Identifier(column) for column in columns]
+    key_sql = sql.SQL(", ").join(identifiers)
+    relation = sql.Identifier(SCHEMA, table)
+    predicate = sql.SQL(" AND ").join(
+        sql.SQL("{} IS NOT NULL").format(column) for column in identifiers
+    )
+    grouped = sql.SQL("""
+        WITH grouped AS (
+            SELECT {keys}, COUNT(*)::bigint AS child_rows
+            FROM {relation}
+            WHERE {predicate}
+            GROUP BY {keys}
+        ),
+        ranked AS (
+            SELECT {keys}, child_rows,
+                   ROW_NUMBER() OVER (ORDER BY child_rows ASC, {keys}) AS low_rank,
+                   ROW_NUMBER() OVER (ORDER BY child_rows DESC, {keys}) AS high_rank,
+                   COUNT(*) OVER () AS distinct_key_count,
+                   SUM(child_rows) OVER () AS nonnull_child_rows
+            FROM grouped
+        )
+        SELECT {keys}, child_rows, distinct_key_count, nonnull_child_rows,
+               CASE
+                   WHEN low_rank = 1 THEN 'low'
+                   WHEN low_rank = (distinct_key_count + 1) / 2 THEN 'median'
+                   WHEN high_rank = 1 THEN 'high'
+               END AS bucket
+        FROM ranked
+        WHERE low_rank = 1
+           OR low_rank = (distinct_key_count + 1) / 2
+           OR high_rank = 1
+        ORDER BY low_rank
+    """).format(keys=key_sql, relation=relation, predicate=predicate)
+    rows = db.execute(grouped).fetchall()
+    if not rows:
+        return {**result, "status": "unavailable_no_nonnull_child_keys"}
+
+    key_count = len(columns)
+    if not isinstance(rows[0], (tuple, list)) or len(rows[0]) != key_count + 4:
+        raise ValueError("Invalid FK fan-out sample shape")
+    distinct_key_count = rows[0][key_count + 1]
+    nonnull_child_rows = rows[0][key_count + 2]
+    if (type(distinct_key_count) is not int or distinct_key_count < 1
+            or type(nonnull_child_rows) is not int or nonnull_child_rows < distinct_key_count):
+        raise ValueError("Invalid FK fan-out cardinalities")
+    if distinct_key_count < 3:
+        return {
+            **result,
+            "status": "unavailable_insufficient_distinct_keys",
+            "distinct_key_count": distinct_key_count,
+            "nonnull_child_rows": nonnull_child_rows,
+        }
+    if len(rows) != 3:
+        raise ValueError("FK fan-out did not produce three distinct buckets")
+
+    selected = {}
+    for row in rows:
+        if not isinstance(row, (tuple, list)) or len(row) != key_count + 4:
+            raise ValueError("Invalid FK fan-out sample shape")
+        sample_key = tuple(row[:key_count])
+        child_rows, row_key_count, row_total, bucket = row[key_count:]
+        if (any(value is None for value in sample_key)
+                or type(child_rows) is not int or child_rows < 1
+                or row_key_count != distinct_key_count
+                or row_total != nonnull_child_rows
+                or bucket not in {"low", "median", "high"}
+                or bucket in selected):
+            raise ValueError("Invalid or inconsistent FK fan-out sample")
+        selected[bucket] = {"key": sample_key, "child_rows": child_rows}
+    if set(selected) != {"low", "median", "high"}:
+        raise ValueError("FK fan-out buckets are incomplete")
+    counts = [selected[name]["child_rows"] for name in ("low", "median", "high")]
+    if counts != sorted(counts) or nonnull_child_rows < sum(counts):
+        raise ValueError("Invalid FK fan-out ordering or total")
+
+    equality = sql.SQL(" AND ").join(
+        sql.SQL("{} = %s").format(column) for column in identifiers
+    )
+    statement = sql.SQL(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT 1 FROM {} WHERE {}"
+    ).format(relation, equality)
+    samples = {}
+    for name in ("low", "median", "high"):
+        sample = selected[name]
+        measurements = []
+        for _ in range(3):
+            raw = db.execute(statement, sample["key"]).fetchone()
+            if not isinstance(raw, (tuple, list)) or len(raw) != 1:
+                raise ValueError("EXPLAIN did not return a complete FK fan-out plan")
+            measurement = summarize_plan(raw[0])
+            if type(measurement["actual_rows"]) is not int or measurement["actual_rows"] != sample["child_rows"]:
+                raise ValueError("FK fan-out plan row count does not match grouped child count")
+            measurements.append(measurement)
+        samples[name] = {
+            "child_rows": sample["child_rows"],
+            "repeat_count": len(measurements),
+            "measurements": measurements,
+        }
+
+    return {
+        **result,
+        "status": "measured",
+        "distinct_key_count": distinct_key_count,
+        "nonnull_child_rows": nonnull_child_rows,
+        "repeat_count": sum(sample["repeat_count"] for sample in samples.values()),
+        "samples": samples,
+    }
+
+
+def collect(url: str, *, application_workload: bool = False, conversation_workload: bool = False, project_push_workload: bool = False, fanout_workload: bool = False) -> dict:
     params = connection_parameters(url)  # Reject unsafe endpoints before importing or connecting.
     import psycopg
     from psycopg import sql
@@ -272,6 +394,7 @@ def collect(url: str, *, application_workload: bool = False, conversation_worklo
     workload = None
     conversation_report = None
     project_push_report = None
+    fanout_findings = []
     with psycopg.connect(**params) as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         version = db.execute("SHOW server_version_num").fetchone()[0]
@@ -282,6 +405,7 @@ def collect(url: str, *, application_workload: bool = False, conversation_worklo
             raise ValueError("FK plan evidence requires single schema head 0073_worker_runtime_identity")
         for table, constraint in FINDINGS:
             entry = {"table": table, "constraint": constraint}
+            columns = None
             try:
                 # Nested transactions are savepoints. A timeout in one probe cannot
                 # turn a later missing measurement into a measured zero.
@@ -323,6 +447,24 @@ def collect(url: str, *, application_workload: bool = False, conversation_worklo
             except ValueError:
                 entry["status"] = "unavailable_invalid_plan"
             findings.append(entry)
+            if fanout_workload:
+                fanout_entry = {"table": table, "constraint": constraint, "repeat_count": 0}
+                if columns is None:
+                    fanout_entry["status"] = (
+                        "constraint_missing" if entry.get("status") == "constraint_missing"
+                        else "unavailable_catalog"
+                    )
+                    if entry.get("sqlstate"):
+                        fanout_entry["sqlstate"] = entry["sqlstate"]
+                else:
+                    try:
+                        with db.transaction():
+                            fanout_entry.update(measure_fk_fanout_workload(db, sql, table, columns))
+                    except psycopg.Error as exc:
+                        fanout_entry.update({"status": "unavailable_query_error", "sqlstate": exc.sqlstate})
+                    except ValueError:
+                        fanout_entry["status"] = "unavailable_invalid_plan"
+                fanout_findings.append(fanout_entry)
         if application_workload:
             unavailable = {"query_id": "task_context_prior_tasks_v1", "repeat_count": 0}
             try:
@@ -367,6 +509,20 @@ def collect(url: str, *, application_workload: bool = False, conversation_worklo
         report["conversation_workload"] = conversation_report
     if project_push_workload:
         report["project_push_workload"] = project_push_report
+    if fanout_workload:
+        fanout_measured = sum(row["status"] == "measured" for row in fanout_findings)
+        report["fk_fanout_workload"] = {
+            "query_id": "fk_child_key_fanout_v1",
+            "status": "measured" if fanout_measured == len(FINDINGS) else "incomplete",
+            "representative_workload_confirmed": False,
+            "write_cost_measured": False,
+            "lock_cost_measured": False,
+            "finding_count": len(FINDINGS),
+            "measured_count": fanout_measured,
+            "repeat_count": sum(row.get("repeat_count", 0) for row in fanout_findings),
+            "findings": fanout_findings,
+            "index_changes_authorized": False,
+        }
     return report
 
 
@@ -379,12 +535,18 @@ def main() -> int:
                         help="Measure conversation pagination and bounded reply history")
     parser.add_argument("--project-push-workload", action="store_true",
                         help="Measure project-resource links and pending Browser Push candidates")
+    parser.add_argument("--fanout-workload", action="store_true",
+                        help="Measure low/median/high FK child-key fan-out on the disposable database")
     args = parser.parse_args()
     try:
-        result = collect(os.environ.get("SHUDDHO_TEST_POSTGRES_URL", ""),
-                         application_workload=args.application_workload,
-                         conversation_workload=args.conversation_workload,
-                         project_push_workload=args.project_push_workload)
+        options = {
+            "application_workload": args.application_workload,
+            "conversation_workload": args.conversation_workload,
+            "project_push_workload": args.project_push_workload,
+        }
+        if args.fanout_workload:
+            options["fanout_workload"] = True
+        result = collect(os.environ.get("SHUDDHO_TEST_POSTGRES_URL", ""), **options)
     except Exception:
         # Never echo a connection URL, database error, or bound key.
         print("FK plan collection failed; inspect the disposable test environment.", file=sys.stderr)
@@ -397,6 +559,8 @@ def main() -> int:
         complete = complete and result["conversation_workload"]["status"] == "measured"
     if args.project_push_workload:
         complete = complete and result["project_push_workload"]["status"] == "measured"
+    if args.fanout_workload:
+        complete = complete and result["fk_fanout_workload"]["status"] == "measured"
     return 0 if complete else 2
 
 
