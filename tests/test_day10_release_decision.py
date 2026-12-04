@@ -1690,9 +1690,10 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     altered_receipt["packet_prepared_at"] = latest_candidate_finish
     before_candidate_completion = deepcopy(original_comparison)
     before_candidate_completion["packet_prepared_at"] = latest_candidate_finish
-    before_candidate_completion["packet_receipt_sha256"] = hashlib.sha256((
-        json.dumps(altered_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\\n"
-    ).encode("utf-8")).hexdigest()
+    before_candidate_completion["packet_receipt_sha256"] = hashlib.sha256(
+        json.dumps(altered_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False).encode("utf-8")
+        + bytes((10,))
+    ).hexdigest()
     first["comparison"] = before_candidate_completion
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "SOURCE_ONLY"
