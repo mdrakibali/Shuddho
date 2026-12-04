@@ -1157,6 +1157,15 @@ def _receipt_competitor_identity_ok(receipt: dict) -> bool:
         return False
 
 
+def _packet_prepared_at_ok(receipt: dict) -> bool:
+    identity = receipt.get("competitor_identity")
+    return (
+        isinstance(identity, dict)
+        and timestamp_ok(receipt.get("packet_prepared_at"))
+        and timestamp_strictly_after(identity.get("run_started_at"), receipt["packet_prepared_at"])
+    )
+
+
 def competitor_ledger(cases: list[dict], outputs: list[dict], *, manifest: dict,
                       manifest_sha256: str, competitor: dict) -> dict[str, str]:
     """Hash the exact comparable competitor draft object for every frozen task."""
@@ -1185,7 +1194,8 @@ def competitor_ledger(cases: list[dict], outputs: list[dict], *, manifest: dict,
 def prepare_blind(cases: list[dict], manifest: dict, candidate: list[dict], competitor: list[dict],
                   *, blinding_key: bytes, manifest_sha256: str,
                   competitor_identity: dict, candidate_outputs_sha256: str,
-                  competitor_outputs_sha256: str) -> tuple[list[dict], dict]:
+                  competitor_outputs_sha256: str,
+                  packet_prepared_at: str | None = None) -> tuple[list[dict], dict]:
     """Create the anonymized packet and a separate D-only mapping receipt."""
     if not isinstance(blinding_key, bytes) or len(blinding_key) != 32:
         raise EvidenceError("independent D-controlled secret mapping required for comparator")
@@ -1225,6 +1235,16 @@ def prepare_blind(cases: list[dict], manifest: dict, candidate: list[dict], comp
             raise EvidenceError("candidate output exceeds task bound: " + cid)
         candidate_hashes[cid] = hashlib.sha256(encoded).hexdigest()
 
+    if packet_prepared_at is None:
+        packet_prepared_at = datetime.now(timezone.utc).isoformat()
+    if (not timestamp_ok(packet_prepared_at)
+            or not timestamp_strictly_after(competitor_identity["run_started_at"], packet_prepared_at)):
+        raise EvidenceError("blind packet preparation timestamp must follow the competitor run start")
+    for cid, row in candidate_rows.items():
+        if (not timestamp_ok(row.get("attempt_finished_at"))
+                or not timestamp_strictly_after(row["attempt_finished_at"], packet_prepared_at)):
+            raise EvidenceError("blind packet preparation must follow the original candidate attempt finish: " + cid)
+
     packet = []
     case_bindings = []
     for case in cases:
@@ -1257,11 +1277,12 @@ def prepare_blind(cases: list[dict], manifest: dict, candidate: list[dict], comp
     packet_bytes = (json.dumps(packet, ensure_ascii=False, sort_keys=True,
                                indent=2, allow_nan=False) + "\n").encode("utf-8")
     receipt = {
-        "schema_version": 2,
+        "schema_version": 3,
         "manifest_sha256": manifest_sha256,
         "candidate_outputs_sha256": candidate_outputs_sha256,
         "competitor_outputs_sha256": competitor_outputs_sha256,
         "packet_sha256": hashlib.sha256(packet_bytes).hexdigest(),
+        "packet_prepared_at": packet_prepared_at,
         "competitor_identity": competitor_identity,
         "competitor_identity_sha256": canonical_sha256(competitor_identity),
         "case_bindings": case_bindings,
@@ -1281,9 +1302,10 @@ def blind_packet_matches_receipt(packet: object, receipt: object) -> bool:
     if (not isinstance(packet, list) or len(packet) != 80 or not isinstance(receipt, dict)
             or set(receipt) != {"schema_version", "manifest_sha256", "candidate_outputs_sha256",
                                 "competitor_outputs_sha256", "packet_sha256", "case_bindings",
-                                "competitor_identity", "competitor_identity_sha256"}
-            or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 2
+                                "competitor_identity", "competitor_identity_sha256", "packet_prepared_at"}
+            or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 3
             or not _receipt_competitor_identity_ok(receipt)
+            or not _packet_prepared_at_ok(receipt)
             or any(not isinstance(receipt.get(field), str) or SHA.fullmatch(receipt[field]) is None
                    for field in ("manifest_sha256", "candidate_outputs_sha256",
                                  "competitor_outputs_sha256", "packet_sha256"))):
@@ -1365,6 +1387,7 @@ def verify_blind_bundle(
             manifest_sha256=manifest_sha256, competitor_identity=competitor_identity,
             candidate_outputs_sha256=candidate_outputs_sha256,
             competitor_outputs_sha256=competitor_outputs_sha256,
+            packet_prepared_at=receipt.get("packet_prepared_at"),
         )
     except EvidenceError as exc:
         raise EvidenceError(
@@ -1392,9 +1415,10 @@ def _comparison_packet_bindings(
     if (not isinstance(receipt, dict)
             or set(receipt) != {"schema_version", "manifest_sha256", "candidate_outputs_sha256",
                                 "competitor_outputs_sha256", "packet_sha256", "case_bindings",
-                                "competitor_identity", "competitor_identity_sha256"}
-            or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 2
+                                "competitor_identity", "competitor_identity_sha256", "packet_prepared_at"}
+            or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 3
             or not _receipt_competitor_identity_ok(receipt)
+            or not _packet_prepared_at_ok(receipt)
             or not isinstance(manifest_sha256, str) or SHA.fullmatch(manifest_sha256) is None
             or not isinstance(candidate_outputs_sha256, str) or SHA.fullmatch(candidate_outputs_sha256) is None
             or not isinstance(competitor_outputs_sha256, str) or SHA.fullmatch(competitor_outputs_sha256) is None
@@ -1452,7 +1476,8 @@ def _comparison_packet_bindings(
     return indexed
 
 def _comparison_vote_receipt(row: dict, role: str, identity: str, mapping: tuple,
-                             packet_sha256: str, expected_position: dict) -> dict:
+                             packet_sha256: str, expected_position: dict,
+                             packet_prepared_at: str) -> dict:
     if reviewer_identity(identity) != identity:
         raise EvidenceError("invalid normalized comparative reviewer identity")
     rubric = row.get("rubric")
@@ -1466,7 +1491,13 @@ def _comparison_vote_receipt(row: dict, role: str, identity: str, mapping: tuple
             or row.get("response_b_sha256") != expected_position["response_b_sha256"]
             or expected_position["candidate_position"] != ("A" if mapping[0] == "candidate" else "B")):
         raise EvidenceError("comparative judgment is not bound to the exact packet response hashes")
+    timestamp_field = "reviewed_at" if role == "reviewer_id" else "adjudicated_at"
+    observed_at = row.get(timestamp_field)
+    if (not timestamp_ok(observed_at)
+            or not timestamp_strictly_after(packet_prepared_at, observed_at)):
+        raise EvidenceError("comparative judgment timestamp must follow exact packet preparation")
     return {role: identity, "position": row["position"], "preference": preference,
+            timestamp_field: observed_at,
             "candidate_position": expected_position["candidate_position"],
             "packet_sha256": packet_sha256,
             "response_a_sha256": expected_position["response_a_sha256"],
@@ -1478,13 +1509,15 @@ def _comparison_vote_receipt(row: dict, role: str, identity: str, mapping: tuple
 
 
 def _comparison_receipt_choice(vote: object, role: str) -> str | None:
+    timestamp_field = "reviewed_at" if role == "reviewer_id" else "adjudicated_at"
     if (not isinstance(vote, dict)
             or set(vote) != {role, "position", "preference", "candidate_position", "rubric",
                              "evidence_note_sha256", "packet_sha256",
-                             "response_a_sha256", "response_b_sha256"}
+                             "response_a_sha256", "response_b_sha256", timestamp_field}
             or reviewer_identity(vote[role]) is None or reviewer_identity(vote[role]) != vote[role]
             or vote["position"] not in ("AB", "BA") or vote["candidate_position"] not in ("A", "B")
             or vote["preference"] not in ("A", "B", "tie")
+            or not timestamp_ok(vote[timestamp_field])
             or not isinstance(vote["evidence_note_sha256"], str)
             or SHA.fullmatch(vote["evidence_note_sha256"]) is None
             or any(not isinstance(vote.get(field), str) or SHA.fullmatch(vote[field]) is None
@@ -1504,6 +1537,9 @@ def _comparison_case_evidence_ok(
     expected_candidate_output_hashes: dict | None,
 ) -> bool:
     cases = value.get("case_results")
+    packet_prepared_at = value.get("packet_prepared_at")
+    if not timestamp_ok(packet_prepared_at):
+        return False
     if (expected_candidate_output_hashes is not None
             and (not isinstance(expected_candidate_output_hashes, dict)
                  or any(not isinstance(digest, str) or SHA.fullmatch(digest) is None
@@ -1558,6 +1594,7 @@ def _comparison_case_evidence_ok(
                 return False
             key = (vote["reviewer_id"], vote["position"])
             if (key in keys or positions.setdefault(vote["position"], vote["candidate_position"]) != vote["candidate_position"]
+                    or not timestamp_strictly_after(packet_prepared_at, vote["reviewed_at"])
                     or vote["packet_sha256"] != packet_sha256
                     or vote["candidate_position"] != packet_positions[vote["position"]]["candidate_position"]
                     or vote["response_a_sha256"] != packet_positions[vote["position"]]["response_a_sha256"]
@@ -1582,6 +1619,9 @@ def _comparison_case_evidence_ok(
             contested.append(cid)
             outcome = _comparison_receipt_choice(adjudication, "adjudicator_id")
             if (outcome is None or adjudication["adjudicator_id"] in reviewers
+                    or not timestamp_strictly_after(packet_prepared_at, adjudication["adjudicated_at"])
+                    or any(not timestamp_strictly_after(vote["reviewed_at"], adjudication["adjudicated_at"])
+                           for vote in case["judgments"])
                     or adjudication["candidate_position"] != positions[adjudication["position"]]
                     or adjudication["packet_sha256"] != packet_sha256
                     or adjudication["candidate_position"] != packet_positions[adjudication["position"]]["candidate_position"]
@@ -1606,7 +1646,7 @@ def _comparison_private_receipt_ok(value: dict) -> bool:
     The caller has already validated the case results and file-digest fields.
     Authenticating the original receipt bytes still belongs to independent D.
     """
-    if not _receipt_competitor_identity_ok(value):
+    if not _receipt_competitor_identity_ok(value) or not _packet_prepared_at_ok(value):
         return False
     identity = value["competitor_identity"]
     if (value.get("competitor_product_version") != identity["product_version"]
@@ -1615,10 +1655,10 @@ def _comparison_private_receipt_ok(value: dict) -> bool:
             or value["time_limit_seconds"] != identity["time_limit_seconds"]):
         return False
     receipt = {
-        "schema_version": 2,
+        "schema_version": 3,
         **{field: value[field] for field in (
             "manifest_sha256", "candidate_outputs_sha256", "competitor_outputs_sha256",
-            "packet_sha256", "competitor_identity", "competitor_identity_sha256",
+            "packet_sha256", "packet_prepared_at", "competitor_identity", "competitor_identity_sha256",
         )},
         "case_bindings": [
             {"case_id": case["case_id"],
@@ -1648,7 +1688,7 @@ def comparison_evidence_recorded(
                     "wins", "ties", "losses", "by_language", "uncertainty",
                     "packet_sha256", "packet_receipt_sha256",
                     "candidate_outputs_sha256", "competitor_outputs_sha256",
-                    "competitor_identity", "competitor_identity_sha256",
+                    "competitor_identity", "competitor_identity_sha256", "packet_prepared_at",
                 ))
                 and value.get("gap_reason") == "competitor_access_unavailable"
                 and isinstance(value.get("comparison_gap"), str)
@@ -1659,6 +1699,8 @@ def comparison_evidence_recorded(
                   "competitor_outputs_sha256", "manifest_sha256"):
         if not isinstance(value.get(field), str) or SHA.fullmatch(value[field]) is None:
             return False
+    if not timestamp_ok(value.get("packet_prepared_at")):
+        return False
     if (expected_candidate_outputs_sha256 is not None
             and value["candidate_outputs_sha256"] != expected_candidate_outputs_sha256):
         return False
@@ -1788,6 +1830,7 @@ def compare(
             _comparison_vote_receipt(
                 row, "reviewer_id", reviewer, mapping[order],
                 packet_receipt["packet_sha256"], bindings[cid]["positions"][order],
+                packet_receipt["packet_prepared_at"],
             )
             for (reviewer, order), row in sorted(values.items())
         ]
@@ -1815,7 +1858,11 @@ def compare(
         receipt = _comparison_vote_receipt(
             row, "adjudicator_id", adjudicator, mapped,
             packet_receipt["packet_sha256"], bindings[cid]["positions"][order],
+            packet_receipt["packet_prepared_at"],
         )
+        if any(not timestamp_strictly_after(vote["reviewed_at"], receipt["adjudicated_at"])
+               for vote in receipts[cid]):
+            raise EvidenceError("comparative adjudication timestamp must follow all four original reviewer judgments")
         adjudication_receipts[cid] = receipt
         outcomes[cid] = _comparison_receipt_choice(receipt, "adjudicator_id")
     remaining = sorted(contested - set(resolutions))
@@ -1858,6 +1905,7 @@ def compare(
         "source_set_sha256": manifest["source_set_sha256"],
         "manifest_sha256": manifest_sha256,
         "packet_sha256": packet_receipt["packet_sha256"],
+        "packet_prepared_at": packet_receipt["packet_prepared_at"],
         "packet_receipt_sha256": packet_receipt_sha256,
         "candidate_outputs_sha256": candidate_outputs_sha256,
         "competitor_outputs_sha256": competitor_outputs_sha256,

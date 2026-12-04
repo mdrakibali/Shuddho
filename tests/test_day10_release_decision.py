@@ -1620,7 +1620,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
         competitor_outputs_sha256=competitor_file_sha256,
     )
     if "packet_prepared_at" in packet_receipt:
-        packet_receipt["packet_prepared_at"] = "2026-11-12T00:05:00Z"
+        packet_receipt["packet_prepared_at"] = NOW
     packet_sha256 = packet_receipt["packet_sha256"]
     packet_receipt_sha256 = hashlib.sha256((
         json.dumps(packet_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
@@ -1639,7 +1639,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
             for reviewer in ("D1", "D2"):
                 votes.append({"case_id": cid, "position": order, "reviewer_id": reviewer,
                               "preference": preference, "evidence_note": "Synthetic comparative rationale",
-                              "reviewed_at": "2026-11-12T00:06:00Z" if reviewer == "D1" else "2026-11-12T00:07:00Z",
+                              "reviewed_at": datetime.now(timezone.utc).isoformat(),
                               "rubric": {side: {"scores": dict.fromkeys(RUBRIC, 2),
                                                 "source_supported": True} for side in ("A", "B")},
                               "packet_sha256": packet_sha256,
@@ -1674,6 +1674,32 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["blockers"] == []
     original_comparison = deepcopy(first["comparison"])
+    # Day 10 rejects a comparator vote timestamp that precedes or equals packet creation.
+    backdated_review = deepcopy(original_comparison)
+    backdated_review["case_results"][0]["judgments"][0]["reviewed_at"] = backdated_review["packet_prepared_at"]
+    first["comparison"] = backdated_review
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day9_original_evidence_gate" in result["blockers"]
+    first["comparison"] = original_comparison
+
+    # Even a coherently rehashed receipt cannot place packet creation before
+    # any original candidate attempt has finished.
+    altered_receipt = deepcopy(packet_receipt)
+    latest_candidate_finish = max(row["attempt_finished_at"] for row in first["case_run_receipts"])
+    altered_receipt["packet_prepared_at"] = latest_candidate_finish
+    before_candidate_completion = deepcopy(original_comparison)
+    before_candidate_completion["packet_prepared_at"] = latest_candidate_finish
+    before_candidate_completion["packet_receipt_sha256"] = hashlib.sha256(
+        json.dumps(altered_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False).encode("utf-8")
+        + bytes((10,))
+    ).hexdigest()
+    first["comparison"] = before_candidate_completion
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day9_original_evidence_gate" in result["blockers"]
+    first["comparison"] = original_comparison
+
     # The release verifier must independently exclude developer and corpus-author
     # identities from comparator votes, not just from candidate-quality scoring.
     conflicted_reviewers = deepcopy(original_comparison)
@@ -1700,7 +1726,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
         "packet_sha256": contested["packet_sha256"],
         "response_a_sha256": contested["response_a_sha256"],
         "response_b_sha256": contested["response_b_sha256"],
-        "adjudicated_at": "2026-11-12T00:08:00Z",
+        "adjudicated_at": datetime.now(timezone.utc).isoformat(),
     }
     first["comparison"] = compare(
         cases, frozen, competitor, contested_votes, [adjudication], blinding_key=key,
@@ -1711,6 +1737,16 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
         competitor_outputs_sha256=competitor_file_sha256,
     )
     assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    original_contested_comparison = deepcopy(first["comparison"])
+    early_adjudication = deepcopy(original_contested_comparison)
+    early_adjudication["case_results"][0]["adjudication"]["adjudicated_at"] = max(
+        vote["reviewed_at"] for vote in early_adjudication["case_results"][0]["judgments"]
+    )
+    first["comparison"] = early_adjudication
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day9_original_evidence_gate" in result["blockers"]
+    first["comparison"] = original_contested_comparison
     conflicted_adjudicator = deepcopy(first["comparison"])
     conflicted_adjudicator["case_results"][0]["adjudication"]["adjudicator_id"] = "corpus-author-b"
     first["comparison"] = conflicted_adjudicator
