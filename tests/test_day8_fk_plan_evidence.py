@@ -425,3 +425,123 @@ def test_cli_requires_requested_project_push_workload(monkeypatch, capsys, statu
                                       "--project-push-workload"])
     assert evidence.main() == expected
     assert json.loads(capsys.readouterr().out)["project_push_workload"]["status"] == status
+
+
+class FanoutPlanDatabase:
+    def __init__(self, sample_rows, plan_rows):
+        self.sample_rows = sample_rows
+        self.plan_rows = iter(plan_rows)
+        self.calls = []
+
+    def execute(self, statement, params=None):
+        self.calls.append((statement, params))
+        if len(self.calls) == 1:
+            return SimpleNamespace(fetchall=lambda: self.sample_rows)
+        actual_rows = next(self.plan_rows)
+        return SimpleNamespace(fetchone=lambda: ([{
+            "Planning Time": 0.1, "Execution Time": 0.3,
+            "Plan": {"Node Type": "Index Scan", "Actual Rows": actual_rows, "Actual Loops": 1,
+                     "Shared Hit Blocks": 2, "Shared Read Blocks": 0,
+                     "Filter": "private-sample-key"},
+        }],))
+
+
+def test_fk_fanout_measures_low_median_high_with_bound_scalar_keys_and_redaction():
+    psycopg = pytest.importorskip("psycopg")
+    keys = ("private-low-key", "private-median-key", "private-high-key")
+    samples = [
+        (keys[0], 1, 3, 6, "low"),
+        (keys[1], 2, 3, 6, "median"),
+        (keys[2], 3, 3, 6, "high"),
+    ]
+    db = FanoutPlanDatabase(samples, [1, 1, 1, 2, 2, 2, 3, 3, 3])
+    report = evidence.measure_fk_fanout_workload(db, psycopg.sql, "cw_tasks", ["workspace_id"])
+    assert report["status"] == "measured"
+    assert report["query_id"] == "fk_child_key_fanout_v1"
+    assert report["sample_strategy"] == "low_median_high_child_fanout"
+    assert report["distinct_key_count"] == 3
+    assert report["nonnull_child_rows"] == 6
+    assert report["repeat_count"] == 9
+    assert list(report["samples"]) == ["low", "median", "high"]
+    assert [report["samples"][name]["child_rows"] for name in ("low", "median", "high")] == [1, 2, 3]
+    assert all(report["samples"][name]["repeat_count"] == 3 for name in report["samples"])
+    assert len(db.calls) == 10
+    assert [params for _, params in db.calls[1:4]] == [(keys[0],)] * 3
+    assert [params for _, params in db.calls[4:7]] == [(keys[1],)] * 3
+    assert [params for _, params in db.calls[7:10]] == [(keys[2],)] * 3
+    encoded = json.dumps(report)
+    assert not any(key in encoded for key in keys)
+
+
+def test_fk_fanout_preserves_composite_key_order_and_redacts_both_columns():
+    psycopg = pytest.importorskip("psycopg")
+    keys = (
+        ("private-owner-low", "private-workspace-low"),
+        ("private-owner-median", "private-workspace-median"),
+        ("private-owner-high", "private-workspace-high"),
+    )
+    samples = [
+        (*keys[0], 1, 3, 6, "low"),
+        (*keys[1], 2, 3, 6, "median"),
+        (*keys[2], 3, 3, 6, "high"),
+    ]
+    db = FanoutPlanDatabase(samples, [1, 1, 1, 2, 2, 2, 3, 3, 3])
+    report = evidence.measure_fk_fanout_workload(
+        db, psycopg.sql, "cw_project_resources", ["project_id", "owner_id"]
+    )
+    assert report["status"] == "measured"
+    assert [params for _, params in db.calls[1:4]] == [keys[0]] * 3
+    assert [params for _, params in db.calls[4:7]] == [keys[1]] * 3
+    assert [params for _, params in db.calls[7:10]] == [keys[2]] * 3
+    encoded = json.dumps(report)
+    assert not any(value in encoded for key in keys for value in key)
+
+
+@pytest.mark.parametrize("samples,expected", [
+    ([], "unavailable_no_nonnull_child_keys"),
+    ([("private-one", 1, 2, 3, "low"), ("private-two", 2, 2, 3, "high")],
+     "unavailable_insufficient_distinct_keys"),
+])
+def test_fk_fanout_missing_or_insufficient_keys_are_unavailable(samples, expected):
+    psycopg = pytest.importorskip("psycopg")
+    db = FanoutPlanDatabase(samples, [])
+    report = evidence.measure_fk_fanout_workload(db, psycopg.sql, "cw_tasks", ["workspace_id"])
+    assert report["status"] == expected
+    assert report["repeat_count"] == 0
+    assert "samples" not in report
+    assert len(db.calls) == 1
+
+
+def test_fk_fanout_rejects_plan_row_counts_that_disagree_with_grouped_fanout():
+    psycopg = pytest.importorskip("psycopg")
+    samples = [
+        ("private-low", 1, 3, 6, "low"),
+        ("private-median", 2, 3, 6, "median"),
+        ("private-high", 3, 3, 6, "high"),
+    ]
+    db = FanoutPlanDatabase(samples, [1, 1, 1, 2, 2, 2, 3, 3, 4])
+    with pytest.raises(ValueError, match="fan-out plan row count"):
+        evidence.measure_fk_fanout_workload(db, psycopg.sql, "cw_tasks", ["workspace_id"])
+
+
+@pytest.mark.parametrize("status,expected", [("measured", 0), ("incomplete", 2)])
+def test_cli_requires_complete_requested_fk_fanout_workload(monkeypatch, capsys, status, expected):
+    def collect_stub(url, *, application_workload=False, conversation_workload=False,
+                     project_push_workload=False, fanout_workload=False):
+        assert url == "synthetic-test-url"
+        assert application_workload is False
+        assert conversation_workload is False
+        assert project_push_workload is False
+        assert fanout_workload is True
+        return {
+            "finding_count": 32, "measured_count": 32,
+            "fk_fanout_workload": {"status": status},
+        }
+
+    monkeypatch.setenv("SHUDDHO_TEST_POSTGRES_URL", "synthetic-test-url")
+    monkeypatch.setattr(evidence, "collect", collect_stub)
+    monkeypatch.setattr(sys, "argv", [
+        "day8_fk_plan_evidence", "--disposable-confirmed", "--fanout-workload",
+    ])
+    assert evidence.main() == expected
+    assert json.loads(capsys.readouterr().out)["fk_fanout_workload"]["status"] == status
