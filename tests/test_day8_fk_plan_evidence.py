@@ -545,3 +545,31 @@ def test_cli_requires_complete_requested_fk_fanout_workload(monkeypatch, capsys,
     ])
     assert evidence.main() == expected
     assert json.loads(capsys.readouterr().out)["fk_fanout_workload"]["status"] == status
+
+
+def test_fk_fanout_allows_tied_cardinalities_when_keys_are_distinct():
+    psycopg = pytest.importorskip("psycopg")
+    samples = [
+        ("private-a", 2, 3, 6, "low"),
+        ("private-b", 2, 3, 6, "median"),
+        ("private-c", 2, 3, 6, "high"),
+    ]
+    db = FanoutPlanDatabase(samples, [2] * 9)
+    report = evidence.measure_fk_fanout_workload(db, psycopg.sql, "cw_tasks", ["workspace_id"])
+    assert report["status"] == "measured"
+    assert [report["samples"][name]["child_rows"] for name in ("low", "median", "high")] == [2, 2, 2]
+    assert [params for _, params in db.calls[1:4]] == [("private-a",)] * 3
+    assert [params for _, params in db.calls[4:7]] == [("private-b",)] * 3
+    assert [params for _, params in db.calls[7:10]] == [("private-c",)] * 3
+
+
+def test_fk_fanout_rejects_duplicate_keys_across_bucket_labels():
+    psycopg = pytest.importorskip("psycopg")
+    samples = [
+        ("private-duplicate", 1, 3, 3, "low"),
+        ("private-duplicate", 1, 3, 3, "median"),
+        ("private-duplicate", 1, 3, 3, "high"),
+    ]
+    db = FanoutPlanDatabase(samples, [1] * 9)
+    with pytest.raises(ValueError, match="distinct child keys"):
+        evidence.measure_fk_fanout_workload(db, psycopg.sql, "cw_tasks", ["workspace_id"])
