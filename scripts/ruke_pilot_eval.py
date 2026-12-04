@@ -1646,7 +1646,7 @@ def _comparison_private_receipt_ok(value: dict) -> bool:
     The caller has already validated the case results and file-digest fields.
     Authenticating the original receipt bytes still belongs to independent D.
     """
-    if not _receipt_competitor_identity_ok(value):
+    if not _receipt_competitor_identity_ok(value) or not _packet_prepared_at_ok(value):
         return False
     identity = value["competitor_identity"]
     if (value.get("competitor_product_version") != identity["product_version"]
