@@ -496,6 +496,38 @@ def separate_final_rerun_ok(
     return golden["run_id"] != batch_id and golden["run_id"] not in run_ids
 
 
+def _comparison_roles_ok(comparison: dict, holdout: dict) -> bool:
+    """Recheck comparator identities against the original D custody role claims."""
+    custody = holdout.get("custody_receipt")
+    if not isinstance(custody, dict):
+        return False
+    excluded = {
+        reviewer_identity(custody.get("developer_id")),
+        reviewer_identity(custody.get("corpus_author_id")),
+    }
+    if None in excluded or len(excluded) != 2:
+        return False
+    cases = comparison.get("case_results")
+    if not isinstance(cases, list) or len(cases) != 40:
+        return False
+    for case in cases:
+        if not isinstance(case, dict):
+            return False
+        judgments = case.get("judgments")
+        if not isinstance(judgments, list) or len(judgments) != 4:
+            return False
+        for vote in judgments:
+            identity = reviewer_identity(vote.get("reviewer_id")) if isinstance(vote, dict) else None
+            if identity is None or identity in excluded:
+                return False
+        adjudication = case.get("adjudication")
+        if adjudication is not None:
+            identity = reviewer_identity(adjudication.get("adjudicator_id")) if isinstance(adjudication, dict) else None
+            if identity is None or identity in excluded:
+                return False
+    return True
+
+
 def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
     """A later decision must not reverse a preserved first-run qualification veto.
 
@@ -540,6 +572,13 @@ def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
         case_receipts = first_run.get("case_run_receipts")
         if not isinstance(case_receipts, list) or len(case_receipts) != 40:
             return False
+        packet_prepared_at = timestamp(comparison.get("packet_prepared_at"))
+        if packet_prepared_at is None:
+            return False
+        for receipt_row in case_receipts:
+            attempt_finished_at = timestamp(receipt_row.get("attempt_finished_at")) if isinstance(receipt_row, dict) else None
+            if attempt_finished_at is None or packet_prepared_at <= attempt_finished_at:
+                return False
         expected_candidate_output_hashes = {}
         for receipt_row in case_receipts:
             if (not isinstance(receipt_row, dict)
@@ -564,6 +603,11 @@ def day9_original_evidence_gate_ok(first_run: object, holdout: object) -> bool:
             comparison, expected_cases=expected_cases,
             expected_candidate_output_hashes=expected_candidate_output_hashes,
             expected_candidate_outputs_sha256=expected_candidate_outputs_sha256,
+        )
+        and (
+            not isinstance(comparison, dict)
+            or comparison.get("complete") is not True
+            or _comparison_roles_ok(comparison, holdout)
         )
     )
 
