@@ -278,6 +278,7 @@ def measure_fk_fanout_workload(db, sql, table: str, columns: list[str]) -> dict:
 
     identifiers = [sql.Identifier(column) for column in columns]
     key_sql = sql.SQL(", ").join(identifiers)
+    reverse_key_sql = sql.SQL(", ").join(sql.SQL("{} DESC").format(column) for column in identifiers)
     relation = sql.Identifier(SCHEMA, table)
     predicate = sql.SQL(" AND ").join(
         sql.SQL("{} IS NOT NULL").format(column) for column in identifiers
@@ -292,9 +293,9 @@ def measure_fk_fanout_workload(db, sql, table: str, columns: list[str]) -> dict:
         ranked AS (
             SELECT {keys}, child_rows,
                    ROW_NUMBER() OVER (ORDER BY child_rows ASC, {keys}) AS low_rank,
-                   ROW_NUMBER() OVER (ORDER BY child_rows DESC, {keys}) AS high_rank,
+                   ROW_NUMBER() OVER (ORDER BY child_rows DESC, {reverse_keys}) AS high_rank,
                    COUNT(*) OVER () AS distinct_key_count,
-                   SUM(child_rows) OVER () AS nonnull_child_rows
+                   CAST(SUM(child_rows) OVER () AS bigint) AS nonnull_child_rows
             FROM grouped
         )
         SELECT {keys}, child_rows, distinct_key_count, nonnull_child_rows,
@@ -308,7 +309,7 @@ def measure_fk_fanout_workload(db, sql, table: str, columns: list[str]) -> dict:
            OR low_rank = (distinct_key_count + 1) / 2
            OR high_rank = 1
         ORDER BY low_rank
-    """).format(keys=key_sql, relation=relation, predicate=predicate)
+    """).format(keys=key_sql, reverse_keys=reverse_key_sql, relation=relation, predicate=predicate)
     rows = db.execute(grouped).fetchall()
     if not rows:
         return {**result, "status": "unavailable_no_nonnull_child_keys"}
@@ -347,6 +348,9 @@ def measure_fk_fanout_workload(db, sql, table: str, columns: list[str]) -> dict:
         selected[bucket] = {"key": sample_key, "child_rows": child_rows}
     if set(selected) != {"low", "median", "high"}:
         raise ValueError("FK fan-out buckets are incomplete")
+    sample_keys = [selected[name]["key"] for name in ("low", "median", "high")]
+    if any(sample_keys[i] == sample_keys[j] for i in range(3) for j in range(i + 1, 3)):
+        raise ValueError("FK fan-out buckets must use distinct child keys")
     counts = [selected[name]["child_rows"] for name in ("low", "median", "high")]
     if counts != sorted(counts) or nonnull_child_rows < sum(counts):
         raise ValueError("Invalid FK fan-out ordering or total")
@@ -366,7 +370,7 @@ def measure_fk_fanout_workload(db, sql, table: str, columns: list[str]) -> dict:
             if not isinstance(raw, (tuple, list)) or len(raw) != 1:
                 raise ValueError("EXPLAIN did not return a complete FK fan-out plan")
             measurement = summarize_plan(raw[0])
-            if type(measurement["actual_rows"]) is not int or measurement["actual_rows"] != sample["child_rows"]:
+            if measurement["actual_rows"] != sample["child_rows"]:
                 raise ValueError("FK fan-out plan row count does not match grouped child count")
             measurements.append(measurement)
         samples[name] = {
