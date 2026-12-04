@@ -6,13 +6,15 @@ It does **not** run a destructive restore against the active staging environment
 
 ## Preconditions
 
-Use the normal staging backend credentials for the prepare phase and set:
+After Founder/C authorization, load the appropriate staging backend
+credentials through the approved operator environment. Use the exact
+deployed SHA recorded by the operator and export the source settings:
 
 ```bash
-SHUDDHO_STAGING_ALLOW_BACKUP_RESTORE_EXERCISE=true
-SHUDDHO_STAGING_API_BASE_URL=https://staging-api.example.com
-SHUDDHO_STAGING_TOKEN_A=<short-lived disposable staging account token>
-SHUDDHO_SOURCE_REVISION=<full-40-character-deployed-git-sha>
+: "${SHUDDHO_SOURCE_REVISION:?Set the exact approved 40-character deployed SHA}"
+export SHUDDHO_SOURCE_REVISION
+export SHUDDHO_STAGING_API_BASE_URL=https://shuddho-api-staging.onrender.com
+export SHUDDHO_STAGING_ALLOW_BACKUP_RESTORE_EXERCISE=true
 ```
 
 **Pre-seeding zero-object state:** if the private source bucket is empty,
@@ -47,7 +49,7 @@ uv run --extra coworker python -m scripts.staging_object_backup archive \
 # EARLY: directly verify the archive against still-unmodified source 0070
 # before migrations, Auth provisioning or any synthetic API/object calls.
 SHUDDHO_STAGING_ALLOW_BACKUP_RESTORE_EXERCISE=true \
-uv run --extra coworker python scripts/staging_backup_restore.py attest-original \
+uv run --extra coworker python -m scripts.staging_backup_restore attest-original \
   --original-postgres-verification /secure/private-backups/original-db/verification.json \
   --original-postgres-archive /secure/private-backups/original-db/coworker.dump \
   --original-object-archive-directory /secure/private-backups/original-empty-objects \
@@ -89,10 +91,13 @@ replacement or hosted D02.T09/G04 independently.
 
 ## Phase 1 — prepare synthetic restore evidence
 
-Run:
+Load the approved short-lived owner A token into the protected environment
+only after Phase 0 and authorization for synthetic owner operations. Then run:
 
 ```bash
-uv run --extra coworker python scripts/staging_backup_restore.py prepare \
+: "${SHUDDHO_STAGING_TOKEN_A:?Load the approved synthetic owner A token securely}"
+export SHUDDHO_STAGING_TOKEN_A
+uv run --extra coworker python -m scripts.staging_backup_restore prepare \
   --state /secure/path/backup-restore-state.json \
   --rollout /secure/release/cohort-rollout.json \
   --original-postgres-verification /secure/private-backups/original-db/verification.json \
@@ -199,7 +204,7 @@ which backend a separate HTTPS hostname uses.
 Run in the restored environment:
 
 ```bash
-uv run --extra coworker python scripts/staging_backup_restore.py verify \
+uv run --extra coworker python -m scripts.staging_backup_restore verify \
   --state /secure/path/backup-restore-state.json \
   --backup-reference postgres-snapshot-123/object-backup-456 \
   --restore-reference isolated-restore-run-789 \

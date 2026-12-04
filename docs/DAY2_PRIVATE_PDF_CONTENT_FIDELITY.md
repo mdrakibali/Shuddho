@@ -25,7 +25,7 @@ release, real owner identities and owner-B synthetic artifact are verified,
 use the normal Day 2 entry point:
 
 ```bash
-uv run --locked --extra coworker python scripts/staging_day2_execution.py \
+uv run --locked --extra coworker python -m scripts.staging_day2_execution \
   --freeze-evidence /private/staging/day2/freeze.json \
   --source-pdf /private/staging/day2/synthetic-source.pdf \
   --owner-b-artifact-id "$APPROVED_OWNER_B_SYNTHETIC_ARTIFACT_UUID" \
