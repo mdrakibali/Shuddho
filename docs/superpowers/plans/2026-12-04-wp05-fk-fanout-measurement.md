@@ -21,6 +21,7 @@
 ## Review Focus
 
 - Composite FK key order is preserved for grouping, deterministic ordering, and bound parameters.
+- High-fanout tie-breaking reverses every FK key column so low/median/high remain distinct when cardinalities tie.
 - Dynamic identifiers are always quoted; all sample values are bound.
 - Fewer than three distinct complete keys is unavailable, not a duplicated low/median/high result.
 - The lower median is deterministic when the number of distinct keys is even.
