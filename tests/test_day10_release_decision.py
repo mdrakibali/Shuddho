@@ -1620,7 +1620,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
         competitor_outputs_sha256=competitor_file_sha256,
     )
     if "packet_prepared_at" in packet_receipt:
-        packet_receipt["packet_prepared_at"] = "2026-11-12T00:05:00Z"
+        packet_receipt["packet_prepared_at"] = NOW
     packet_sha256 = packet_receipt["packet_sha256"]
     packet_receipt_sha256 = hashlib.sha256((
         json.dumps(packet_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
@@ -1639,7 +1639,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
             for reviewer in ("D1", "D2"):
                 votes.append({"case_id": cid, "position": order, "reviewer_id": reviewer,
                               "preference": preference, "evidence_note": "Synthetic comparative rationale",
-                              "reviewed_at": "2026-11-12T00:06:00Z" if reviewer == "D1" else "2026-11-12T00:07:00Z",
+                              "reviewed_at": datetime.now(timezone.utc).isoformat(),
                               "rubric": {side: {"scores": dict.fromkeys(RUBRIC, 2),
                                                 "source_supported": True} for side in ("A", "B")},
                               "packet_sha256": packet_sha256,
@@ -1726,7 +1726,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
         "packet_sha256": contested["packet_sha256"],
         "response_a_sha256": contested["response_a_sha256"],
         "response_b_sha256": contested["response_b_sha256"],
-        "adjudicated_at": "2026-11-12T00:08:00Z",
+        "adjudicated_at": datetime.now(timezone.utc).isoformat(),
     }
     first["comparison"] = compare(
         cases, frozen, competitor, contested_votes, [adjudication], blinding_key=key,
@@ -1739,7 +1739,9 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     original_contested_comparison = deepcopy(first["comparison"])
     early_adjudication = deepcopy(original_contested_comparison)
-    early_adjudication["case_results"][0]["adjudication"]["adjudicated_at"] = "2026-11-12T00:07:00Z"
+    early_adjudication["case_results"][0]["adjudication"]["adjudicated_at"] = max(
+        vote["reviewed_at"] for vote in early_adjudication["case_results"][0]["judgments"]
+    )
     first["comparison"] = early_adjudication
     result = decision(monkeypatch, rollout, artifacts)
     assert result["decision"] == "SOURCE_ONLY"
