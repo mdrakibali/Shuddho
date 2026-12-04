@@ -176,3 +176,60 @@ def test_fk_plans_use_real_explain_and_preserve_unmeasured_findings(record_prope
         unavailable = [row for row in report["findings"] if row["status"] != "measured"]
         assert unavailable  # Most fixture tables intentionally contain no rows.
         assert all("measurement" not in row for row in unavailable)
+
+
+def test_fk_fanout_workload_samples_low_median_high_on_disposable_database(record_property):
+    connection_parameters(os.environ["SHUDDHO_TEST_POSTGRES_URL"])
+    with _disposable_database() as url:
+        upgrade(url)
+        settings = Settings(
+            database_url=url,
+            auth_issuer="https://identity.example.test/auth/v1",
+            environment="development",
+            storage_backend="local",
+        )
+        repository = Repository(session_factory(url), settings)
+        synthetic_values = []
+        try:
+            for task_count in (1, 2, 3):
+                subject = "day8-fanout-synthetic-" + uuid4().hex
+                owner = repository.ensure_account(
+                    Principal(settings.auth_issuer, subject, 9999999999)
+                )["account_id"]
+                synthetic_values.extend((subject, owner))
+                for _ in range(task_count):
+                    task, _created = repository.create_task(
+                        owner,
+                        TaskCreate(instruction="Synthetic FK fan-out fixture", notes="No real data"),
+                        str(uuid4()),
+                    )
+                    synthetic_values.append(task["id"])
+            with repository.sessions.begin() as db:
+                synthetic_values.extend(db.scalars(text(
+                    "SELECT id FROM shuddho_coworker.cw_workspaces"
+                )).all())
+        finally:
+            repository.sessions.kw["bind"].dispose()
+
+        report = collect(url, fanout_workload=True)
+        encoded = json.dumps(report, sort_keys=True, allow_nan=False)
+        record_property("day8_fk_fanout_evidence", encoded)
+        fanout = report["fk_fanout_workload"]
+        task_finding = next(
+            row for row in fanout["findings"]
+            if row["table"] == "cw_tasks" and row["constraint"] == "cw_tasks_workspace_id_fkey"
+        )
+        assert task_finding["status"] == "measured"
+        assert task_finding["distinct_key_count"] == 3
+        assert task_finding["nonnull_child_rows"] == 6
+        assert [task_finding["samples"][name]["child_rows"] for name in ("low", "median", "high")] == [1, 2, 3]
+        for name in ("low", "median", "high"):
+            sample = task_finding["samples"][name]
+            assert sample["repeat_count"] == 3
+            assert [row["actual_rows"] for row in sample["measurements"]] == [sample["child_rows"]] * 3
+        assert fanout["representative_workload_confirmed"] is False
+        assert fanout["write_cost_measured"] is False
+        assert fanout["lock_cost_measured"] is False
+        assert report["index_changes_authorized"] is False
+        assert fanout["status"] == "incomplete"  # Other FK findings have no seeded keys.
+        assert not any(value in encoded for value in synthetic_values)
