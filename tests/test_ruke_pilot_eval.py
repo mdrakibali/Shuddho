@@ -273,7 +273,9 @@ def comparison_bundle(cases=None, frozen=None):
     manifest_digest = "a" * 64
     candidate = [
         {"case_id": row["case_id"], "output": {"answer": "candidate-" + row["case_id"]},
-         "manifest_sha256": manifest_digest}
+         "manifest_sha256": manifest_digest,
+         "attempt_started_at": "2026-11-12T00:07:00Z",
+         "attempt_finished_at": "2026-11-12T00:08:00Z"}
         for row in cases
     ]
     competitor_outputs = [
@@ -290,6 +292,7 @@ def comparison_bundle(cases=None, frozen=None):
         cases, frozen, candidate, competitor_outputs, blinding_key=BLIND_KEY,
         manifest_sha256=manifest_digest, competitor_identity=competitor_identity,
         candidate_outputs_sha256="b" * 64, competitor_outputs_sha256="c" * 64,
+        packet_prepared_at="2026-11-12T00:09:00Z",
     )
     candidate_hashes = {
         row["case_id"]: hashlib.sha256(json.dumps(
@@ -353,6 +356,7 @@ def blind_votes(cases=None, bundle=None):
                 rows.append({
                     "case_id": cid, "position": position, "reviewer_id": reviewer,
                     "preference": chosen, "evidence_note": "Factual support",
+                    "reviewed_at": "2026-11-12T00:10:00Z" if reviewer == "D1" else "2026-11-12T00:11:00Z",
                     "rubric": blind_rubric(),
                     "packet_sha256": bundle["receipt"]["packet_sha256"],
                     "response_a_sha256": prepared["response_a_sha256"],
@@ -1058,7 +1062,8 @@ def test_blind_comparison_reports_language_outcomes_after_adjudication():
          "preference": "tie", "evidence_note": "Independent synthetic adjudication",
          "rubric": blind_rubric(), "packet_sha256": bundle["receipt"]["packet_sha256"],
          "response_a_sha256": packet_row["response_a_sha256"],
-         "response_b_sha256": packet_row["response_b_sha256"]},
+         "response_b_sha256": packet_row["response_b_sha256"],
+         "adjudicated_at": "2026-11-12T00:12:00Z"},
     ], blinding_key=BLIND_KEY, bundle=bundle)
     assert resolved["complete"]
     assert resolved["by_language"] == {
@@ -1201,7 +1206,8 @@ def test_comparison_preserves_private_case_rubrics_and_original_votes():
                     "rubric": blind_rubric(),
                     "packet_sha256": bundle["receipt"]["packet_sha256"],
                     "response_a_sha256": packet_row["response_a_sha256"],
-                    "response_b_sha256": packet_row["response_b_sha256"]}
+                    "response_b_sha256": packet_row["response_b_sha256"],
+         "adjudicated_at": "2026-11-12T00:12:00Z"}
     partial = compare_with_blind(
         cases, manifest(), comparator(), rows, blinding_key=BLIND_KEY, bundle=bundle,
     )
@@ -1272,7 +1278,8 @@ def test_comparison_requires_rubric_for_independent_adjudication():
     rows = blind_votes()
     rows[0]["preference"] = "tie"
     resolution = {"case_id": tasks()[0]["case_id"], "adjudicator_id": "D3",
-                  "position": "AB", "preference": "tie", "evidence_note": "private note"}
+                  "position": "AB", "preference": "tie", "evidence_note": "private note",
+                  "adjudicated_at": "2026-11-12T00:12:00Z"}
     with pytest.raises(EvidenceError, match="rubric"):
         compare_with_blind(tasks(), manifest(), comparator(), rows, [resolution], blinding_key=BLIND_KEY)
 
@@ -1352,7 +1359,8 @@ def test_blind_comparative_disagreement_requires_independent_adjudicator():
                   "evidence_note": "Separate evaluation of source-grounded factual claims",
                   "rubric": blind_rubric(), "packet_sha256": bundle["receipt"]["packet_sha256"],
                   "response_a_sha256": packet_row["response_a_sha256"],
-                  "response_b_sha256": packet_row["response_b_sha256"]}
+                  "response_b_sha256": packet_row["response_b_sha256"],
+         "adjudicated_at": "2026-11-12T00:12:00Z"}
     accepted = compare_with_blind(cases, frozen, comparator(), judgments, [resolution], bundle=bundle)
     assert accepted["complete"] and accepted["disagreements_adjudicated"] == 1
     assert accepted["wins"] == 40
@@ -2352,7 +2360,9 @@ def test_blind_packet_binds_exact_response_hashes_and_private_mapping_receipt():
     digest = "a" * 64
     candidate = [
         {"case_id": row["case_id"], "output": {"answer": "candidate-" + row["case_id"]},
-         "manifest_sha256": digest}
+         "manifest_sha256": digest,
+         "attempt_started_at": "2026-11-12T00:07:00Z",
+         "attempt_finished_at": "2026-11-12T00:08:00Z"}
         for row in tasks()
     ]
     competitor_outputs = [
@@ -2369,6 +2379,7 @@ def test_blind_packet_binds_exact_response_hashes_and_private_mapping_receipt():
         tasks(), frozen, candidate, competitor_outputs, blinding_key=BLIND_KEY,
         manifest_sha256=digest, competitor_identity=competitor_identity,
         candidate_outputs_sha256="b" * 64, competitor_outputs_sha256="c" * 64,
+        packet_prepared_at="2026-11-12T00:09:00Z",
     )
 
     assert len(packet) == 80
@@ -2376,7 +2387,8 @@ def test_blind_packet_binds_exact_response_hashes_and_private_mapping_receipt():
         "case_id", "position", "response_a", "response_b",
         "response_a_sha256", "response_b_sha256",
     }
-    assert receipt["schema_version"] == 2
+    assert receipt["schema_version"] == 3
+    assert receipt["packet_prepared_at"] == "2026-11-12T00:09:00Z"
     assert receipt["manifest_sha256"] == digest
     assert receipt["candidate_outputs_sha256"] == "b" * 64
     assert receipt["competitor_outputs_sha256"] == "c" * 64
@@ -2717,4 +2729,52 @@ def test_legacy_blind_receipt_cannot_qualify_or_be_backfilled():
             competitor_identity=bundle["competitor_identity"],
             candidate_outputs_sha256=bundle["candidate_outputs_sha256"],
             competitor_outputs_sha256=bundle["competitor_outputs_sha256"],
+        )
+
+
+@pytest.mark.parametrize("reviewed_at", [
+    None, "2026-11-12T00:09:00Z", "not-a-time", "2099-01-01T00:00:00Z",
+])
+def test_comparison_rejects_missing_backdated_or_future_review_timestamp(reviewed_at):
+    bundle = comparison_bundle()
+    rows = blind_votes(bundle=bundle)
+    rows[0]["reviewed_at"] = reviewed_at
+    with pytest.raises(EvidenceError, match="timestamp|chronology|after"):
+        compare_with_blind(tasks(), manifest(), comparator(), rows, bundle=bundle)
+
+
+def test_comparison_adjudication_must_follow_all_four_original_votes():
+    bundle = comparison_bundle()
+    rows = blind_votes(bundle=bundle)
+    disputed = rows[0]
+    disputed["preference"] = "B" if disputed["preference"] == "A" else "A"
+    resolution = {
+        "case_id": disputed["case_id"], "adjudicator_id": "D3",
+        "position": disputed["position"], "preference": "tie",
+        "evidence_note": "Independent synthetic adjudication",
+        "rubric": blind_rubric(), "packet_sha256": disputed["packet_sha256"],
+        "response_a_sha256": disputed["response_a_sha256"],
+        "response_b_sha256": disputed["response_b_sha256"],
+        "adjudicated_at": "2026-11-12T00:11:00Z",
+    }
+    with pytest.raises(EvidenceError, match="adjudication.*after|after.*review"):
+        compare_with_blind(tasks(), manifest(), comparator(), rows, [resolution], bundle=bundle)
+    resolution["adjudicated_at"] = "2026-11-12T00:12:00Z"
+    result = compare_with_blind(tasks(), manifest(), comparator(), rows, [resolution], bundle=bundle)
+    assert result["complete"] is True
+    assert result["case_results"][0]["adjudication"]["adjudicated_at"] == resolution["adjudicated_at"]
+
+
+def test_prepare_blind_rejects_candidate_output_without_original_attempt_finish():
+    bundle = comparison_bundle()
+    candidate = deepcopy(bundle["candidate"])
+    candidate[0].pop("attempt_finished_at")
+    with pytest.raises(EvidenceError, match="attempt|chronology"):
+        prepare_blind(
+            tasks(), manifest(), candidate, bundle["competitor_outputs"],
+            blinding_key=BLIND_KEY, manifest_sha256=bundle["manifest_sha256"],
+            competitor_identity=bundle["competitor_identity"],
+            candidate_outputs_sha256=bundle["candidate_outputs_sha256"],
+            competitor_outputs_sha256=bundle["competitor_outputs_sha256"],
+            packet_prepared_at="2026-11-12T00:09:00Z",
         )
