@@ -1596,7 +1596,9 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     key = b"m" * 32
     candidate_outputs = [
         {"case_id": case["case_id"], "output": {"answer": "candidate-" + case["case_id"]},
-         "manifest_sha256": first["manifest_sha256"]}
+         "manifest_sha256": first["manifest_sha256"],
+         "attempt_started_at": "2026-11-12T00:01:00Z",
+         "attempt_finished_at": "2026-11-12T00:02:00Z"}
         for case in cases
     ]
     competitor_outputs = [
@@ -1617,6 +1619,8 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
         candidate_outputs_sha256=candidate_file_sha256,
         competitor_outputs_sha256=competitor_file_sha256,
     )
+    if "packet_prepared_at" in packet_receipt:
+        packet_receipt["packet_prepared_at"] = "2026-11-12T00:05:00Z"
     packet_sha256 = packet_receipt["packet_sha256"]
     packet_receipt_sha256 = hashlib.sha256((
         json.dumps(packet_receipt, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
@@ -1635,6 +1639,7 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
             for reviewer in ("D1", "D2"):
                 votes.append({"case_id": cid, "position": order, "reviewer_id": reviewer,
                               "preference": preference, "evidence_note": "Synthetic comparative rationale",
+                              "reviewed_at": "2026-11-12T00:06:00Z" if reviewer == "D1" else "2026-11-12T00:07:00Z",
                               "rubric": {side: {"scores": dict.fromkeys(RUBRIC, 2),
                                                 "source_supported": True} for side in ("A", "B")},
                               "packet_sha256": packet_sha256,
@@ -1669,6 +1674,51 @@ def test_day10_accepts_completed_comparison_and_no_high_severity_findings(monkey
     assert result["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
     assert result["blockers"] == []
     original_comparison = deepcopy(first["comparison"])
+    # The release verifier must independently exclude developer and corpus-author
+    # identities from comparator votes, not just from candidate-quality scoring.
+    conflicted_reviewers = deepcopy(original_comparison)
+    for case in conflicted_reviewers["case_results"]:
+        for vote in case["judgments"]:
+            if vote["reviewer_id"] == "d1":
+                vote["reviewer_id"] = "developer-a"
+    first["comparison"] = conflicted_reviewers
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day9_original_evidence_gate" in result["blockers"]
+    first["comparison"] = original_comparison
+
+    # The same independent role exclusion applies to a third comparative adjudicator.
+    contested_votes = deepcopy(votes)
+    contested = contested_votes[0]
+    contested["preference"] = "B" if contested["preference"] == "A" else "A"
+    adjudication = {
+        "case_id": contested["case_id"], "adjudicator_id": "D3",
+        "position": contested["position"], "preference": "tie",
+        "evidence_note": "Independent synthetic adjudication",
+        "rubric": {side: {"scores": dict.fromkeys(RUBRIC, 2), "source_supported": True}
+                   for side in ("A", "B")},
+        "packet_sha256": contested["packet_sha256"],
+        "response_a_sha256": contested["response_a_sha256"],
+        "response_b_sha256": contested["response_b_sha256"],
+        "adjudicated_at": "2026-11-12T00:08:00Z",
+    }
+    first["comparison"] = compare(
+        cases, frozen, competitor, contested_votes, [adjudication], blinding_key=key,
+        manifest_sha256=first["manifest_sha256"], packet_receipt=packet_receipt,
+        packet_receipt_sha256=packet_receipt_sha256,
+        candidate_output_hashes=candidate_hashes, competitor_output_hashes=competitor_hashes,
+        candidate_outputs_sha256=candidate_file_sha256,
+        competitor_outputs_sha256=competitor_file_sha256,
+    )
+    assert decision(monkeypatch, rollout, artifacts)["decision"] == "READY_FOR_OWNER_CONTROLLED_PILOT"
+    conflicted_adjudicator = deepcopy(first["comparison"])
+    conflicted_adjudicator["case_results"][0]["adjudication"]["adjudicator_id"] = "corpus-author-b"
+    first["comparison"] = conflicted_adjudicator
+    result = decision(monkeypatch, rollout, artifacts)
+    assert result["decision"] == "SOURCE_ONLY"
+    assert "day9_original_evidence_gate" in result["blockers"]
+    first["comparison"] = original_comparison
+
     for field, replacement in (
         ("packet_receipt_sha256", "0" * 64),
         ("competitor_identity_sha256", "0" * 64),
