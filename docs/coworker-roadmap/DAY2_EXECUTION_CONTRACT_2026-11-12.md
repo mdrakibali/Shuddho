@@ -122,7 +122,7 @@ that the worker can execute work.
 Before provider/model/storage calls:
 
 ```bash
-uv run --extra coworker python scripts/staging_prerequisite_preflight.py \
+uv run --extra coworker python -m scripts.staging_prerequisite_preflight \
   --output /secure/day2/prerequisite.json
 
 # ORIGINAL STATE GATE: BEFORE any synthetic account, object or task writes,
@@ -135,7 +135,7 @@ uv run --extra coworker python -m scripts.staging_object_backup archive \
   --directory /secure/private-backups/original-empty-objects \
   --allow-empty-baseline
 SHUDDHO_STAGING_ALLOW_BACKUP_RESTORE_EXERCISE=true \
-uv run --extra coworker python scripts/staging_backup_restore.py attest-original \
+uv run --extra coworker python -m scripts.staging_backup_restore attest-original \
   --original-postgres-verification /secure/private-backups/original-db/verification.json \
   --original-postgres-archive /secure/private-backups/original-db/coworker.dump \
   --original-object-archive-directory /secure/private-backups/original-empty-objects \
@@ -143,7 +143,7 @@ uv run --extra coworker python scripts/staging_backup_restore.py attest-original
 
 export SHUDDHO_STAGING_ALLOW_RELEASE_FREEZE=true
 export SHUDDHO_STAGING_SYNTHETIC_ACCOUNT=true
-uv run --extra coworker python scripts/staging_release_freeze.py prepare \
+uv run --extra coworker python -m scripts.staging_release_freeze prepare \
   --rollout /secure/day2/pa10-staging-rollout.json \
   --provider-policy-plan /secure/day2/provider-policy-plan.json \
   --expected-source-revision "<reviewed-40-character-SHA>" \
@@ -164,23 +164,28 @@ export SHUDDHO_STAGING_API_BASE_URL="https://<approved-staging-api-origin>"
 export SHUDDHO_STAGING_TOKEN_A="<approved-owner-A-token>"
 export SHUDDHO_STAGING_TOKEN_B="<approved-owner-B-token>"
 
-uv run --extra coworker python scripts/staging_release_freeze.py verify \
+uv run --extra coworker python -m scripts.staging_release_freeze verify \
   --state /secure/day2/release-prepare.json \
   --output /secure/day2/release-frozen.json
 
 export SHUDDHO_STAGING_ALLOW_DAY2_EXECUTION=true
 # Run where the reviewed staging Settings have the same attested source SHA,
 # private S3, durable PostgreSQL, configured model and Temporal TLS credentials.
-uv run --locked --extra coworker python scripts/staging_day2_execution.py \
+uv run --locked --extra coworker python -m scripts.staging_day2_execution \
   --freeze-evidence /secure/day2/release-frozen.json \
   --source-pdf /secure/day2/approved-synthetic-source.pdf \
   --owner-b-artifact-id "$DAY2_OWNER_B_ARTIFACT_ID" \
+  --expected-source-anchor "$DAY2_EXPECTED_SOURCE_ANCHOR" \
   --output /secure/day2/document-execution.json --timeout 180
 ```
 
 Place an owner-approved **synthetic**, text-based, unencrypted PDF (1–40 pages,
 at most 8 MiB, extractable text) in the operator's protected evidence location.
-Set its permissions to 0600, prohibit symlinks, and never commit, print or
+Before running the command, set `DAY2_EXPECTED_SOURCE_ANCHOR` to the exact
+uppercase marker in that PDF. Use the
+[private PDF content-fidelity instructions](../DAY2_PRIVATE_PDF_CONTENT_FIDELITY.md#prepare-a-synthetic-source-pdf)
+to choose the marker and confirm that it is extractable.
+Set the PDF permissions to 0600, prohibit symlinks, and never commit, print or
 attach the private source to GitHub/Linear or shared logs. The operator script
 validates the PDF before uploading it and retains only redacted IDs and hashes
 in its private result receipt. The prior bounded TXT API-probe helper remains
@@ -211,7 +216,7 @@ protected operator environment:
 
     export SHUDDHO_STAGING_TOKEN_A="<approved-owner-B-token>"
     export SHUDDHO_STAGING_TOKEN_B="<approved-owner-A-token>"
-    uv run --locked --extra coworker python scripts/staging_api_exercise.py --artifact --output /secure/day2/owner-b-control.json
+    uv run --locked --extra coworker python -m scripts.staging_api_exercise --artifact --output /secure/day2/owner-b-control.json
 
 Read `storage.artifact_id` from the private receipt and supply only that UUID
 as `DAY2_OWNER_B_ARTIFACT_ID`. The artifact exercise receipt also retains
@@ -266,12 +271,12 @@ These are **not** satisfied by the single document test.
 
 ```bash
 export SHUDDHO_STAGING_ALLOW_RECOVERY_EXERCISE=true
-uv run --extra coworker python scripts/staging_temporal_recovery.py prepare \
+uv run --extra coworker python -m scripts.staging_temporal_recovery prepare \
   --state /secure/day2/recovery-state.json \
   --rollout /secure/day2/pa10-staging-rollout.json
 # Restart the active staging worker deliberately, record the actual platform
 # timestamp and event/deploy reference, and let the same run finish.
-uv run --extra coworker python scripts/staging_temporal_recovery.py verify \
+uv run --extra coworker python -m scripts.staging_temporal_recovery verify \
   --state /secure/day2/recovery-state.json \
   --restart-at "<UTC-ISO-8601-platform-event-time>" \
   --restart-reference "<real-worker-restart-event-reference>" \
@@ -280,7 +285,7 @@ uv run --extra coworker python scripts/staging_temporal_recovery.py verify \
   --output /secure/day2/temporal-recovery.json
 
 export SHUDDHO_STAGING_ALLOW_BACKUP_RESTORE_EXERCISE=true
-uv run --extra coworker python scripts/staging_backup_restore.py prepare \
+uv run --extra coworker python -m scripts.staging_backup_restore prepare \
   --state /secure/day2/backup-state.json \
   --rollout /secure/day2/pa10-staging-rollout.json \
   --original-postgres-verification /secure/private-backups/original-db/verification.json \
@@ -299,7 +304,7 @@ export SHUDDHO_STAGING_API_BASE_URL="https://<approved-source-staging-origin>"
 export SHUDDHO_STAGING_RESTORED_API_BASE_URL="https://<approved-isolated-restore-origin>"
 export SHUDDHO_STAGING_TOKEN_A="<approved-isolated-owner-A-token>"
 export SHUDDHO_STAGING_TOKEN_B="<approved-isolated-owner-B-token>"
-uv run --extra coworker python scripts/staging_backup_restore.py verify \
+uv run --extra coworker python -m scripts.staging_backup_restore verify \
   --state /secure/day2/backup-state.json \
   --backup-reference "<actual-private-backup-manifest-reference>" \
   --restore-reference "<actual-isolated-restore-event-reference>" \
@@ -412,7 +417,7 @@ the dated Founder/C authorization decisions are available,
 run the fail-closed source/identity gate:
 
 ```bash
-uv run --extra coworker python scripts/staging_day2_acceptance.py \
+uv run --extra coworker python -m scripts.staging_day2_acceptance \
   --freeze /secure/day2/release-frozen.json \
   --execution /secure/day2/document-execution.json \
   --recovery /secure/day2/temporal-recovery.json \
