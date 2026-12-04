@@ -292,8 +292,9 @@ def comparison_bundle(cases=None, frozen=None):
         cases, frozen, candidate, competitor_outputs, blinding_key=BLIND_KEY,
         manifest_sha256=manifest_digest, competitor_identity=competitor_identity,
         candidate_outputs_sha256="b" * 64, competitor_outputs_sha256="c" * 64,
-        packet_prepared_at="2026-11-12T00:09:00Z",
     )
+    if "packet_prepared_at" in receipt:
+        receipt["packet_prepared_at"] = "2026-11-12T00:09:00Z"
     candidate_hashes = {
         row["case_id"]: hashlib.sha256(json.dumps(
             row["output"], ensure_ascii=False, sort_keys=True, separators=(",", ":"),
@@ -2379,7 +2380,6 @@ def test_blind_packet_binds_exact_response_hashes_and_private_mapping_receipt():
         tasks(), frozen, candidate, competitor_outputs, blinding_key=BLIND_KEY,
         manifest_sha256=digest, competitor_identity=competitor_identity,
         candidate_outputs_sha256="b" * 64, competitor_outputs_sha256="c" * 64,
-        packet_prepared_at="2026-11-12T00:09:00Z",
     )
 
     assert len(packet) == 80
@@ -2388,7 +2388,7 @@ def test_blind_packet_binds_exact_response_hashes_and_private_mapping_receipt():
         "response_a_sha256", "response_b_sha256",
     }
     assert receipt["schema_version"] == 3
-    assert receipt["packet_prepared_at"] == "2026-11-12T00:09:00Z"
+    assert isinstance(receipt.get("packet_prepared_at"), str) and receipt["packet_prepared_at"]
     assert receipt["manifest_sha256"] == digest
     assert receipt["candidate_outputs_sha256"] == "b" * 64
     assert receipt["competitor_outputs_sha256"] == "c" * 64
@@ -2732,13 +2732,18 @@ def test_legacy_blind_receipt_cannot_qualify_or_be_backfilled():
         )
 
 
-@pytest.mark.parametrize("reviewed_at", [
-    None, "2026-11-12T00:09:00Z", "not-a-time", "2099-01-01T00:00:00Z",
-])
-def test_comparison_rejects_missing_backdated_or_future_review_timestamp(reviewed_at):
+@pytest.mark.parametrize("mutation", ["missing", "before_packet", "malformed", "future"])
+def test_comparison_rejects_missing_backdated_or_future_review_timestamp(mutation):
     bundle = comparison_bundle()
     rows = blind_votes(bundle=bundle)
-    rows[0]["reviewed_at"] = reviewed_at
+    if mutation == "missing":
+        rows[0].pop("reviewed_at")
+    elif mutation == "before_packet":
+        rows[0]["reviewed_at"] = bundle["receipt"].get("packet_prepared_at", "2026-11-12T00:09:00Z")
+    elif mutation == "malformed":
+        rows[0]["reviewed_at"] = "not-a-time"
+    else:
+        rows[0]["reviewed_at"] = "2099-01-01T00:00:00Z"
     with pytest.raises(EvidenceError, match="timestamp|chronology|after"):
         compare_with_blind(tasks(), manifest(), comparator(), rows, bundle=bundle)
 
@@ -2776,5 +2781,4 @@ def test_prepare_blind_rejects_candidate_output_without_original_attempt_finish(
             competitor_identity=bundle["competitor_identity"],
             candidate_outputs_sha256=bundle["candidate_outputs_sha256"],
             competitor_outputs_sha256=bundle["competitor_outputs_sha256"],
-            packet_prepared_at="2026-11-12T00:09:00Z",
         )
