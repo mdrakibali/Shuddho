@@ -1,0 +1,69 @@
+# Docker-default denials adapted from github.com/moby/profiles/apparmor.
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The Moby Authors; Shuddho contributors.
+# Per-container policy only. Never replace docker-default or enable complain mode.
+abi <abi/4.0>,
+#include <tunables/global>
+
+profile shuddho-sandbox-worker flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+  network inet stream,
+  network inet dgram,
+  network inet6 stream,
+  network inet6 dgram,
+  network unix,
+  deny network raw,
+  deny network packet,
+  # These rules permit only capabilities already granted by the kernel.
+  # Docker still drops ALL host capabilities; bwrap uses a child user namespace.
+  capability,
+  userns,
+  file,
+
+  # Bubblewrap 0.8 setup: private staging tmpfs, fixed runtime/snapshot binds,
+  # read-only remounts, and its two pivots. No unrestricted mount allowance.
+  mount options=(rw, silent, make-rslave) -> /,
+  mount fstype=tmpfs options=(rw, nosuid, nodev) tmpfs -> /tmp/,
+  mount options=(rw, silent, rbind) /tmp/newroot/ -> /tmp/newroot/,
+  pivot_root oldroot=/tmp/oldroot/ /tmp/,
+  mount options=(rw, silent, rbind) /oldroot/usr/bin/python3.11 -> /newroot/usr/bin/python3.11,
+  mount options=(rw, silent, rbind) /oldroot/{usr/lib,usr/lib64,lib,lib64}/ -> /newroot/{usr/lib,lib,lib64}/,
+  mount options=(rw, silent, rbind) /oldroot/tmp/shuddho-sandbox-source-*/main.py -> /newroot/work/main.py,
+  mount options=(rw, silent, rbind) /oldroot/tmp/shuddho-sandbox-source-*/launcher.py -> /newroot/work/launcher.py,
+  mount options=(rw, silent, rbind) /oldroot/tmp/shuddho-sandbox-source-*/repository/ -> /newroot/repo/,
+  mount options=(rw, silent, rbind) /oldroot/tmp/shuddho-sandbox-scratch-*/ -> /newroot/tmp/,
+  mount fstype=tmpfs options=(rw, nosuid, nodev) tmpfs -> /newroot/dev/,
+  mount fstype=devpts options=(rw, nosuid, noexec) devpts -> /newroot/dev/pts/,
+  mount options=(rw, silent, rbind) /oldroot/dev/{null,zero,full,random,urandom,tty} -> /newroot/dev/{null,zero,full,random,urandom,tty},
+  remount /newroot/{,**},
+  mount options=(rw, silent, make-rprivate) -> /oldroot/,
+  umount /oldroot/,
+  pivot_root oldroot=/newroot/ /newroot/,
+  umount /,
+
+  # Preserve Docker's proc/sys restrictions, including the original namespace
+  # count sysctl. Candidate code receives no procfs and cannot issue namespace,
+  # mount, process-creation, or process-inspection syscalls after its launcher.
+  deny @{PROC}/* w,
+  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+
+  signal (receive) peer=unconfined,
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (send,receive) peer=shuddho-sandbox-worker,
+  signal (send,receive) peer="shuddho-sandbox-worker//&unconfined",
+  ptrace (trace,tracedby,read,readby) peer=shuddho-sandbox-worker,
+  ptrace (trace,tracedby,read,readby) peer="shuddho-sandbox-worker//&unconfined",
+}
