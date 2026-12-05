@@ -776,20 +776,36 @@ class SandboxRepository:
                 claimed.append(payload)
             return claimed
 
+    @staticmethod
+    def _lock_execution_session_for_worker(db, execution_id: str):
+        """Share the session-before-execution order used by cancellation/expiry."""
+        # The unlocked lookup is only an identity hint. Loading an ORM entity
+        # here could cache its pre-cancellation state while the session waits.
+        identity = db.execute(select(
+            SandboxExecution.session_id, SandboxExecution.owner_id,
+        ).where(SandboxExecution.id == execution_id)).one_or_none()
+        if identity is None:
+            raise not_found()
+        session_id, owner_id = identity
+        session = db.scalar(select(SandboxSession).where(
+            SandboxSession.id == session_id,
+            SandboxSession.owner_id == owner_id,
+        ).with_for_update().execution_options(populate_existing=True))
+        if session is None:
+            raise not_found()
+        execution = db.scalar(select(SandboxExecution).where(
+            SandboxExecution.id == execution_id,
+            SandboxExecution.session_id == session.id,
+            SandboxExecution.owner_id == session.owner_id,
+        ).with_for_update().execution_options(populate_existing=True))
+        if execution is None:
+            raise not_found()
+        return execution, session
+
     def worker_control(self, worker_id: str, execution_id: str, *, attempt: int | None = None) -> dict:
         self._require_enabled()
         with self.sessions.begin() as db:
-            execution = db.scalar(select(SandboxExecution).where(
-                SandboxExecution.id == execution_id,
-            ).with_for_update())
-            if execution is None:
-                raise not_found()
-            session = db.scalar(select(SandboxSession).where(
-                SandboxSession.id == execution.session_id,
-                SandboxSession.owner_id == execution.owner_id,
-            ).with_for_update())
-            if session is None:
-                raise not_found()
+            execution, session = self._lock_execution_session_for_worker(db, execution_id)
             now = utcnow()
             if session.cancel_requested or session.state == "cancelled":
                 if execution.state in {"prepared", "running"}:
@@ -927,17 +943,7 @@ class SandboxRepository:
     def _complete_execution(self, worker_id: str, execution_id: str, observation: dict) -> dict:
         self._require_enabled()
         with self.sessions.begin() as db:
-            execution = db.scalar(select(SandboxExecution).where(
-                SandboxExecution.id == execution_id,
-            ).with_for_update())
-            if execution is None:
-                raise not_found()
-            session = db.scalar(select(SandboxSession).where(
-                SandboxSession.id == execution.session_id,
-                SandboxSession.owner_id == execution.owner_id,
-            ).with_for_update())
-            if session is None:
-                raise not_found()
+            execution, session = self._lock_execution_session_for_worker(db, execution_id)
             now = utcnow()
             if (
                 execution.state != "running"
@@ -1176,17 +1182,7 @@ class SandboxRepository:
         if error_code not in allowed or sandbox_destroyed is not True:
             raise CoworkerError("sandbox_failure_invalid", "Sandbox failure evidence is invalid.", 409)
         with self.sessions.begin() as db:
-            execution = db.scalar(select(SandboxExecution).where(
-                SandboxExecution.id == execution_id,
-            ).with_for_update())
-            if execution is None:
-                raise not_found()
-            session = db.scalar(select(SandboxSession).where(
-                SandboxSession.id == execution.session_id,
-                SandboxSession.owner_id == execution.owner_id,
-            ).with_for_update())
-            if session is None:
-                raise not_found()
+            execution, session = self._lock_execution_session_for_worker(db, execution_id)
             now = utcnow()
             if (
                 execution.state != "running"
