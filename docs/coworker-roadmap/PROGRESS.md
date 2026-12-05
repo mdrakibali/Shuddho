@@ -1,3 +1,9 @@
+## 6 December 2026 — WP04 automation output-language choice (Asia/Dhaka)
+
+Base `6eed8b6206e48e69e6acb2df120baa18dea9e9c2`, branch `fix/package04-automation-language`. The automation creation form previously hardcoded English even though the backend supports Bangla. It now offers an accessible English/Bangla choice, binds that choice into the exact daily/weekly briefing review, clears consent after language changes, and resets the creation request key for changed input while preserving it for an unchanged uncertain retry. Existing API schemas, saved automations, provider authority and feature gates are unchanged.
+
+The complete frontend test command reproduced five intended RED failures with 264 passes and zero skips. After the bounded component change it passed all 269 tests with zero skips; TypeScript/Vite build and `git diff --check` passed. See [task contract](WP04_AUTOMATION_OUTPUT_LANGUAGE_2026-12-06.md). Final committed-tree CI and independent review remain pending. No hosted schedule, model invocation, provider action, deployment or activation occurred; actual Bangla quality and the natural Day 7/8 schedule proof remain separate operated gates.
+
 ## 5 December 2026 — WP03 Task D private owner receipts (Asia/Dhaka)
 
 Base `8a03eeab5ec5e47a41fd0232de26813d52d30d22`, branch `fix/wp03-private-owner-receipts`. The staging API exercise could pass without comparing the private document download to the upload or checking the artifact catalog, authenticated bytes and signed bytes against the task's persisted metadata. It now requires both workspace identities, exact document bytes and owner-scoped catalogs. In artifact mode it reuses the Day 2 verification helpers for the approved Supabase storage host, size, SHA-256 and foreign download denial, and verifies expiry of the same signed URL.

@@ -53,6 +53,7 @@ export default function AutomationWorkspace({ client }: { client: CoworkerClient
   const [onceAt, setOnceAt] = useState("");
   const [editOnceAt, setEditOnceAt] = useState("");
   const [timezone, setTimezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
+  const [outputLanguage, setOutputLanguage] = useState<"en" | "bn">("en");
   const [quiet, setQuiet] = useState(true);
   const [expiresAtLocal, setExpiresAtLocal] = useState(() => {
     const value = new Date(Date.now() + 8 * 24 * 60 * 60 * 1000);
@@ -79,7 +80,7 @@ export default function AutomationWorkspace({ client }: { client: CoworkerClient
   const briefingExpiryReady = Number.isFinite(briefingExpiryTimestamp) && briefingExpiryTimestamp > Date.now();
   const briefingScheduleSnapshot = JSON.stringify([
     selectedGoal?.id, selectedGoal?.revision, selectedGoal?.project_id,
-    selectedGoal?.authorized_resources, kind, briefing, at, timezone, quiet, expiresAtLocal,
+    selectedGoal?.authorized_resources, kind, briefing, at, timezone, outputLanguage, quiet, expiresAtLocal,
     kind === "weekly" ? weekdays : [], briefingGrantIds,
   ]);
   const briefingScheduleApproved = acceptedBriefingSchedule === briefingScheduleSnapshot;
@@ -179,7 +180,7 @@ export default function AutomationWorkspace({ client }: { client: CoworkerClient
         run_profile: kind === "reminder" || kind === "once" ? "reminder" : kind === "email" ? "email" : kind === "meeting" ? "meeting" : kind === "deadline" ? "deadline" : kind === "proactive" ? "proactive" : briefing && kind !== "event" ? "briefing" : "goal",
         connector_read_grant_ids: kind === "meeting" ? meetingEmailGrantIds : kind === "proactive" ? proactiveGrantIds : briefing && (kind === "daily" || kind === "weekly") ? briefingGrantIds : [],
         tool_allowlist: kind === "proactive" ? proactiveTools : [],
-        output_language: "en", overlap_policy: "skip", catchup_window_seconds: 3600,
+        output_language: outputLanguage, overlap_policy: "skip", catchup_window_seconds: 3600,
         quiet_hours: quiet ? { start: "22:00", end: "07:00" } : null, expires_at: briefing && (kind === "daily" || kind === "weekly")
            ? new Date(expiresAtLocal).toISOString() : null,
       }, createKey.current);
@@ -500,11 +501,19 @@ export default function AutomationWorkspace({ client }: { client: CoworkerClient
           {kind === "once" && <label>One-time instant (ISO 8601 with UTC offset)<input required type="text" value={onceAt} placeholder="2027-01-15T09:00:00+06:00" onChange={event => { setOnceAt(event.target.value); createKey.current = ""; }} /><span className="cw-fineprint">The explicit offset fixes the actual instant even when daylight saving changes. The timezone below is used for quiet hours and display.</span></label>}
           {kind !== "once" && kind !== "event" && kind !== "meeting" && kind !== "email" && <label>Local time<input type="time" required value={at} onChange={event => { setAt(event.target.value); createKey.current = ""; }} /></label>}
           <label>Timezone<input required maxLength={64} value={timezone} onChange={event => { setTimezone(event.target.value); createKey.current = ""; }} /></label>
+          <label>Output language<select value={outputLanguage} disabled={Boolean(busy)} onChange={event => {
+            setOutputLanguage(event.target.value as "en" | "bn");
+            setAcceptedBriefingSchedule(null);
+            createKey.current = "";
+          }}>
+            <option value="en">English</option><option value="bn">Bangla (বাংলা)</option>
+          </select></label>
           <label><input type="checkbox" checked={quiet} onChange={event => { setQuiet(event.target.checked); createKey.current = ""; }} /> Delay in-app notifications during 22:00–07:00 quiet hours</label>
           {(kind === "daily" || kind === "weekly") && briefing && <fieldset>
             <legend>Approve this exact recurring briefing</legend>
             <p className="cw-fineprint">
               {kind === "daily" ? "Every day" : weekdays.join(", ")} at {at} ({timezone}).
+              Output language: {outputLanguage === "bn" ? "Bangla (বাংলা)" : "English"}.
               Goal revision {selectedGoal?.revision ?? "not selected"}; {selectedGoal?.project_id ? "project-bound" : "no project selected"}; {selectedGoalDocumentCount} authorized project document(s).
               {!briefingScopeReady ? " Select an owned project and approve one to five current project documents in Goals before scheduling." : ""}
               Expires {expiresAtLocal ? new Date(expiresAtLocal).toLocaleString() : "not set"}.
@@ -514,7 +523,7 @@ export default function AutomationWorkspace({ client }: { client: CoworkerClient
             </p>
             <label><input type="checkbox" checked={briefingScheduleApproved}
               onChange={event => setAcceptedBriefingSchedule(event.target.checked ? briefingScheduleSnapshot : null)} />
-              I approve this exact repeating time, timezone, goal revision, and read scope.</label>
+              I approve this exact repeating time, timezone, output language, goal revision, and read scope.</label>
           </fieldset>}
           <button className="cw-primary" type="submit" disabled={Boolean(busy) || !selectedGoal || ((kind === "daily" || kind === "weekly") && briefing && (!briefingScopeReady || !briefingExpiryReady || !briefingScheduleApproved)) || (kind === "once" && !futureOneTimeInstant(onceAt)) || (kind === "weekly" && weekdays.length === 0) || (kind === "event" && !eventGrantId) || (kind === "email" && !emailGrantId) || (kind === "meeting" && !meetingGrantId) || (kind === "proactive" && proactiveTools.length === 0)}>{busy === "create" ? "Saving…" : "Create automation"}<span aria-hidden="true">↗</span></button>
           <p className="cw-fineprint">A schedule or connected event never grants email, calendar-write, purchase, or provider authority. Briefings are restricted to the existing daily-plan tool; selected provider content remains untrusted context. Consequential actions still use the separate approval boundary.</p>
