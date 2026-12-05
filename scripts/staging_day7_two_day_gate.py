@@ -16,9 +16,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 if __package__:
-    from .staging_pa10_scheduled_profile import load_json
+    from .staging_pa10_scheduled_profile import DAILY_BRIEFING_EVIDENCE_SCHEMA_VERSION, load_json
 else:
-    from staging_pa10_scheduled_profile import load_json
+    from staging_pa10_scheduled_profile import DAILY_BRIEFING_EVIDENCE_SCHEMA_VERSION, load_json
 
 
 class GateFailure(RuntimeError):
@@ -122,17 +122,19 @@ def verify_two_day(
     release = first.get("release")
     require(isinstance(release, dict), "Release identity must be a JSON object.")
     for field in ("release_id", "source_revision", "environment", "deployment_reference",
-                  "rollout_manifest_sha256", "provider_policy_sha256"):
+                  "schema_revision", "model_provider", "model_id", "task_queue"):
         value = release.get(field)
-        require(isinstance(value, str) and bool(value.strip()),
+        require(isinstance(value, str) and bool(value.strip()) and value == value.strip(),
                 f"Release identity is missing {field}.")
     require(re.fullmatch(r"[0-9a-f]{40}", release["source_revision"]) is not None,
             "Release identity source revision must be a full lowercase SHA-1.")
-    for field in ("rollout_manifest_sha256", "provider_policy_sha256"):
-        require(re.fullmatch(r"[0-9a-f]{64}", release[field]) is not None,
+    for field in ("rollout_manifest_sha256", "provider_policy_sha256", "build_digest",
+                  "runtime_identity_sha256", "runtime_manifest_sha256", "worker_inventory_sha256"):
+        value = release.get(field)
+        require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None,
                 f"Release identity {field} must be a lowercase SHA-256.")
-    require(release["environment"].strip().lower() not in {"prod", "production"},
-            "Day 7 acceptance requires a nonproduction deployment.")
+    require(release["environment"] == "staging",
+            "Day 7 acceptance requires a nonproduction staging deployment.")
     for field in ("owner_id", "automation_id", "synthetic_account_label"):
         value = first.get(field)
         require(isinstance(value, str) and bool(value.strip()),
@@ -154,7 +156,7 @@ def verify_two_day(
                          "schedule_applied_enabled")
     for index, item in enumerate((first, second), start=1):
         require(type(item.get("schema_version")) is int
-                and item["schema_version"] == 2
+                and item["schema_version"] == DAILY_BRIEFING_EVIDENCE_SCHEMA_VERSION
                 and item.get("evidence_kind") == "pa10_scheduled_profile"
                 and item.get("scenario") == "daily_coworker"
                 and item.get("status") == "passed"

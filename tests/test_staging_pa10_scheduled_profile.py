@@ -5,6 +5,105 @@ import pytest
 from scripts import staging_pa10_scheduled_profile as probe
 
 
+@pytest.mark.parametrize("defect", [
+    None, "missing_pin", "invalid_pin", "legacy_only", "same_sha_new_build",
+    "same_sha_new_model", "same_sha_new_queue", "wrong_worker",
+])
+def test_daily_prepare_binds_the_approved_v3_runtime(monkeypatch, tmp_path, defect):
+    from argparse import Namespace
+    from copy import deepcopy
+
+    import httpx
+    from test_staging_release_freeze import prepared, runtime
+
+    from services.coworker.runtime_identity import canonical_sha256
+
+    reviewed = prepared(tmp_path)
+    reviewed["declared_capabilities"].update(conversations=True, projects=True)
+    approved = runtime(reviewed)
+    observed = deepcopy(approved)
+    changed = {
+        "same_sha_new_build": {"expected_build_digest": "c" * 64},
+        "same_sha_new_model": {"expected_model_id": "deepseek-other"},
+        "same_sha_new_queue": {"expected_task_queue": "other-documents"},
+    }
+    if defect in changed:
+        observed = runtime(reviewed | changed[defect])
+    if defect == "wrong_worker":
+        observed["worker_inventory"][0]["model_id"] = "deepseek-other"
+        observed["worker_inventory_sha256"] = canonical_sha256(observed["worker_inventory"])
+        # Even a matching manifest pin cannot qualify an inconsistent fleet.
+        approved = observed
+
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_SCHEDULED_PROFILES", "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT", "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_API_BASE_URL", "https://stage.example.test")
+    monkeypatch.setenv("SHUDDHO_STAGING_TOKEN_A", "synthetic-token")
+    monkeypatch.setenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT_LABEL", "synthetic-owner")
+    monkeypatch.setenv("SHUDDHO_STAGING_EXPECTED_ENVIRONMENT", "staging")
+    monkeypatch.setenv("SHUDDHO_STAGING_DEPLOYMENT_REFERENCE", reviewed["deployment_reference"])
+    digest = canonical_sha256(approved)
+    monkeypatch.setenv("SHUDDHO_STAGING_RUNTIME_MANIFEST_SHA256", digest)
+    if defect == "missing_pin":
+        monkeypatch.delenv("SHUDDHO_STAGING_RUNTIME_MANIFEST_SHA256")
+    elif defect == "invalid_pin":
+        monkeypatch.setenv("SHUDDHO_STAGING_RUNTIME_MANIFEST_SHA256", digest.upper())
+
+    requests = []
+
+    def transport(request):
+        requests.append(request.url.path)
+        if request.url.path == "/api/v1/runtime-manifest/v3":
+            if defect == "legacy_only":
+                return httpx.Response(404)
+            return httpx.Response(200, json=observed)
+        assert request.url.path == "/api/v1/runtime-manifest"
+        return httpx.Response(200, json={
+            "schema_version": 2,
+            "source_revision": approved["source_revision"],
+            "environment": "staging",
+            "capabilities": approved["capabilities"],
+        })
+
+    real_client = httpx.Client
+    monkeypatch.setattr(probe.httpx, "Client", lambda **options: real_client(
+        **options, transport=httpx.MockTransport(transport),
+    ))
+    monkeypatch.setattr(probe, "load_owned", lambda *_args: {
+        "owner_id": "synthetic-owner",
+        "automation": {
+            **PREPARED_DAILY_PROFILE,
+            "revision": 1, "expires_at": "2030-01-01T00:00:00+00:00",
+            "schedule_applied_revision": 1, "schedule_applied_enabled": True,
+        },
+        "daily_scope": {
+            "goal_id": "goal-1", "goal_revision": 1, "project_id": "project-1",
+            "authorized_document_ids": ["doc-1"],
+        },
+        "history": [], "notifications": [],
+    })
+    args = Namespace(
+        scenario="daily_coworker", automation_id="automation-1",
+        rollout=tmp_path / "rollout.json", provider_policy_plan=tmp_path / "policy.json",
+        state=tmp_path / "state.json",
+    )
+    if defect is None:
+        release = probe.prepare(args)["release"]
+        assert release["runtime_manifest_sha256"] == digest
+        for field in ("build_digest", "schema_revision", "model_provider", "model_id",
+                      "task_queue", "runtime_identity_sha256", "worker_inventory_sha256"):
+            assert release[field] == approved[field]
+        assert args.state.is_file()
+    else:
+        with pytest.raises(probe.ScheduledProfileProbeFailure):
+            probe.prepare(args)
+        assert not args.state.exists()
+    if defect in {"missing_pin", "invalid_pin"}:
+        assert requests == []
+    else:
+        assert requests == ["/api/v1/runtime-manifest/v3"]
+
+
 def test_guard_fails_closed(monkeypatch):
     monkeypatch.delenv("SHUDDHO_STAGING_ALLOW_SCHEDULED_PROFILES", raising=False)
     monkeypatch.delenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT", raising=False)
@@ -274,7 +373,7 @@ def test_verify_rejects_unapproved_daily_run_pins_before_writing_evidence(monkey
     monkeypatch.setenv("SHUDDHO_STAGING_API_BASE_URL", "https://stage.example.test")
     monkeypatch.setenv("SHUDDHO_STAGING_TOKEN_A", "fake-token")
     monkeypatch.setattr(probe.httpx, "Client", lambda **_kwargs: Client())
-    monkeypatch.setattr(probe, "release_identity", lambda *_args: release)
+    monkeypatch.setattr(probe, "release_identity", lambda *_args, **_kwargs: release)
     monkeypatch.setattr(probe, "load_owned", lambda *_args: current)
     clock = iter((0, 0, 2))
     monkeypatch.setattr(probe.time, "monotonic", lambda: next(clock))
@@ -332,7 +431,7 @@ def test_scheduled_profile_prepare_state_is_private_with_umask_022(
         "SHUDDHO_STAGING_SYNTHETIC_ACCOUNT_LABEL": "synthetic-label",
     }[name])
     monkeypatch.setattr(probe.httpx, "Client", lambda **_kwargs: Client())
-    monkeypatch.setattr(probe, "release_identity", lambda *_args: {"release_id": "release-1"})
+    monkeypatch.setattr(probe, "release_identity", lambda *_args, **_kwargs: {"release_id": "release-1"})
     monkeypatch.setattr(probe, "load_owned", lambda *_args: snapshot)
     state_path = tmp_path / "schedule-state.json"
     args = argparse.Namespace(
@@ -490,7 +589,7 @@ def test_daily_verify_counts_all_new_notices_for_selected_automation(
     monkeypatch.setenv("SHUDDHO_STAGING_API_BASE_URL", "https://stage.example.test")
     monkeypatch.setenv("SHUDDHO_STAGING_TOKEN_A", "synthetic-token")
     monkeypatch.setattr(probe.httpx, "Client", lambda **_kwargs: Client())
-    monkeypatch.setattr(probe, "release_identity", lambda *_args: release)
+    monkeypatch.setattr(probe, "release_identity", lambda *_args, **_kwargs: release)
     monkeypatch.setattr(probe, "load_owned", lambda *_args: current)
     clock = iter((0, 0, 2))
     monkeypatch.setattr(probe.time, "monotonic", lambda: next(clock))
@@ -649,7 +748,7 @@ def test_day7_verify_invokes_prepared_profile_readback_gate(monkeypatch, tmp_pat
     monkeypatch.setenv("SHUDDHO_STAGING_API_BASE_URL", "https://stage.example.test")
     monkeypatch.setenv("SHUDDHO_STAGING_TOKEN_A", "synthetic-token")
     monkeypatch.setattr(probe.httpx, "Client", lambda **_kwargs: Client())
-    monkeypatch.setattr(probe, "release_identity", lambda *_args: release)
+    monkeypatch.setattr(probe, "release_identity", lambda *_args, **_kwargs: release)
     monkeypatch.setattr(probe, "load_owned", lambda *_args: current)
     clock = iter((0, 0, 2))
     monkeypatch.setattr(probe.time, "monotonic", lambda: next(clock))
@@ -732,7 +831,7 @@ def test_prepare_rejects_noncontract_daily_policy_before_writing_state(monkeypat
     monkeypatch.setenv("SHUDDHO_STAGING_TOKEN_A", "synthetic-token")
     monkeypatch.setenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT_LABEL", "synthetic-owner")
     monkeypatch.setattr(probe.httpx, "Client", lambda **_kwargs: Client())
-    monkeypatch.setattr(probe, "release_identity", lambda *_args: {"release_id": "release-1"})
+    monkeypatch.setattr(probe, "release_identity", lambda *_args, **_kwargs: {"release_id": "release-1"})
     monkeypatch.setattr(probe, "load_owned", lambda *_args: snapshot)
     state = tmp_path / "state.json"
     args = Namespace(
