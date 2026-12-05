@@ -15,15 +15,17 @@ RELEASE = {"release_id": "test-release", "source_revision": "a" * 40,
            "model_provider": "deepseek", "model_id": "deepseek-flash",
            "task_queue": "shuddho-documents-v1", "runtime_identity_sha256": "2" * 64,
            "runtime_manifest_sha256": "3" * 64, "worker_inventory_sha256": "4" * 64}
+SCHEDULE_ID = "shuddho-automation-automation-1"
 
 
 def evidence(day: int, version: str) -> dict:
     due = f"2026-11-{day:02d}T02:00:00+00:00"
     return {
-        "schema_version": 3, "evidence_kind": "pa10_scheduled_profile",
+        "schema_version": 4, "evidence_kind": "pa10_scheduled_profile",
         "scenario": "daily_coworker", "status": "passed", "release": deepcopy(RELEASE),
         "synthetic_account_label": "stage-day7-synthetic", "owner_id": "owner-1",
         "automation_id": "automation-1", "automation_revision": 1,
+        "temporal_schedule_id": SCHEDULE_ID, "occurrence_automation_revision": 1,
         "timezone": "Asia/Dhaka", "schedule": {"kind": "daily", "hour": 8, "minute": 0, "weekdays": []},
         "run_profile": "briefing", "output_language": "en", "quiet_hours": {"start": "22:00", "end": "07:00"},
         "expires_at": "2026-11-15T02:00:00+00:00",
@@ -46,6 +48,7 @@ def pause_evidence() -> dict:
     return {"status": "paused", "release": deepcopy(RELEASE), "owner_id": "owner-1",
             "synthetic_account_label": "stage-day7-synthetic",
             "automation_id": "automation-1", "goal_id": "goal-1",
+            "temporal_schedule_id": SCHEDULE_ID,
             "goal_revision": 1, "authorized_document_ids": ["doc-1"],
             "project_id": "project-1", "expires_at": "2026-11-15T02:00:00+00:00",
             "schedule_applied_revision": 2, "schedule_applied_enabled": False,
@@ -81,6 +84,7 @@ def valid_pair():
             "schedule_applied_enabled": False,
             "operator_case_reference": "CASE-7",
             "owner_id": "owner-1", "automation_id": "automation-1",
+            "temporal_schedule_id": SCHEDULE_ID,
             "release": deepcopy(RELEASE),
         },
     })
@@ -164,6 +168,7 @@ def test_two_day_gate_accepts_unchanged_scope_fresh_pins_and_pause():
     first, second, paused = valid_pair()
     report = verify_two_day(first, second, paused)
     assert report["status"] == "passed"
+    assert report["temporal_schedule_id"] == SCHEDULE_ID
     assert report["changed_document_id"] == "doc-1"
     assert report["first_input_version_ids"] == ["v1"]
     assert report["second_input_version_ids"] == ["v2"]
@@ -171,6 +176,37 @@ def test_two_day_gate_accepts_unchanged_scope_fresh_pins_and_pause():
     assert report["release"] == RELEASE
     assert report["owner_local_receipts"]["source_edited_at"] == "2026-11-12T16:00:00+06:00"
     assert report["scheduled_local_dates"] == ["2026-11-12", "2026-11-13"]
+
+
+@pytest.mark.parametrize("target", ["first", "second", "pause", "observation", "all"])
+@pytest.mark.parametrize("schedule_id", [None, "shuddho-automation-other"])
+def test_two_day_receipts_require_the_canonical_temporal_schedule_id(target, schedule_id):
+    first, second, paused = valid_pair()
+    receipts = {
+        "first": first, "second": second, "pause": paused,
+        "observation": paused["post_pause_observation"],
+    }
+    chosen = receipts.values() if target == "all" else [receipts[target]]
+    for receipt in chosen:
+        if schedule_id is None:
+            del receipt["temporal_schedule_id"]
+        else:
+            receipt["temporal_schedule_id"] = schedule_id
+    with pytest.raises(GateFailure, match="temporal_schedule_id"):
+        verify_two_day(first, second, paused)
+
+
+@pytest.mark.parametrize("day", [0, 1])
+@pytest.mark.parametrize("revision", [None, 2, True, 1.0])
+def test_two_day_receipts_require_the_persisted_occurrence_revision(day, revision):
+    first, second, paused = valid_pair()
+    receipt = (first, second)[day]
+    if revision is None:
+        del receipt["occurrence_automation_revision"]
+    else:
+        receipt["occurrence_automation_revision"] = revision
+    with pytest.raises(GateFailure, match="occurrence automation revision"):
+        verify_two_day(first, second, paused)
 
 
 @pytest.mark.parametrize("field", [
@@ -516,15 +552,20 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
         return
     result = probe.pause_two_day(args)
     assert result["paused_revision"] == 2
+    assert result["temporal_schedule_id"] == SCHEDULE_ID
     assert client.posts == [(
         "/api/v1/automations/automation-1/pause", {"expected_revision": 1},
     )]
     assert json.loads(args.output.read_text())["status"] == "paused"
 
-    second["input_version_ids"] = ["v1"]
-    second_path.write_text(json.dumps(second))
-    with pytest.raises(probe.ScheduledProfileProbeFailure, match="rejected before pause"):
-        probe.pause_two_day(args)
+    for field, value, error in (
+        ("input_version_ids", ["v1"], "rejected before pause"),
+        ("temporal_schedule_id", "shuddho-automation-other", "temporal_schedule_id"),
+        ("occurrence_automation_revision", 2, "occurrence automation revision"),
+    ):
+        second_path.write_text(json.dumps({**second, field: value}))
+        with pytest.raises(probe.ScheduledProfileProbeFailure, match=error):
+            probe.pause_two_day(args)
     assert len(client.posts) == 1  # no second pause on failed preflight
 
 
@@ -561,6 +602,7 @@ def test_two_day_gate_rejects_unbound_staging_evidence(broken):
     "wrong_notification_count",
     "legacy_started_notification",
     "legacy_schema_v1",
+    "legacy_schema_v3",
     "stale_day8_baseline",
 ])
 def test_two_day_gate_rejects_invalid_completion_notices_and_stale_baseline(defect):
@@ -575,6 +617,8 @@ def test_two_day_gate_rejects_invalid_completion_notices_and_stale_baseline(defe
         second["started_notification_id"] = "started-13"
     elif defect == "legacy_schema_v1":
         first["schema_version"] = 1
+    elif defect == "legacy_schema_v3":
+        second["schema_version"] = 3
     else:
         # A second-day baseline must be captured after the first day's verified run,
         # otherwise it cannot prove the second independent natural occurrence.
@@ -785,6 +829,7 @@ def test_read_only_paused_opportunity_collector_proves_zero_or_rejects_new_activ
     assert observation["new_occurrence_count"] == 0
     assert observation["new_run_count"] == 0
     assert observation["new_notification_count"] == 0
+    assert observation["temporal_schedule_id"] == SCHEDULE_ID
     assert observation["due_at"] == "2026-11-14T02:00:00+00:00"
     assert json.loads(args.output.read_text()) == qualified
     assert paths_read == [
@@ -1050,8 +1095,8 @@ def test_two_day_gate_rejects_numeric_type_drift_in_second_receipt(field):
 
 
 @pytest.mark.parametrize(("receipt", "field", "value"), [
-    ("first", "schema_version", 3.0),
-    ("second", "schema_version", 3.0),
+    ("first", "schema_version", 4.0),
+    ("second", "schema_version", 4.0),
     ("first", "schedule_applied_revision", True),
     ("first", "schedule_applied_revision", 1.0),
     ("second", "schedule_applied_revision", True),

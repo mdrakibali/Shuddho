@@ -25,6 +25,10 @@ AutomationSafeTool = Literal[
 ]
 
 
+def schedule_id(automation_id: str) -> str:
+    return "shuddho-automation-" + automation_id
+
+
 class AutomationModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 

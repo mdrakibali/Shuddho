@@ -12,6 +12,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from services.coworker.automation_schemas import schedule_id
+
 if __package__:
     from .staging_prerequisite_preflight import PreflightFailure, _validate_https_endpoint
 else:
@@ -21,7 +23,7 @@ else:
 STATE_SCHEMA_VERSION = 1
 LEGACY_PROFILE_EVIDENCE_SCHEMA_VERSION = 1
 BRIEFING_EVIDENCE_SCHEMA_VERSION = 2
-DAILY_BRIEFING_EVIDENCE_SCHEMA_VERSION = 3
+DAILY_BRIEFING_EVIDENCE_SCHEMA_VERSION = 4
 PRODUCTION_NAMES = {"prod", "production"}
 SCENARIOS = {
     "daily_coworker": {"profile": "briefing", "schedule": {"daily"}},
@@ -593,6 +595,13 @@ def verify(args: argparse.Namespace) -> dict:
                     raise ScheduledProfileProbeFailure(
                         "Scheduled-profile occurrence did not use the schedule trigger."
                     )
+                occurrence_revision = occurrence.get("automation_revision")
+                if scenario == "daily_coworker" and (
+                    type(occurrence_revision) is not int or occurrence_revision != revision
+                ):
+                    raise ScheduledProfileProbeFailure(
+                        "Daily briefing occurrence revision does not match the approved schedule revision."
+                    )
                 if occurrence.get("occurrence_state") != "accepted":
                     raise ScheduledProfileProbeFailure(
                         f"Occurrence state is {occurrence.get('occurrence_state')!r}; expected 'accepted'."
@@ -651,19 +660,18 @@ def verify(args: argparse.Namespace) -> dict:
                         "completion_notification_id": str(completed[0]["id"]),
                         "new_notification_count": len(notices),
                     }
-                # These are counts over the freshly read owner-scoped history,
-                # not claims of natural timer provenance. The second readback
-                # below also checks the completed run and immutable source pins.
-                daily_count_evidence = {}
+                daily_occurrence_evidence = {}
+                pin_evidence = {}
                 if scenario == "daily_coworker":
-                    daily_count_evidence = {
+                    temporal_schedule_id = schedule_id(state["automation_id"])
+                    daily_occurrence_evidence = {
+                        "temporal_schedule_id": temporal_schedule_id,
+                        "occurrence_automation_revision": occurrence_revision,
                         "new_occurrence_count": len(history),
                         "new_run_count": len({
                             str(item.get("run_id")) for item in history if item.get("run_id")
                         }),
                     }
-                pin_evidence = {}
-                if scenario == "daily_coworker":
                     run = json_object(
                         client.get(f"/api/v1/agent-runs/{run_id}", headers=auth(token)),
                         "daily briefing Agent run",
@@ -687,18 +695,25 @@ def verify(args: argparse.Namespace) -> dict:
                     }
                     if args.prior_evidence is not None:
                         prior = load_json(args.prior_evidence, "prior daily briefing evidence")
-                        if (prior.get("status") != "passed"
+                        if (type(prior.get("schema_version")) is not int
+                                or prior["schema_version"] != DAILY_BRIEFING_EVIDENCE_SCHEMA_VERSION
+                                or prior.get("evidence_kind") != "pa10_scheduled_profile"
+                                or prior.get("status") != "passed"
                                 or prior.get("scenario") != "daily_coworker"
                                 or prior.get("release") != release
                                 or prior.get("owner_id") != state.get("owner_id")
                                 or prior.get("automation_id") != state.get("automation_id")
+                                or prior.get("temporal_schedule_id") != temporal_schedule_id
+                                or type(prior.get("occurrence_automation_revision")) is not int
+                                or prior["occurrence_automation_revision"] != revision
                                 or any(prior.get(field) != daily_scope.get(field) for field in (
                                     "goal_id", "goal_revision", "project_id", "authorized_document_ids"
                                 ))
                                 or not isinstance(prior.get("input_version_ids"), list)
                                 or not prior["input_version_ids"]):
                             raise ScheduledProfileProbeFailure(
-                                "Prior daily briefing evidence does not belong to this release/owner/automation."
+                                "Prior daily briefing evidence must match the receipt schema, release, "
+                                "owner, automation and schedule revision."
                             )
                         prior_run = json_object(
                             client.get(
@@ -741,7 +756,7 @@ def verify(args: argparse.Namespace) -> dict:
                     "occurrence_id": occurrence_id,
                     "due_at": occurrence.get("due_at"),
                     "run_id": run_id,
-                    **daily_count_evidence,
+                    **daily_occurrence_evidence,
                     **pin_evidence,
                     "run_state": "completed",
                     "run_updated_at": occurrence.get("run_updated_at"),
@@ -823,6 +838,7 @@ def pause_two_day(args: argparse.Namespace) -> dict:
             "status": "paused", "release": release,
             "synthetic_account_label": state["synthetic_account_label"],
             "owner_id": state["owner_id"], "automation_id": state["automation_id"],
+            "temporal_schedule_id": schedule_id(state["automation_id"]),
             "expires_at": current["automation"].get("expires_at"),
             "previous_revision": revision,
             "operator_case_reference": case_ref,
