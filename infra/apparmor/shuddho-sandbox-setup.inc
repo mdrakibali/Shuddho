@@ -25,34 +25,35 @@ network netlink raw,
 
 # Source: containers/bubblewrap v0.8.0 bubblewrap.c and bind-mount.c. Exact mount
 # types/paths/options intentionally fail closed on a different host sequence.
-mount options=(rslave) -> /,
+# Propagation, bind and bind-remount calls include MS_SILENT in that source.
+mount options=(rw,silent,rslave) -> /,
 mount fstype=tmpfs options=(rw,nosuid,nodev) tmpfs -> /tmp/,
-mount options=(rbind) /tmp/newroot/ -> /tmp/newroot/,
+mount options=(rw,silent,rbind) /tmp/newroot/ -> /tmp/newroot/,
 pivot_root oldroot=/tmp/oldroot/ /tmp/,
 
 mount fstype=proc options=(rw,nosuid,nodev,noexec) proc -> /newroot/proc/,
 mount fstype=tmpfs options=(rw,nosuid,nodev) tmpfs -> /newroot/dev/,
 mount fstype=devpts options=(rw,nosuid,noexec) devpts -> /newroot/dev/pts/,
-mount options=(rbind) /oldroot/usr/bin/python3.11 -> /newroot/usr/bin/python3.11,
-mount options=(rbind) /oldroot/{usr/lib,lib,lib64}/ -> /newroot/{usr/lib,lib,lib64}/,
-mount options=(rbind) /oldroot/tmp/shuddho-sandbox-source-*/{main,launcher}.py -> /newroot/work/{main,launcher}.py,
-mount options=(rbind) /oldroot/tmp/shuddho-sandbox-source-*/repository/ -> /newroot/repo/,
-mount options=(rbind) /oldroot/tmp/shuddho-sandbox-scratch-*/ -> /newroot/tmp/,
-mount options=(rbind) /oldroot/dev/{null,zero,full,random,urandom,tty} -> /newroot/dev/{null,zero,full,random,urandom,tty},
+mount options=(rw,silent,rbind) /oldroot/usr/bin/python3.11 -> /newroot/usr/bin/python3.11,
+mount options=(rw,silent,rbind) /oldroot/{usr/lib,lib,lib64}/ -> /newroot/{usr/lib,lib,lib64}/,
+mount options=(rw,silent,rbind) /oldroot/tmp/shuddho-sandbox-source-*/{main,launcher}.py -> /newroot/work/{main,launcher}.py,
+mount options=(rw,silent,rbind) /oldroot/tmp/shuddho-sandbox-source-*/repository/ -> /newroot/repo/,
+mount options=(rw,silent,rbind) /oldroot/tmp/shuddho-sandbox-scratch-*/ -> /newroot/tmp/,
+mount options=(rw,silent,rbind) /oldroot/dev/{null,zero,full,random,urandom,tty} -> /newroot/dev/{null,zero,full,random,urandom,tty},
 # Read-only covers for the proc paths selected by bubblewrap's --proc option.
-mount options=(rbind) /newroot/proc/{sys,sysrq-trigger,irq,bus}{,/} -> /newroot/proc/{sys,sysrq-trigger,irq,bus}{,/},
+mount options=(rw,silent,rbind) /newroot/proc/{sys,sysrq-trigger,irq,bus}{,/} -> /newroot/proc/{sys,sysrq-trigger,irq,bus}{,/},
 
 # A bind first retains inherited flags, then bubblewrap hardens it. These are
 # explicit flag sets for the reviewed image lane, not an arbitrary mount grant.
-mount options=(remount,bind,ro,nosuid,nodev) -> /newroot/{,usr/bin/python3.11,usr/lib{,/**},lib{,64}{,/**},work/{main,launcher}.py,repo{,/**},dev/,proc/{sys,sysrq-trigger,irq,bus}{,/**}},
-mount options=(remount,bind,ro,nosuid,nodev,relatime) -> /newroot/{,usr/bin/python3.11,usr/lib{,/**},lib{,64}{,/**},work/{main,launcher}.py,repo{,/**},dev/,proc/{sys,sysrq-trigger,irq,bus}{,/**}},
-mount options=(remount,bind,ro,nosuid,nodev,noexec,relatime) -> /newroot/proc/{sys,sysrq-trigger,irq,bus}{,/**},
-mount options=(remount,bind,rw,nosuid,nodev) -> /newroot/tmp/,
-mount options=(remount,bind,rw,nosuid,nodev,relatime) -> /newroot/tmp/,
-mount options=(remount,bind,rw,nosuid) -> /newroot/dev/{null,zero,full,random,urandom,tty},
-mount options=(remount,bind,rw,nosuid,noexec,relatime) -> /newroot/dev/{null,zero,full,random,urandom,tty},
+mount options=(remount,bind,silent,ro,nosuid,nodev) -> /newroot/{,usr/bin/python3.11,usr/lib{,/**},lib{,64}{,/**},work/{main,launcher}.py,repo{,/**},dev/,proc/{sys,sysrq-trigger,irq,bus}{,/**}},
+mount options=(remount,bind,silent,ro,nosuid,nodev,relatime) -> /newroot/{,usr/bin/python3.11,usr/lib{,/**},lib{,64}{,/**},work/{main,launcher}.py,repo{,/**},dev/,proc/{sys,sysrq-trigger,irq,bus}{,/**}},
+mount options=(remount,bind,silent,ro,nosuid,nodev,noexec,relatime) -> /newroot/proc/{sys,sysrq-trigger,irq,bus}{,/**},
+mount options=(remount,bind,silent,rw,nosuid,nodev) -> /newroot/tmp/,
+mount options=(remount,bind,silent,rw,nosuid,nodev,relatime) -> /newroot/tmp/,
+mount options=(remount,bind,silent,rw,nosuid) -> /newroot/dev/{null,zero,full,random,urandom,tty},
+mount options=(remount,bind,silent,rw,nosuid,noexec,relatime) -> /newroot/dev/{null,zero,full,random,urandom,tty},
 
-mount options=(rprivate) -> /oldroot/,
+mount options=(rw,silent,rprivate) -> /oldroot/,
 umount /oldroot/,
 pivot_root oldroot=/newroot/ /newroot/,
 umount /,
