@@ -43,16 +43,18 @@ def confine_candidate():
     import resource
     resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
     architectures = {
-        "x86_64": (0xc000003e, [56, 57, 58, 101, 155, 161, 165, 166, 272, 308, 310, 311]),
-        "aarch64": (0xc00000b7, [39, 40, 41, 51, 97, 117, 220, 268, 270, 271]),
+        "x86_64": (0xc000003e, [41, 53, 56, 57, 58, 101, 155, 161, 165, 166, 272, 308, 310, 311]),
+        "aarch64": (0xc00000b7, [39, 40, 41, 51, 97, 117, 198, 199, 220, 268, 270, 271]),
     }
     machine = os.uname().machine
     if machine not in architectures or ctypes.sizeof(ctypes.c_void_p) != 8 or sys.byteorder != "little":
         raise RuntimeError("unsupported sandbox ABI")
     arch, denied = architectures[machine]
-    # Native Linux UAPI: namespace/process creation, mount APIs, and access to
-    # another process. Candidate threads are already outside the NPROC=1 policy.
-    denied += [428, 429, 430, 431, 432, 433, 435, 438, 442]
+    # Native Linux UAPI: sockets/socketpair, namespace/process creation, mounts,
+    # and cross-process access. io_uring can create sockets without socket(2),
+    # so deny its entry points too. Trusted bwrap's loopback setup runs before
+    # this filter; candidate policy is network:none and NPROC=1.
+    denied += [425, 426, 427, 428, 429, 430, 431, 432, 433, 435, 438, 442]
     if machine == "x86_64":
         denied += list(range(512, 548))  # pre-5.4 x32 aliases
     class Instruction(ctypes.Structure):
