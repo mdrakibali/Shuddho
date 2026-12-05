@@ -26,7 +26,19 @@ def test_fly_repository_isolated_worker_container():
         from pathlib import Path
         import socket
         import tempfile
+        import sandbox_worker
         from sandbox_worker import execute_claim, WorkerError
+
+        # Controlled fixtures contain no private input. Preserve bounded runner
+        # diagnostics when startup fails before the worker can write a report;
+        # the production worker's generic errors and cleanup remain unchanged.
+        runner_output = []
+        read_bounded = sandbox_worker.read_bounded
+        def capture_runner_output(handle, limit):
+            value = read_bounded(handle, limit)
+            runner_output.append(value[:2048].decode('utf-8', errors='replace'))
+            return value
+        sandbox_worker.read_bounded = capture_runner_output
 
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
@@ -70,11 +82,47 @@ def test_fly_repository_isolated_worker_container():
                         "sha256": hashlib.sha256(raw).hexdigest(), "byte_size": len(raw)}],
                     "runners": [{"kind": "python_unittest", "files": ["test_case.py"]}]},
                     sort_keys=True, separators=(",", ":"))
-            execute_claim(Client(), "image-qualified-worker", {"id": name, "kind": kind,
-                "runtime": "python311", "purpose": "code_task", "attempt": 1,
-                "source": source, "source_bytes": len(source.encode()),
-                "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
-                "policy": current_policy}, "/usr/bin/bwrap")
+            runner_output.clear()
+            try:
+                execute_claim(Client(), "image-qualified-worker", {"id": name, "kind": kind,
+                    "runtime": "python311", "purpose": "code_task", "attempt": 1,
+                    "source": source, "source_bytes": len(source.encode()),
+                    "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
+                    "policy": current_policy}, "/usr/bin/bwrap")
+            except WorkerError as error:
+                if error.code == 'sandbox_repository_result_invalid':
+                    import resource
+                    import subprocess
+                    import sys
+                    label_path = Path('/proc/self/attr/current')
+                    try:
+                        label = label_path.read_text()[:256].strip()
+                    except OSError:
+                        label = 'unavailable'
+                    # Diagnose namespace setup with an inert executable only.
+                    # Neither probe executes project code or changes worker policy.
+                    probes = []
+                    for process_limit in (8, 64):
+                        def apply_probe_limit():
+                            resource.setrlimit(resource.RLIMIT_NPROC, (process_limit, process_limit))
+                        try:
+                            probe = subprocess.run(['/usr/bin/bwrap', '--unshare-user', '--unshare-pid',
+                                '--unshare-ipc', '--unshare-net', '--unshare-uts', '--cap-drop', 'ALL',
+                                '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib',
+                                '--ro-bind-try', '/lib64', '/lib64', '--proc', '/proc', '--dev', '/dev',
+                                '--', '/usr/bin/true'], env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=3, preexec_fn=apply_probe_limit, close_fds=True)
+                            probes.append({'process_limit': process_limit, 'exit_code': probe.returncode,
+                                'stderr': probe.stderr[:2048].decode('utf-8', errors='replace')})
+                        except (OSError, subprocess.SubprocessError) as probe_error:
+                            probes.append({'process_limit': process_limit, 'error': type(probe_error).__name__})
+                    print(json.dumps({'controlled_case': name, 'worker_error': error.code,
+                        'uid': os.geteuid(), 'gid': os.getegid(), 'apparmor_label': label,
+                        'bounded_runner_output': runner_output[-2:],
+                        'controlled_namespace_probes': probes,
+                        'private_cleanup_verified': private_paths() == before}), file=sys.stderr)
+                raise
             result = dict(completed[-1])
             result['snapshot_sha256'] = hashlib.sha256(source.encode()).hexdigest()
             result['stdout_sha256'] = hashlib.sha256(result['stdout'].encode()).hexdigest()
@@ -106,6 +154,11 @@ def test_fly_repository_isolated_worker_container():
                 target = Path('/tmp/owned-scratch.txt')
                 target.write_text('temporary')
                 self.assertEqual(target.read_text(), 'temporary')
+                for outside in ('/unreviewed-write', '/work/unreviewed-write', '/usr/unreviewed-write',
+                                '/dev/unreviewed-write', '/dev/shm/unreviewed-write'):
+                    with self.assertRaises(OSError):
+                        Path(outside).write_text('outside the monitored scratch')
+                self.assertEqual(Path('/dev/null').write_bytes(b'controlled device write'), 23)
             def test_process_creation_is_denied_after_namespace_setup(self):
                 import resource
                 self.assertEqual(resource.getrlimit(resource.RLIMIT_NPROC), (1, 1))

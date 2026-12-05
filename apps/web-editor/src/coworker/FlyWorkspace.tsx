@@ -227,8 +227,8 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   const lineGutter = useRef<HTMLPreElement>(null);
   const highlightLayer = useRef<HTMLPreElement>(null);
   const reviewAttempt = useRef<ReviewAttempt | null>(null);
-  const currentScope = useRef({ accountId, projectId: selectedProject, draft, busy });
-  currentScope.current = { accountId, projectId: selectedProject, draft, busy };
+  const currentScope = useRef({ accountId, projectId: selectedProject, draft, repositoryName, busy });
+  currentScope.current = { accountId, projectId: selectedProject, draft, repositoryName, busy };
   const files = draft.files;
   const active = files.find(file => file.id === draft.activeId) ?? files[0];
   const latestExecution = executions[0] ?? null;
@@ -280,7 +280,18 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
 
   const importRepositoryFiles = useCallback(async (items: GitHubRepositoryFile[]) => {
     if (!items.length) return;
-    const scope = currentScope.current;
+    // The child retains this callback while downloading the selected files.
+    // Bind to that render, not the possibly newer scope when download finishes.
+    const scope = { accountId, projectId: selectedProject, draft, repositoryName };
+    const assertCurrent = () => {
+      const current = currentScope.current;
+      if (current.accountId !== scope.accountId || current.projectId !== scope.projectId ||
+          current.draft !== scope.draft || current.repositoryName !== scope.repositoryName) {
+        throw new Error("The editor or repository changed while files were importing. Your local files were kept; import again.");
+      }
+    };
+    assertCurrent();
+    const files = scope.draft.files;
     const replaceStarter = files.length === 1 && files[0].id === DEFAULT_FILE.id && files[0].content === DEFAULT_FILE.content && !files[0].saved && !files[0].origin;
     const retainedFiles = replaceStarter ? [] : files;
     const expectedCommit = items[0].commit_sha;
@@ -303,7 +314,9 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
       if (!/^[a-f0-9]{40}$/i.test(item.commit_sha) || !/^[a-f0-9]{40}$/i.test(item.blob_sha) || !/^[a-f0-9]{64}$/i.test(item.sha256)) {
         throw new Error(item.path + " is missing valid GitHub source provenance.");
       }
-      if (await sha256(item.content) !== item.sha256) throw new Error(item.path + " failed its SHA-256 integrity check.");
+      const digest = await sha256(item.content);
+      assertCurrent();
+      if (digest !== item.sha256) throw new Error(item.path + " failed its SHA-256 integrity check.");
       imported.push({
         id: "github-" + globalThis.crypto.randomUUID(),
         name: safeFilename(item.path.replace(/\//g, "__")),
@@ -319,9 +332,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
         },
       });
     }
-    if (currentScope.current.accountId !== scope.accountId || currentScope.current.projectId !== scope.projectId || currentScope.current.draft !== scope.draft) {
-      throw new Error("The editor changed while repository files were importing. Your local files were kept; import again.");
-    }
+    assertCurrent();
     setDraft({ files: [...retainedFiles, ...imported], activeId: imported[0].id });
     setSavedSnapshots(current => ({
       ...current,
@@ -329,7 +340,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
     }));
     setWorkspacePanel("editor");
     setNotice("Imported " + imported.length + " repository file(s) from commit " + fresh[0].commit_sha.slice(0, 12) + ". Fly will save verified private snapshots before attaching them to the Agent.");
-  }, [files, repositoryName]);
+  }, [accountId, selectedProject, draft, repositoryName]);
 
   useEffect(() => {
     if (draftOwner !== accountId) return;
