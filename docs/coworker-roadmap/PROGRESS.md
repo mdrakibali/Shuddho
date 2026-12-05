@@ -1,3 +1,9 @@
+## 6 December 2026 — Package 03 namespace startup diagnosis (Asia/Dhaka)
+
+Diagnostic head `200ea39f668e5b720d7bdaa4720918f3cce6a7c5`, [run 47559916882 / Coworker job 145798634478](https://github.com/rumman52/Shuddho/actions/runs/47559916882/job/145798634478), recorded worker UID/GID 999, `docker-default (enforce)`, and `bwrap: Creating new namespace failed: Resource temporarily unavailable`; private source/scratch cleanup was verified. This establishes a namespace startup failure, not an assertion or source-harness failure. The fixed pre-exec process allowance may collide with other processes using the same host UID; AppArmor remains a separate unconfirmed hypothesis.
+
+The controlled fixture now compares inert namespace startup at process limits 8 and 64 without executing project code or changing production policy. It also asserts that the private root and `/work` are not writable outside monitored scratch. The existing mandatory container step moves directly after dependency installation so startup failures surface promptly; no check is removed or skipped. Source/program compilation and workflow parse/diff checks passed. Await the exact-head controlled outputs before selecting a runtime fix.
+
 ## 6 December 2026 — Package 03 worker-image CI failure diagnosis (Asia/Dhaka)
 
 Draft [PR #1040](https://github.com/rumman52/Shuddho/pull/1040), published head `e6122b95b4747a38549925a6ff5edab7d62294ca` (tree `a83f31c1004b6539b41cf506d64ec752fdb97726`), passed application, frontend, browser and PostgreSQL jobs in [run 47558432961](https://github.com/rumman52/Shuddho/actions/runs/47558432961). Application scope: 5,521 passed / 140 expected lightweight-split skips, followed by 581 mandatory cases with zero skips; web-editor 282 passed. These are overlapping/scoped repository observations, not release qualification.
