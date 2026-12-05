@@ -69,18 +69,21 @@ def test_fly_repository_isolated_worker_container():
                 assert private_paths() == before, "Private source/scratch survived published completion"
                 completed.append(payload)
                 return {}
-        def run(name, content, *, wall=8, kind="repository_test"):
+        def run(name, content="", *, wall=8, kind="repository_test", files=None, selected=None):
             limits = dict(policy["resource_limits"], wall_seconds=wall, cpu_seconds=min(wall, 5))
             current_policy = dict(policy, resource_limits=limits)
             if kind == "python":
                 current_policy["executor"] = dict(policy["executor"], contract="bwrap-python311-v1")
                 source = content
             else:
-                raw = content.encode()
+                entries = []
+                for path, value in sorted((files if files is not None else {"test_case.py": content}).items()):
+                    raw = value.encode()
+                    entries.append({"path": path, "content_b64": base64.b64encode(raw).decode(),
+                        "sha256": hashlib.sha256(raw).hexdigest(), "byte_size": len(raw)})
                 source = json.dumps({"version": 2, "wall_seconds": wall,
-                    "files": [{"path": "test_case.py", "content_b64": base64.b64encode(raw).decode(),
-                        "sha256": hashlib.sha256(raw).hexdigest(), "byte_size": len(raw)}],
-                    "runners": [{"kind": "python_unittest", "files": ["test_case.py"]}]},
+                    "files": entries,
+                    "runners": [{"kind": "python_unittest", "files": selected if selected is not None else ["test_case.py"]}]},
                     sort_keys=True, separators=(",", ":"))
             runner_output.clear()
             try:
@@ -172,6 +175,21 @@ def test_fly_repository_isolated_worker_container():
         passed = run('isolation', code)
         assert passed['repository_test']['outcome'] == 'passed', passed
         assert passed['repository_test']['tests_run'] == 6
+        package = run('package-relative-import', files={
+            'tests/__init__.py': '# Test package.\n',
+            'tests/helper.py': 'VALUE = 42\n',
+            'tests/test_value.py': 'import unittest\nfrom .helper import VALUE\n'
+                'class Value(unittest.TestCase):\n def test_value(self):\n  self.assertEqual(VALUE, 42)\n',
+        }, selected=['tests/test_value.py'])
+        assert package['exit_code'] == 0 and package['repository_test']['tests_run'] == 1, package
+        relative_data = run('repository-relative-data', files={
+            'data/value.txt': '42',
+            'test_value.py': 'import unittest\nfrom pathlib import Path\n'
+                'class Value(unittest.TestCase):\n def test_value(self):\n'
+                "  self.assertEqual(Path.cwd(), Path('/repo'))\n"
+                "  self.assertEqual(Path('data/value.txt').read_text(), '42')\n",
+        }, selected=['test_value.py'])
+        assert relative_data['exit_code'] == 0 and relative_data['repository_test']['tests_run'] == 1, relative_data
         failed = run('failing-test', "import unittest\nclass T(unittest.TestCase):\n def test_fail(self):\n  self.assertEqual(1, 2)\n")
         assert failed['repository_test']['outcome'] == 'failed'
         assert failed['repository_test']['failures'] == 1
@@ -183,13 +201,15 @@ def test_fly_repository_isolated_worker_container():
         except WorkerError as error:
             assert error.code == 'sandbox_timeout', error.code
         assert private_paths() == before
-        direct = run('legacy-python', "from __future__ import annotations\nimport resource\nassert resource.getrlimit(resource.RLIMIT_NPROC) == (1, 1)\nprint('legacy Python retained')\n", kind='python')
+        direct = run('legacy-python', "from __future__ import annotations\nimport resource\nfrom pathlib import Path\nassert Path.cwd() == Path('/work')\nassert resource.getrlimit(resource.RLIMIT_NPROC) == (1, 1)\nprint('legacy Python retained')\n", kind='python')
         assert direct['exit_code'] == 0 and direct['executor_contract'] == 'bwrap-python311-v1'
         assert 'repository_test' not in direct
         print(json.dumps({'evidence_scope': 'Controlled real image isolation fixtures; arbitrary unittest reports remain unverified',
             'isolation_tests': passed['repository_test'],
             'snapshot_sha256': passed['snapshot_sha256'],
             'stdout_sha256': passed['stdout_sha256'], 'stderr_sha256': passed['stderr_sha256'],
+            'package_context': {'snapshot_sha256': package['snapshot_sha256'], 'result': package['repository_test']},
+            'repository_data_context': {'snapshot_sha256': relative_data['snapshot_sha256'], 'result': relative_data['repository_test']},
             'failing_tests': failed['repository_test'], 'zero_tests': empty['repository_test'],
             'timeout': 'rejected', 'legacy_python': 'passed', 'cleanup': 'verified'}))
     ''')
