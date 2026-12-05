@@ -24,7 +24,9 @@ from scripts.staging_preseed_baseline import (
     PreseedBaselineFailure, attest_preseed_baseline, require_unchanged_source,
     read_original_attestation, require_same_source_resources,
 )
-from scripts.staging_object_backup import ObjectArchiveError, _inventory as private_object_inventory
+from scripts.staging_object_backup import (
+    ObjectArchiveError, _inventory as private_object_inventory, verify_restored_objects,
+)
 from scripts.staging_restored_api_access import (
     RestoredAPIReadbackFailure, _validate_expected_runtime, attest_restored_api_access,
 )
@@ -381,18 +383,11 @@ def verify(
                 raise BackupRestoreFailure("Restored task event history is missing.")
             object_key = version.object_key
 
-        body = container.storage.get(object_key, expected_size)
-        if len(body) != expected_size or hashlib.sha256(body).hexdigest() != expected_sha:
-            raise BackupRestoreFailure("Restored object bytes do not match the pre-backup SHA-256 manifest.")
         if not any(
             row["key"] == object_key and row["sha256"] == expected_sha
             and row["byte_size"] == expected_size for row in restored_objects
         ):
             raise BackupRestoreFailure("Synthetic probe object is absent from the full private archive/restore ledger.")
-        integrity["probe_object_verified"] = True
-        integrity["probe_object_sha256"] = expected_sha
-        integrity["probe_object_bytes"] = expected_size
-        integrity["preseed_baseline"] = original_summary
 
         # Direct database/object reads are insufficient to prove user-facing
         # isolated restore access. Require a distinct, approved HTTPS API with
@@ -475,6 +470,15 @@ def verify(
                 expected_audience=settings.auth_audience,
                 expected_runtime=base_fields,
             )
+
+        try:
+            verify_restored_objects(container.storage, restored_objects)
+        except ObjectArchiveError as error:
+            raise BackupRestoreFailure(str(error)) from None
+        integrity["probe_object_verified"] = True
+        integrity["probe_object_sha256"] = expected_sha
+        integrity["probe_object_bytes"] = expected_size
+        integrity["preseed_baseline"] = original_summary
 
         base = dict(base_fields)
         backup_ref = backup_reference.strip()[:200]

@@ -53,3 +53,7 @@ git diff --check
 The collector change preserves receipt schema v1 for deadline/proactive, v2 for weekly briefing and v4 for daily briefing. Existing baseline notice IDs and other automations remain excluded. Additional notices for the same controlled automation block acceptance. Tests retain Bangla (`bn`) output-language evidence.
 
 Next: publish this bounded change after final review, inspect exact-final-revision mandatory CI, and retain hosted `BLOCKED_OPERATOR` until the approved deployment and natural schedule observations exist.
+
+## PR review and current-main conflict resolution — 6 December 2026
+
+Current-main conflict review on 6 December: merge `ae31abda84f08293773bb78d9dea4cfad8122def` into this PR without rewriting its existing history. The only conflict was the prepended progress log; both the PR record and all incoming WP03 records are retained. Application and regression-test blobs match the pre-merge PR. Fresh merged-tree verification: 397 scheduled-profile, two-day-gate and proactive-read tests passed with zero skips, failures or errors. Hosted checks must run on the new published head; independent maintainer approval remains required.
