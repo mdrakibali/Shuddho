@@ -5,6 +5,8 @@ import math
 from datetime import datetime, timezone
 from pathlib import Path
 
+from scripts import _live_evaluation_evidence as measured
+
 
 class QualityEvidenceError(RuntimeError):
     pass
@@ -51,6 +53,45 @@ def _sha256(value, label: str) -> str:
     ):
         raise QualityEvidenceError(f"{label} must be a lowercase SHA-256.")
     return value
+
+
+def _validate_original_results(value: dict) -> None:
+    rows = measured.original_rows(value, modern=True)
+    measured.require(value.get("evaluation_complete") is True, "Quality evaluation is incomplete.")
+    for row in rows:
+        generation = row.get("generation")
+        measured.require(isinstance(generation, dict)
+                         and generation.get("model") == value.get("provider_model"),
+                         "Original generation model does not match the reviewed provider model.")
+        measured.count_matches(generation, "total_tokens", row.get("tokens"))
+        measured.count_matches(generation, "latency_ms", row.get("latency_ms"))
+        checks = row.get("checks")
+        measured.require(isinstance(checks, dict) and bool(checks)
+                         and all(measured.text(key) and type(passed) is bool
+                                 for key, passed in checks.items()),
+                         "Quality results require original boolean checks.")
+        measured.require(row["passed"] == all(checks.values()),
+                         "Quality outcome contradicts its original checks.")
+        measured.require(measured.uint(row.get("facts_total"))
+                         and measured.uint(row.get("facts_matched"))
+                         and row["facts_matched"] <= row["facts_total"],
+                         "Quality fact counts are invalid.")
+        if "required_fact_preservation" in checks:
+            measured.require(checks["required_fact_preservation"]
+                             == (row["facts_matched"] == row["facts_total"]),
+                             "Quality fact counts contradict the preservation check.")
+    measured.measurements(value, rows, modern=True, average=True)
+    measured.model_inventory(value, modern=True)
+    measured.budgets(value, rows, modern=True)
+    grouped = measured.language_summaries(value, rows, modern=True, average=True)
+    measured.require(value.get("languages") == sorted(grouped),
+                     "Quality language inventory does not match the original results.")
+    for summary, results in [(value, rows), *(
+        (value["by_language"][language], results) for language, results in grouped.items()
+    )]:
+        total = sum(row["facts_total"] for row in results)
+        matched = sum(row["facts_matched"] for row in results)
+        measured.number_matches(summary, "required_fact_recall", round(matched / total, 4) if total else 1.0)
 
 
 def validate_live_quality_evidence(
@@ -101,6 +142,10 @@ def validate_live_quality_evidence(
         raise QualityEvidenceError(
             "Live quality fact recall is below the required threshold."
         )
+    try:
+        _validate_original_results(value)
+    except (ValueError, TypeError, OverflowError) as error:
+        raise QualityEvidenceError(str(error)) from None
     _sha256(value.get("fixture_sha256"), "quality.fixture_sha256")
     provider_model = value.get("provider_model")
     if (

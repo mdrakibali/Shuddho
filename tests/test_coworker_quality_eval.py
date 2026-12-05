@@ -283,3 +283,40 @@ def test_live_quality_retains_known_tokens_when_latency_evidence_is_invalid(monk
     assert result["total_tokens"] == 10
     assert result["estimated_cost_microusd"] == 10
     assert "invalid_latency_metadata" in result["budget_failures"]
+
+
+def test_live_quality_producer_report_is_accepted_without_reconstructing_measurements(monkeypatch):
+    from live_evaluation_fixtures import identity
+    from scripts.coworker_quality_evidence import validate_live_quality_evidence
+    from services.coworker.drafting import DraftResult
+
+    cases = loaded()
+    instances = []
+
+    class RecordedDraftModel:
+        def __init__(self, _settings, skill_id):
+            self.ordinal = len(instances)
+            self.case = cases[self.ordinal]
+            instances.append(self)
+
+        def messages(self, _request, _sources):
+            return [{"role": "user", "content": "synthetic producer parity"}]
+
+        async def generate(self, _messages, _language, _source_ids):
+            return DraftResult(
+                draft=SimpleNamespace(model_dump=lambda: self.case["draft"]),
+                total_tokens=self.ordinal,
+                latency_ms=self.ordinal * 3,
+                model="deepseek-flash", prompt_version="synthetic-v1",
+            )
+
+    monkeypatch.setattr(quality, "DeepSeekDraftModel", RecordedDraftModel)
+    report = asyncio.run(evaluate_live(cases, cost_rate_microusd_per_1k_tokens=1000))
+    assert report["cases"] == report["evaluated_cases"] == len(cases)
+    assert report["pass_rate"] == report["required_fact_recall"] == 1.0
+    report.update(identity())
+    assert validate_live_quality_evidence(
+        report, release_id=report["release_id"], rollout_sha256="b" * 64,
+        min_pass_rate=1.0, min_fact_recall=1.0,
+        expected_provider_model="deepseek-flash", expected_source_revision="1" * 40,
+    )
