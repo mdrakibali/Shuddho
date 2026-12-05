@@ -252,11 +252,28 @@ class SandboxRepository:
         execution.finished_at = now
         execution.lease_until = None
         execution.claimed_by = None
-        session.state = "failed"
+        session.state = "expired" if code == "session_expired" else "failed"
+        if code == "session_expired":
+            session.cancel_requested = True
         session.cleanup_state = "required" if cleanup_required else "not_required"
         session.updated_at = now
         db.add(AuditEvent(id=str(uuid4()), owner_id=execution.owner_id,
-                         resource_id=session.id, action="fly_repository_tests.source_rejected"))
+                         resource_id=session.id, action=(
+                             "sandbox_session.expired" if code == "session_expired"
+                             else "fly_repository_tests.source_rejected")))
+
+    @staticmethod
+    def _require_live_repository_lease(execution: SandboxExecution, now) -> None:
+        # The worker still owns the locked row, but waiting for those locks or
+        # checking private objects must not extend an already expired attempt.
+        if execution.kind == "repository_test" and (
+            execution.lease_until is None or aware(execution.lease_until) <= now
+        ):
+            raise CoworkerError(
+                "sandbox_worker_claim_invalid",
+                "This sandbox execution is not actively owned by this worker.",
+                409,
+            )
 
     def _expire_stale_sessions(self, db, owner: str | None = None) -> None:
         now = utcnow()
@@ -582,7 +599,7 @@ class SandboxRepository:
                 .limit(max(1, min(limit, 10)))
                 .with_for_update(skip_locked=True)
             ).all()
-            claimed: list[dict] = []
+            prepared_claims: list[tuple[SandboxExecution, SandboxSession, dict]] = []
             for execution in rows:
                 session = db.get(SandboxSession, execution.session_id)
                 if session is None:
@@ -726,7 +743,7 @@ class SandboxRepository:
                 if rejection is not None:
                     self._reject_reviewed_claim(db, execution, session, now, rejection)
                     continue
-                claimed.append({
+                prepared_claims.append((execution, session, {
                     "id": execution.id,
                     "sequence": execution.sequence,
                     "kind": execution.kind,
@@ -738,12 +755,29 @@ class SandboxRepository:
                     "attempt": execution.attempts,
                     "expires_at": iso(session.expires_at),
                     "policy": dict(session.execution_policy or {}),
-                })
+                }))
+            # A batch may spend time verifying later files after an earlier
+            # candidate was read. Grant repository authority only after all
+            # potentially blocking source checks, using the final timestamp.
+            now = utcnow()
+            claimed: list[dict] = []
+            for execution, session, payload in prepared_claims:
+                if execution.kind == "repository_test":
+                    if aware(session.expires_at) <= now:
+                        self._reject_repository_execution(
+                            db, execution, session, now, "session_expired",
+                            cleanup_required=execution.attempts > 1,
+                        )
+                        continue
+                    execution.lease_until = now + timedelta(seconds=self.settings.sandbox_worker_lease_seconds)
+                    if execution.attempts == 1:
+                        execution.started_at = now
+                    session.updated_at = now
+                claimed.append(payload)
             return claimed
 
     def worker_control(self, worker_id: str, execution_id: str, *, attempt: int | None = None) -> dict:
         self._require_enabled()
-        now = utcnow()
         with self.sessions.begin() as db:
             execution = db.scalar(select(SandboxExecution).where(
                 SandboxExecution.id == execution_id,
@@ -756,6 +790,7 @@ class SandboxRepository:
             ).with_for_update())
             if session is None:
                 raise not_found()
+            now = utcnow()
             if session.cancel_requested or session.state == "cancelled":
                 if execution.state in {"prepared", "running"}:
                     execution.state = "cancelled"
@@ -815,6 +850,13 @@ class SandboxRepository:
             if rejection is not None:
                 self._reject_repository_execution(db, execution, session, now, rejection, cleanup_required=True)
                 return {"action": "stop", "reason": "repository_source_revoked"}
+            now = utcnow()
+            if execution.kind == "repository_test" and aware(session.expires_at) <= now:
+                self._reject_repository_execution(
+                    db, execution, session, now, "session_expired", cleanup_required=True,
+                )
+                return {"action": "stop", "reason": "session_expired"}
+            self._require_live_repository_lease(execution, now)
             execution.lease_until = now + timedelta(seconds=self.settings.sandbox_worker_lease_seconds)
             session.updated_at = now
             return {"action": "continue", "lease_until": iso(execution.lease_until)}
@@ -884,7 +926,6 @@ class SandboxRepository:
 
     def _complete_execution(self, worker_id: str, execution_id: str, observation: dict) -> dict:
         self._require_enabled()
-        now = utcnow()
         with self.sessions.begin() as db:
             execution = db.scalar(select(SandboxExecution).where(
                 SandboxExecution.id == execution_id,
@@ -897,6 +938,7 @@ class SandboxRepository:
             ).with_for_update())
             if session is None:
                 raise not_found()
+            now = utcnow()
             if (
                 execution.state != "running"
                 or execution.claimed_by != worker_id
@@ -957,6 +999,13 @@ class SandboxRepository:
             if rejection is not None:
                 self._reject_repository_execution(db, execution, session, now, rejection, cleanup_required=True)
                 return {"_rejected_session_closed": True}
+            now = utcnow()
+            if execution.kind == "repository_test" and aware(session.expires_at) <= now:
+                self._reject_repository_execution(
+                    db, execution, session, now, "session_expired", cleanup_required=True,
+                )
+                return {"_rejected_session_closed": True}
+            self._require_live_repository_lease(execution, now)
             expected_contract = (
                 REPOSITORY_EXECUTOR_CONTRACT
                 if execution.kind == "repository_test"
@@ -1107,7 +1156,6 @@ class SandboxRepository:
     def fail_execution(self, worker_id: str, execution_id: str, error_code: str, sandbox_destroyed: bool,
                        *, attempt: int | None = None) -> dict:
         self._require_enabled()
-        now = utcnow()
         allowed = {
             "sandbox_timeout",
             "sandbox_output_limit",
@@ -1139,6 +1187,7 @@ class SandboxRepository:
             ).with_for_update())
             if session is None:
                 raise not_found()
+            now = utcnow()
             if (
                 execution.state != "running"
                 or execution.claimed_by != worker_id

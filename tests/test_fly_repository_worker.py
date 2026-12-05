@@ -490,3 +490,206 @@ def test_repository_admission_denies_forged_scope_and_file_bindings(repository, 
         r["container"].sandbox.prepare_repository_execution(*args)
     with r["container"].repository.sessions() as db:
         assert db.scalar(select(SandboxExecution)) is None
+
+
+@pytest.mark.parametrize("boundary,deadline", [
+    ("claim", "session"), ("control", "session"), ("complete", "session"),
+    ("control", "lease"), ("complete", "lease"),
+])
+@pytest.mark.parametrize("delay_at", ["rows", "sources"])
+def test_repository_deadlines_are_checked_after_blocking_verification(
+    repository, monkeypatch, boundary, deadline, delay_at,
+):
+    """Neither a row wait nor private object I/O extends execution authority.
+
+    The database queries, storage reads and worker entry points stay real. Only
+    the clock advances, avoiding a sleep while reproducing the exact boundary.
+    SQLite does not model PostgreSQL lock contention in this regression.
+    """
+    from services.coworker import sandbox as sandbox_module
+    from services.coworker.time import aware
+
+    prepared = prepare(repository)
+    sandbox = repository["container"].sandbox
+    if boundary != "claim":
+        assert claim(repository)
+    initial_time = utcnow()
+    deadline_time = initial_time + timedelta(seconds=2)
+    current_time = initial_time
+    with repository["container"].repository.sessions.begin() as db:
+        session = db.get(SandboxSession, prepared["session_id"])
+        execution = db.get(SandboxExecution, prepared["execution"]["id"])
+        session.expires_at = deadline_time if deadline == "session" else initial_time + timedelta(minutes=2)
+        if boundary != "claim":
+            execution.lease_until = deadline_time if deadline == "lease" else initial_time + timedelta(minutes=2)
+    monkeypatch.setattr(sandbox_module, "utcnow", lambda: current_time)
+
+    if delay_at == "sources":
+        original_get = repository["container"].storage.get
+
+        def delayed_get(*args, **kwargs):
+            nonlocal current_time
+            data = original_get(*args, **kwargs)
+            current_time = deadline_time
+            return data
+
+        monkeypatch.setattr(repository["container"].storage, "get", delayed_get)
+    else:
+        method = "scalars" if boundary == "claim" else "scalar"
+        original_query = getattr(Session, method)
+
+        def delayed_query(db, statement, *args, **kwargs):
+            nonlocal current_time
+            result = original_query(db, statement, *args, **kwargs)
+            if getattr(statement, "_for_update_arg", None) is not None:
+                entities = {item.get("entity") for item in statement.column_descriptions}
+                if (boundary == "claim" and SandboxExecution in entities
+                        and getattr(statement, "_limit_clause", None) is not None
+                        or boundary != "claim" and SandboxSession in entities):
+                    current_time = deadline_time
+            return result
+
+        monkeypatch.setattr(Session, method, delayed_query)
+
+    if boundary == "claim":
+        assert claim(repository) == []
+    elif boundary == "control" and deadline == "session":
+        assert sandbox.worker_control("qualified-worker", prepared["execution"]["id"], attempt=1) == {
+            "action": "stop", "reason": "session_expired",
+        }
+    else:
+        with pytest.raises(CoworkerError) as denied:
+            if boundary == "control":
+                sandbox.worker_control("qualified-worker", prepared["execution"]["id"], attempt=1)
+            else:
+                sandbox.complete_execution("qualified-worker", prepared["execution"]["id"], observation())
+        assert denied.value.code == (
+            "sandbox_session_closed" if deadline == "session" else "sandbox_worker_claim_invalid"
+        )
+
+    assert current_time == deadline_time
+    with repository["container"].repository.sessions() as db:
+        execution = db.get(SandboxExecution, prepared["execution"]["id"])
+        session = db.get(SandboxSession, prepared["session_id"])
+        assert not execution.result.get("repository_test")
+        if deadline == "session":
+            assert session.state == "expired" and session.cancel_requested is True
+            assert execution.state == "failed" and execution.error_code == "session_expired"
+            assert execution.request_spec == {"source_scrubbed": True}
+            assert execution.lease_until is None and execution.claimed_by is None
+            assert aware(execution.finished_at) >= deadline_time
+            assert session.cleanup_state == ("not_required" if boundary == "claim" else "required")
+        else:
+            # A stale attempt cannot renew, complete, or close the still-live
+            # session; the normal lease recovery path remains available.
+            assert execution.state == "running" and session.state == "running"
+            assert aware(execution.lease_until) == deadline_time
+            assert execution.finished_at is None and execution.attempts == 1
+
+
+def test_repository_claim_batch_omits_sources_expiring_while_later_files_are_read(repository, monkeypatch):
+    from services.coworker import sandbox as sandbox_module
+
+    first = prepare(repository, key="deadline-first-claim")
+    second = prepare(repository, key="deadline-second-claim")
+    initial_time = utcnow()
+    current_time = initial_time
+    with repository["container"].repository.sessions.begin() as db:
+        db.get(SandboxExecution, first["execution"]["id"]).created_at = initial_time - timedelta(seconds=2)
+        db.get(SandboxExecution, second["execution"]["id"]).created_at = initial_time - timedelta(seconds=1)
+        db.get(SandboxSession, first["session_id"]).expires_at = initial_time + timedelta(seconds=2)
+        db.get(SandboxSession, second["session_id"]).expires_at = initial_time + timedelta(minutes=2)
+    monkeypatch.setattr(sandbox_module, "utcnow", lambda: current_time)
+    original_get = repository["container"].storage.get
+    reads = 0
+
+    def delayed_get(*args, **kwargs):
+        nonlocal current_time, reads
+        data = original_get(*args, **kwargs)
+        reads += 1
+        if reads > len(repository["files"]):
+            current_time = initial_time + timedelta(seconds=3)
+        return data
+
+    monkeypatch.setattr(repository["container"].storage, "get", delayed_get)
+    claims = repository["container"].sandbox.claim_executions(
+        "qualified-worker", 2, ["repository_test"], CONTRACT,
+    )
+    assert [item["id"] for item in claims] == [second["execution"]["id"]]
+    with repository["container"].repository.sessions() as db:
+        expired = db.get(SandboxExecution, first["execution"]["id"])
+        assert expired.state == "failed" and expired.error_code == "session_expired"
+        assert expired.request_spec == {"source_scrubbed": True}
+        assert db.get(SandboxSession, first["session_id"]).state == "expired"
+        assert db.get(SandboxExecution, second["execution"]["id"]).state == "running"
+
+
+@pytest.mark.parametrize("boundary", ["claim", "control", "complete"])
+def test_repository_verification_within_deadline_preserves_work(repository, monkeypatch, boundary):
+    from services.coworker import sandbox as sandbox_module
+
+    prepared = prepare(repository)
+    if boundary != "claim":
+        assert claim(repository)
+    initial_time = utcnow()
+    current_time = initial_time
+    with repository["container"].repository.sessions.begin() as db:
+        db.get(SandboxSession, prepared["session_id"]).expires_at = initial_time + timedelta(seconds=2)
+        if boundary != "claim":
+            db.get(SandboxExecution, prepared["execution"]["id"]).lease_until = initial_time + timedelta(seconds=2)
+    monkeypatch.setattr(sandbox_module, "utcnow", lambda: current_time)
+    original_get = repository["container"].storage.get
+
+    def delayed_get(*args, **kwargs):
+        nonlocal current_time
+        data = original_get(*args, **kwargs)
+        current_time = initial_time + timedelta(seconds=1)
+        return data
+
+    monkeypatch.setattr(repository["container"].storage, "get", delayed_get)
+    sandbox = repository["container"].sandbox
+    if boundary == "claim":
+        assert [item["id"] for item in claim(repository)] == [prepared["execution"]["id"]]
+    elif boundary == "control":
+        assert sandbox.worker_control("qualified-worker", prepared["execution"]["id"], attempt=1)["action"] == "continue"
+    else:
+        completed = sandbox.complete_execution("qualified-worker", prepared["execution"]["id"], observation())
+        assert completed["state"] == "succeeded"
+        assert completed["result"]["test_result_verified"] is False
+        assert completed["fly_manifest_sha256"] == repository["digest"]
+
+
+def test_repository_failure_after_waiting_past_lease_cannot_close_a_live_session(repository, monkeypatch):
+    from services.coworker import sandbox as sandbox_module
+    from services.coworker.time import aware
+
+    prepared = prepare(repository)
+    assert claim(repository)
+    initial_time = utcnow()
+    deadline_time = initial_time + timedelta(seconds=2)
+    current_time = initial_time
+    with repository["container"].repository.sessions.begin() as db:
+        db.get(SandboxExecution, prepared["execution"]["id"]).lease_until = deadline_time
+    monkeypatch.setattr(sandbox_module, "utcnow", lambda: current_time)
+    original_scalar = Session.scalar
+
+    def delayed_session(db, statement, *args, **kwargs):
+        nonlocal current_time
+        result = original_scalar(db, statement, *args, **kwargs)
+        if (getattr(statement, "_for_update_arg", None) is not None
+                and SandboxSession in {item.get("entity") for item in statement.column_descriptions}):
+            current_time = deadline_time
+        return result
+
+    monkeypatch.setattr(Session, "scalar", delayed_session)
+    with pytest.raises(CoworkerError) as denied:
+        repository["container"].sandbox.fail_execution(
+            "qualified-worker", prepared["execution"]["id"], "sandbox_timeout", True, attempt=1,
+        )
+    assert denied.value.code == "sandbox_worker_claim_invalid"
+    with repository["container"].repository.sessions() as db:
+        execution = db.get(SandboxExecution, prepared["execution"]["id"])
+        assert execution.state == "running" and execution.finished_at is None
+        assert aware(execution.lease_until) == deadline_time
+        assert not execution.result
+        assert db.get(SandboxSession, prepared["session_id"]).state == "running"
