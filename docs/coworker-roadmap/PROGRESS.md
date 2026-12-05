@@ -6,6 +6,14 @@ RED reproduced six failures, including a CLI invocation that wrote a consistent 
 
 Read-only staging inventory confirmed PostgreSQL 17.11, Alembic 0070, a private bucket and zero Auth users or persistent workers. Hosted Day 3/6 execution remains `BLOCKED_OPERATOR` pending the approved aligned deployment, two synthetic owners, protected credentials and the authorized worker. The local result is a receipt consistency check.
 
+## 5 December 2026 — WP03 Task D private owner receipts (Asia/Dhaka)
+
+Base `8a03eeab5ec5e47a41fd0232de26813d52d30d22`, branch `fix/wp03-private-owner-receipts`. The staging API exercise could pass without comparing the private document download to the upload or checking the artifact catalog, authenticated bytes and signed bytes against the task's persisted metadata. It now requires both workspace identities, exact document bytes and owner-scoped catalogs. In artifact mode it reuses the Day 2 verification helpers for the approved Supabase storage host, size, SHA-256 and foreign download denial, and verifies expiry of the same signed URL.
+
+RED reproduced 15 regressions with 42 other tests passing, exit 1. Exact contract verification passed 445 tests with zero skips. The broader WP03 run passed 1,707 tests with zero skips, including preflight, backup and restore, recurring briefing and golden-workflow receipt contracts. A local SigV4 test confirmed the configured storage hostname. See the PR for the exact commit and hosted CI status.
+
+Read-only staging inventory confirmed PostgreSQL 17.11, Alembic 0070, a private storage bucket and zero Auth users or workers. Hosted qualification remains `BLOCKED_OPERATOR` pending the approved deployment, credentials, worker and two synthetic owners. The dated operator decision and isolated restore destinations remain required for the hosted recovery exercise.
+
 ## 5 December 2026 — WP03 Task E v3 briefing runtime identity (Asia/Dhaka)
 
 Base `08eab0fd155a641cfc57034a6f010b32685ae314`; branch `fix/wp03-day7-frozen-runtime-evidence`. The daily briefing probe read the legacy runtime manifest and compared the Git SHA and deployment label. A rebuild, model or queue change, or missing matching workers could pass at the same source SHA. The daily prepare, verify, pause and post-pause paths now check the operator-reviewed `SHUDDHO_STAGING_RUNTIME_MANIFEST_SHA256` against the live v3 response using the existing runtime verifier. New daily receipts record the build, schema, model, queue and runtime/worker digests. The two-day gate requires that identity in both occurrence receipts and in the pause observations.
