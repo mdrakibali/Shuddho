@@ -1,9 +1,10 @@
 # Package 05 / Day 8 — preserve original economics evidence
 
 - **Objective and user-visible behavior:** publish the compiled task-economics report once, privately and atomically. Refuse an existing output path before printing a success report, preserving original measurements and previous reports.
-- **Dependencies and current evidence:** the existing PA-11 compiler and staging private-evidence writer are present on current main. Package 05 requires immutable first-attempt and release artifacts. Main's application checks pass; governance and merge checks fail. Source work is independent of hosted qualification.
-- **Base branch/SHA:** `main`, `6eed8b6206e48e69e6acb2df120baa18dea9e9c2`.
-- **Work branch/PR:** `fix/rukh05-economics-write-once`; review publication pending.
+- **Dependencies and initial evidence:** the existing PA-11 compiler and staging private-evidence writer are present on the original base. Package 05 requires immutable first-attempt and release artifacts. At that base, main's application checks passed and governance/merge checks failed. Source work is independent of hosted qualification.
+- **Original base branch/SHA:** `main`, `6eed8b6206e48e69e6acb2df120baa18dea9e9c2`.
+- **Current integration:** normal merge of main `ae31abda84f08293773bb78d9dea4cfad8122def` into published branch head `3e8c7bd3559a7e15d84b8856453131a674ac7e52`. Preserve all incoming progress entries; the economics implementation/tests and shared writer remain unchanged.
+- **Work branch/PR:** `fix/rukh05-economics-write-once`; existing draft PR requires checks and review on its synchronized head.
 - **Existing interfaces to reuse:** `compile_task_economics_evidence()` and `scripts.staging_release_evidence.write_private_bytes()`.
 - **Files:** `scripts/task_economics_evidence.py`, `tests/test_task_economics_evidence.py`, `docs/PA11_TASK_ECONOMICS_EVIDENCE.md`, this contract and `PROGRESS.md`.
 - **Schema and compatibility:** preserve schema v1, compiled values, UTF-8 JSON serialization, input validation and success stdout. An existing output now fails instead of being overwritten. The operator supplies a trusted existing parent directory.
@@ -27,9 +28,10 @@
 | Production-qualified | No | Independent release evidence remains required |
 | Activated | No | No capability or cohort changed |
 
-- **Test counts:** RED: 11 intended failures against unchanged source, 34 deselected, exit 1. GREEN: 45 economics tests passed, zero skips. Downstream: 239 tests passed, zero skips, across economics, observability, scale review, provider-policy compiler and staging evidence. The mandatory JUnit gate for all five modules passed. Module CLI help and `git diff --check` passed. The whole-project Python sweep was started and remains pending at this handoff; it is not claimed as passing.
-- **Local evidence:** `/tmp/rukh05-economics-red.log`, `/tmp/rukh05-economics-green.log`, `/tmp/rukh05-economics-downstream.log` and corresponding JUnit XML; pending whole-project output is `/tmp/rukh05-economics-full.log`.
-- **Exact-head CI:** pending review publication.
-- **Review:** independent review pending.
+- **Test counts:** RED: 11 intended failures against unchanged source, 34 deselected, exit 1. GREEN: 45 economics tests passed, zero skips. Downstream: 239 tests passed, zero skips, across economics, observability, scale review, provider-policy compiler and staging evidence. The mandatory JUnit gate for all five modules passed. Module CLI help and `git diff --check` passed. The supplemental whole-project local sweep was interrupted at 19% (exit 130); 1,411 pass markers and no failure/error/skip markers were observed, but no final summary or JUnit was generated. This is not a full-suite pass.
+- **Local evidence:** `/tmp/rukh05-economics-red.log`, `/tmp/rukh05-economics-green.log`, `/tmp/rukh05-economics-downstream.log` and corresponding JUnit XML; interrupted sweep log `/tmp/rukh05-economics-full.log` and summary `/tmp/rukh05-economics-full-interrupted.json`.
+- **Integration verification:** after merging exact main `ae31abda`, the focused 45-test and downstream 239-test groups passed again with zero skips. The five-module mandatory gate and diff check passed. Logs and JUnit: `/tmp/rukh05-economics-merged-focused.{log,xml}` and `/tmp/rukh05-economics-merged-downstream.{log,xml}`.
+- **Exact-head CI:** synchronized-head results pending publication.
+- **Review:** independent synchronized-head review pending.
 - **Residual risks:** protected input custody and the trustworthiness of the metering/pricing remain operator responsibilities. Atomic publication cannot recover authentic measurements that were never collected.
-- **Next action:** independently review the committed diff, complete final-head CI and record the pending full-suite outcome. Real economics collection remains gated by approved infrastructure, metering, pricing, budgets and independent custody.
+- **Next action:** independently review the synchronized diff and complete final-head CI. Real economics collection remains gated by approved infrastructure, metering, pricing, budgets and independent custody.

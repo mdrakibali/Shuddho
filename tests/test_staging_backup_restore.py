@@ -11,6 +11,7 @@ import pytest
 pytest.importorskip("sqlalchemy", reason="Install the coworker extra for backup/restore tests")
 
 from scripts import staging_backup_restore as backup
+from services.coworker.storage import LocalObjectStore
 
 
 def test_stable_hash_is_deterministic_and_non_plaintext():
@@ -519,13 +520,19 @@ def test_restored_database_readback_is_repeatable_read_and_read_only(monkeypatch
 
 
 
-@pytest.mark.parametrize("api_ready", [False, True])
-def test_isolated_restore_never_publishes_pass_without_authenticated_api_readback(
-    monkeypatch, tmp_path, restore_state, api_ready,
+@pytest.mark.parametrize(("api_ready", "storage_fault", "error"), [
+    pytest.param(False, None, None, id="missing-api-readback"),
+    pytest.param(True, None, None, id="complete"),
+    pytest.param(True, "missing", "inventory did not match", id="missing-non-probe-object"),
+    pytest.param(True, "extra", "inventory did not match", id="unexpected-object"),
+    pytest.param(True, "corrupt", "SHA-256 mismatch", id="changed-non-probe-bytes"),
+    pytest.param(True, "drift", "inventory changed during readback", id="inventory-drift"),
+])
+def test_isolated_restore_requires_complete_bucket_and_authenticated_api_readback(
+    monkeypatch, tmp_path, restore_state, api_ready, storage_fault, error,
 ):
-    """Even identical isolated SQL/S3 cannot replace owner A/B HTTP checks."""
+    """A passing restore requires fresh database, bucket and owner API evidence."""
     from contextlib import contextmanager
-    import hashlib
 
     settings, rollout_path, state = restore_state
     settings.auth_issuer = "https://identity.example.test/auth/v1"
@@ -578,9 +585,39 @@ def test_isolated_restore_never_publishes_pass_without_authenticated_api_readbac
         yield ReadonlyDatabase()
 
     sessions.kw = {"bind": SimpleNamespace(dispose=lambda: None)}
+    other_key = "additional-private-object"
+    payloads = {
+        "synthetic-private-object": bytes_to_restore,
+        other_key: b"second archived private object\n",
+    }
+    archive_objects = [
+        {"key": key, "byte_size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+        for key, payload in payloads.items()
+    ]
+    storage = LocalObjectStore(tmp_path / "isolated-objects")
+    for key, payload in payloads.items():
+        storage.put(key, payload, "application/octet-stream")
+    if storage_fault == "missing":
+        storage.delete(other_key)
+    if storage_fault == "extra":
+        storage.put("unexpected-private-object", b"extraneous", "application/octet-stream")
+    if storage_fault == "corrupt":
+        storage.put(other_key, b"!" + payloads[other_key][1:], "application/octet-stream")
+
+    storage_reads = []
+    original_get = storage.get
+
+    def read_object(key, limit):
+        storage_reads.append(key)
+        body = original_get(key, limit)
+        if storage_fault == "drift" and key == other_key:
+            storage.delete(key)
+        return body
+
+    monkeypatch.setattr(storage, "get", read_object)
     fake = SimpleNamespace(
         repository=SimpleNamespace(sessions=sessions),
-        storage=SimpleNamespace(get=lambda key, size: bytes_to_restore),
+        storage=storage,
     )
     monkeypatch.setattr(backup.Container, "create", lambda _: fake)
     monkeypatch.setattr(
@@ -597,9 +634,7 @@ def test_isolated_restore_never_publishes_pass_without_authenticated_api_readbac
     monkeypatch.setattr(
         backup, "attest_archives",
         lambda *_args: (
-            {"status": "verified"}, source_inventory,
-            [{"key": "synthetic-private-object", "sha256": expected_sha,
-              "byte_size": len(bytes_to_restore)}],
+            {"status": "verified"}, source_inventory, archive_objects,
         ),
     )
     file_paths = {
@@ -623,6 +658,7 @@ def test_isolated_restore_never_publishes_pass_without_authenticated_api_readbac
                 settings, state_path, "backup-123", "restore-456",
                 rollout_path, evidence, None, **file_paths,
             )
+        assert not storage_reads
         assert not evidence.exists()
         return
 
@@ -718,6 +754,18 @@ def test_isolated_restore_never_publishes_pass_without_authenticated_api_readbac
     }
     prior.write_text(json.dumps(candidate))
     prior.chmod(0o600)
+    storage_reads.clear()
+    if error is not None:
+        with pytest.raises(backup.BackupRestoreFailure, match=error) as exc:
+            backup.verify(
+                settings, state_path, "backup-123", "restore-456",
+                rollout_path, evidence, prior,
+                authorization_path=tmp_path / "synthetic-decision.json",
+                **file_paths,
+            )
+        assert other_key not in str(exc.value)
+        assert not evidence.exists()
+        return
     backup.verify(
         settings, state_path, "backup-123", "restore-456",
         rollout_path, evidence, prior,
@@ -729,7 +777,10 @@ def test_isolated_restore_never_publishes_pass_without_authenticated_api_readbac
     assert calls[0][2]["expected_owner_id"] == state["owner_id"]
     assert calls[0][2]["source_revision"] == settings.source_revision
     assert calls[0][2]["expected_runtime"] == candidate
-    saved = json.loads(evidence.read_text())
+    assert sorted(storage_reads) == sorted(payloads)
+    saved_text = evidence.read_text()
+    assert all(key not in saved_text for key in payloads)
+    saved = json.loads(saved_text)
     assert saved["backup_restore"]["status"] == "passed"
     assert saved["archive_integrity"]["restored_api_access"]["status"] == "verified"
     assert saved["archive_integrity"]["probe_object_sha256"] == expected_sha
