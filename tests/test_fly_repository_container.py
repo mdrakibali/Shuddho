@@ -26,7 +26,19 @@ def test_fly_repository_isolated_worker_container():
         from pathlib import Path
         import socket
         import tempfile
+        import sandbox_worker
         from sandbox_worker import execute_claim, WorkerError
+
+        # Controlled fixtures contain no private input. Preserve bounded runner
+        # diagnostics when startup fails before the worker can write a report;
+        # the production worker's generic errors and cleanup remain unchanged.
+        runner_output = []
+        read_bounded = sandbox_worker.read_bounded
+        def capture_runner_output(handle, limit):
+            value = read_bounded(handle, limit)
+            runner_output.append(value[:2048].decode('utf-8', errors='replace'))
+            return value
+        sandbox_worker.read_bounded = capture_runner_output
 
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
@@ -70,11 +82,26 @@ def test_fly_repository_isolated_worker_container():
                         "sha256": hashlib.sha256(raw).hexdigest(), "byte_size": len(raw)}],
                     "runners": [{"kind": "python_unittest", "files": ["test_case.py"]}]},
                     sort_keys=True, separators=(",", ":"))
-            execute_claim(Client(), "image-qualified-worker", {"id": name, "kind": kind,
-                "runtime": "python311", "purpose": "code_task", "attempt": 1,
-                "source": source, "source_bytes": len(source.encode()),
-                "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
-                "policy": current_policy}, "/usr/bin/bwrap")
+            runner_output.clear()
+            try:
+                execute_claim(Client(), "image-qualified-worker", {"id": name, "kind": kind,
+                    "runtime": "python311", "purpose": "code_task", "attempt": 1,
+                    "source": source, "source_bytes": len(source.encode()),
+                    "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
+                    "policy": current_policy}, "/usr/bin/bwrap")
+            except WorkerError as error:
+                if error.code == 'sandbox_repository_result_invalid':
+                    import sys
+                    label_path = Path('/proc/self/attr/current')
+                    try:
+                        label = label_path.read_text()[:256].strip()
+                    except OSError:
+                        label = 'unavailable'
+                    print(json.dumps({'controlled_case': name, 'worker_error': error.code,
+                        'uid': os.geteuid(), 'gid': os.getegid(), 'apparmor_label': label,
+                        'bounded_runner_output': runner_output[-2:],
+                        'private_cleanup_verified': private_paths() == before}), file=sys.stderr)
+                raise
             result = dict(completed[-1])
             result['snapshot_sha256'] = hashlib.sha256(source.encode()).hexdigest()
             result['stdout_sha256'] = hashlib.sha256(result['stdout'].encode()).hexdigest()
