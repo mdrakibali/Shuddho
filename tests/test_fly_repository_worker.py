@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from uuid import uuid4
 
@@ -311,24 +312,45 @@ def local_repository_launch(monkeypatch):
     return observed
 
 
-def test_worker_allows_namespace_setup_then_lowers_hard_process_limit_before_project_code(repository, monkeypatch):
-    source = ("import os, resource, unittest\n"
+@pytest.mark.parametrize("kind", ["repository_test", "python"])
+def test_worker_bootstraps_with_same_uid_siblings_then_blocks_project_processes(repository, monkeypatch, kind):
+    # These checks run immediately when untrusted source is loaded, including
+    # legacy Python. A fork that unexpectedly succeeds must still be reaped.
+    source = ("import errno, os, resource\n"
+              "assert resource.getrlimit(resource.RLIMIT_NPROC) == (1, 1)\n"
+              "try:\n"
+              " child = os.fork()\n"
+              "except OSError as error:\n"
+              " assert error.errno == errno.EAGAIN\n"
+              "else:\n"
+              " if child == 0: os._exit(0)\n"
+              " os.waitpid(child, 0)\n"
+              " raise AssertionError('Project process creation was allowed')\n"
+              "import unittest\n"
               "class Limits(unittest.TestCase):\n"
-              " def test_processes_are_blocked(self):\n"
-              "  self.assertEqual(resource.getrlimit(resource.RLIMIT_NPROC), (1, 1))\n"
-              "  with self.assertRaises(OSError): os.fork()\n")
-    payload = _build_repository_test_source([{"path": "test_app.py", "content": source}], repository["runners"], 5)
+              " def test_hard_limit_cannot_be_raised(self):\n"
+              "  with self.assertRaises(ValueError):\n"
+              "   resource.setrlimit(resource.RLIMIT_NPROC, (2, 2))\n")
+    payload = (_build_repository_test_source(
+        [{"path": "test_app.py", "content": source}], repository["runners"], 5)
+        if kind == "repository_test" else source)
     observed = {}
-    # This replaces namespace launch, then checks the outer setup allowance in a
-    # real subprocess before running the exact application-owned inner launcher.
-    wrapper = ("import resource, runpy, sys; "
-               "assert resource.getrlimit(resource.RLIMIT_NPROC) == (8, 8); "
-               "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+    # Replace only namespace launch: a real trusted setup fork must work while
+    # unrelated processes share the host UID, before the immutable launcher
+    # lowers both process limits. RLIMIT_NPROC is not scoped to a container.
+    wrapper = ("import os, runpy, sys\n"
+               "child = os.fork()\n"
+               "if child == 0: os._exit(0)\n"
+               "assert os.waitpid(child, 0)[1] == 0\n"
+               "sys.argv = sys.argv[1:]\n"
+               "runpy.run_path(sys.argv[0], run_name='__main__')\n")
     def build(source_path, scratch_path, policy, **kwargs):
         observed.update(source=source_path, scratch=scratch_path)
-        launcher = kwargs.get("launcher_path", source_path)
-        return [sys.executable, "-I", "-S", "-B", "-c", wrapper, str(launcher),
-                str(source_path), str(kwargs["repository_path"]), str(scratch_path / "shuddho-repository-result.json")]
+        command = [sys.executable, "-I", "-S", "-B", "-c", wrapper,
+                   str(kwargs["launcher_path"]), str(source_path)]
+        if kind == "repository_test":
+            command.extend([str(kwargs["repository_path"]), str(scratch_path / "shuddho-repository-result.json")])
+        return command
     monkeypatch.setattr(worker, "build_bwrap_command", build)
     completions = []
     class Client:
@@ -337,14 +359,35 @@ def test_worker_allows_namespace_setup_then_lowers_hard_process_limit_before_pro
                 return {"action": "continue"}
             completions.append(value)
             return {}
-    worker.execute_claim(Client(), "qualified-worker", {
-        "id": "setup-then-inner-limit", "kind": "repository_test", "runtime": "python311", "attempt": 1,
-        "purpose": "code_task", "source": payload, "source_bytes": len(payload.encode()),
-        "source_sha256": hashlib.sha256(payload.encode()).hexdigest(),
-        "policy": repository["container"].sandbox._repository_policy(),
-    }, "/usr/bin/bwrap")
-    assert completions[0]["exit_code"] == 0
-    assert completions[0]["repository_test"]["tests_run"] == 1
+    policy = repository["container"].sandbox._repository_policy()
+    if kind == "python":
+        policy = dict(policy, executor=dict(policy["executor"], contract=worker.PYTHON_EXECUTOR_CONTRACT))
+    siblings = []
+    try:
+        for _ in range(12):
+            siblings.append(subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", "import sys; sys.stdin.buffer.read()"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ))
+        worker.execute_claim(Client(), "qualified-worker", {
+            "id": "setup-then-inner-limit", "kind": kind, "runtime": "python311", "attempt": 1,
+            "purpose": "code_task", "source": payload, "source_bytes": len(payload.encode()),
+            "source_sha256": hashlib.sha256(payload.encode()).hexdigest(), "policy": policy,
+        }, "/usr/bin/bwrap")
+    finally:
+        for sibling in siblings:
+            sibling.stdin.close()
+        for sibling in siblings:
+            try:
+                sibling.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                sibling.kill()
+                sibling.wait(timeout=5)
+    assert completions[0]["exit_code"] == 0, completions[0]
+    if kind == "repository_test":
+        assert completions[0]["repository_test"]["tests_run"] == 1
+    else:
+        assert "repository_test" not in completions[0]
     assert not observed["source"].parent.exists() and not observed["scratch"].exists()
 
 
