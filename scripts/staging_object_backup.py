@@ -22,7 +22,7 @@ from scripts.staging_day2_authorization import (
 )
 from scripts.staging_prerequisite_preflight import EXPECTED_BUCKET, EXPECTED_REGION, EXPECTED_S3_ENDPOINT
 from scripts.staging_release_evidence import StagingReleaseEvidenceError, release_context, write_private_json
-from services.coworker.storage import S3ObjectStore, make_storage, validate_key
+from services.coworker.storage import ObjectStore, S3ObjectStore, make_storage, validate_key
 
 
 SCHEMA_VERSION = 1
@@ -122,6 +122,28 @@ def _get(store, key: str, size: int, *, label: str) -> bytes:
     if not isinstance(data, bytes) or len(data) != size:
         raise ObjectArchiveError(f"{label} byte size changed during readback.")
     return data
+
+
+def verify_restored_objects(
+    store: ObjectStore, objects: list[dict], *, check_s3_metadata: bool = False,
+) -> None:
+    """Read back a validated archive's complete inventory and SHA-256 digests."""
+    before = _inventory(store)
+    expected = sorted((row["key"], row["byte_size"]) for row in objects)
+    if [(row["key"], row["byte_size"]) for row in before] != expected:
+        raise ObjectArchiveError("Restored object inventory did not match the full source archive.")
+
+    for row in objects:
+        payload = _get(store, row["key"], row["byte_size"], label="Restored object readback")
+        if _sha(payload) != row["sha256"]:
+            raise ObjectArchiveError("Restored object readback SHA-256 mismatch.")
+        if check_s3_metadata and isinstance(store, S3ObjectStore):
+            mime, metadata_sha = _mime(store, row["key"], row["byte_size"])
+            if mime != row["content_type"] or metadata_sha != row["sha256"]:
+                raise ObjectArchiveError("Restored S3 MIME type or SHA-256 metadata differs from archive.")
+
+    if _inventory(store) != before:
+        raise ObjectArchiveError("Restored object inventory changed during readback.")
 
 
 def _file_name(key: str) -> str:
@@ -392,19 +414,7 @@ def restore_store(
         except Exception:
             raise ObjectArchiveError("Private object restore PUT failed; target may be partial.") from None
 
-    actual = _inventory(store)
-    expected = sorted(
-        (row["key"], row["byte_size"]) for row, _ in verified
-    )
-    if [(row["key"], row["byte_size"]) for row in actual] != expected:
-        raise ObjectArchiveError("Restored object inventory did not match the full source archive.")
-    for row, _ in verified:
-        payload = _get(store, row["key"], row["byte_size"], label="Restored object readback")
-        if _sha(payload) != row["sha256"]:
-            raise ObjectArchiveError("Restored object readback SHA-256 mismatch.")
-        mime, metadata_sha = _mime(store, row["key"], row["byte_size"])
-        if isinstance(store, S3ObjectStore) and (mime != row["content_type"] or metadata_sha != row["sha256"]):
-            raise ObjectArchiveError("Restored S3 MIME type or SHA-256 metadata differs from archive.")
+    verify_restored_objects(store, [row for row, _ in verified], check_s3_metadata=True)
 
     result = {
         "schema_version": SCHEMA_VERSION,
