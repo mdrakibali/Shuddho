@@ -498,6 +498,11 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   async function syncCodeWorkspace(current: FlyWorkspaceManifest): Promise<FlyWorkspaceManifest> {
     const scope = currentScope.current;
     if (!scope.projectId || scope.projectId !== current.project_id) throw new Error("Choose the workspace project before syncing.");
+    const assertCurrent = () => {
+      if (currentScope.current.accountId !== scope.accountId || currentScope.current.projectId !== scope.projectId || currentScope.current.draft !== scope.draft) {
+        throw new Error("The editor changed during preparation. Your local files were kept; sync again.");
+      }
+    };
     const snapshot = scope.draft.files;
     if (snapshot.length > MAX_FILES) throw new Error("Fly supports up to 12 workspace files.");
     const origins = snapshot.flatMap(file => file.origin ? [file.origin] : []);
@@ -517,23 +522,30 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
       total += size;
       if (!size || size > MAX_REPOSITORY_FILE_BYTES || total > 512 * 1024 || file.content.includes("\x00")) throw new Error(path + " is empty, binary, or exceeds the workspace limit.");
       const digest = await sha256(file.content);
+      assertCurrent();
       const catalog = await client.workspaceManifest();
+      assertCurrent();
       const uploadName = safeFilename(path.replace(/\//g, "__")) + "-" + digest.slice(0, 8) + ".txt";
       let source = catalog.documents.find(item => item.available && item.sha256 === digest && (
         (item.document_id === file.saved?.documentId && item.version_id === file.saved.versionId) || item.name === uploadName));
       if (!source) {
         const uploaded = await client.upload(new File([file.content], uploadName, { type: "text/plain" }));
+        assertCurrent();
         const refreshed = await client.workspaceManifest();
+        assertCurrent();
         source = refreshed.documents.find(item => item.document_id === uploaded.id && item.available && item.sha256 === digest);
       }
       if (!source) throw new Error(path + " has no verified private source version. Your editor contents were kept.");
       const project = await client.project(scope.projectId);
+      assertCurrent();
       if (!project.resources.some(item => item.resource_type === "document" && item.resource_id === source!.document_id)) {
         await client.linkProjectResource(scope.projectId, "document", source.document_id, project.revision);
+        assertCurrent();
       }
       let originalDigest = file.origin?.sourceSha256;
       if (file.origin && !originalDigest) {
         const original = await client.githubRepositoryFile(scope.projectId, path, file.origin.commitSha);
+        assertCurrent();
         if (original.blob_sha !== file.origin.repositorySha) throw new Error(path + " no longer matches the pinned GitHub source.");
         originalDigest = original.sha256;
       }
@@ -541,9 +553,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
         origin: file.origin ? { repository: file.origin.repository, branch: file.origin.branch, commit_sha: file.origin.commitSha,
           blob_sha: file.origin.repositorySha, source_sha256: originalDigest! } : null });
     }
-    if (currentScope.current.accountId !== scope.accountId || currentScope.current.projectId !== scope.projectId || currentScope.current.draft !== scope.draft) {
-      throw new Error("The editor changed during preparation. Your local files were kept; sync again.");
-    }
+    assertCurrent();
     const payload: FlyWorkspaceSync = { expected_revision: current.revision, ...pinned, files: entries };
     const matches = (saved: FlyWorkspaceManifest) => saved.project_id === scope.projectId && saved.repository === pinned.repository &&
       saved.branch === pinned.branch && saved.commit_sha === pinned.commit_sha && saved.files.length === entries.length &&
@@ -552,12 +562,16 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
     let saved: FlyWorkspaceManifest;
     try {
       const synced = await client.syncFlyWorkspace(scope.projectId, payload);
+      assertCurrent();
       saved = await client.flyWorkspace(scope.projectId);
+      assertCurrent();
       if (saved.revision !== synced.revision || saved.sha256 !== synced.sha256 || !matches(saved)) throw new Error("The workspace changed after sync. Your local files were kept; refresh status.");
     } catch (failure) {
       // A committed sync can lose its response. Reconcile the exact file/version
       // identity with a read; never overwrite a different revision on retry.
+      assertCurrent();
       const observed = await client.flyWorkspace(scope.projectId).catch(() => null);
+      assertCurrent();
       if (!observed || !matches(observed)) throw failure;
       saved = observed;
     }

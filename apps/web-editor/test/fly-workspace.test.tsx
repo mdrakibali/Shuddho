@@ -156,6 +156,47 @@ test("Fly ignores saved metadata from an earlier owner even when editor identiti
   });
 });
 
+for (const boundary of ["catalog", "project"] as const) {
+  for (const change of ["draft", "owner"] as const) {
+    test(`Fly sync stops before further writes when the ${change} changes during the ${boundary} read`, async () => {
+      await repositoryWorkspace(async (tree, state) => {
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        let entered!: () => void;
+        const started = new Promise<void>(resolve => { entered = resolve; });
+        const method = boundary === "catalog" ? "workspaceManifest" : "project";
+        const original = state.client[method];
+        state.client[method] = async (...args: any[]) => { entered(); await held; return original(...args); };
+        const uploads: string[] = [];
+        const links: string[] = [];
+        const upload = state.client.upload;
+        state.client.upload = async (file: File) => { uploads.push(await file.text()); return upload(file); };
+        state.client.linkProjectResource = async (...args: string[]) => { links.push(args.join(":")); };
+        let syncing!: Promise<void>;
+        await act(async () => { syncing = action(tree.root, "Sync workspace").props.onClick(); await started; });
+        try {
+          if (change === "owner") {
+            await act(async () => tree.update(<FlyWorkspace client={state.client as CoworkerClient} accountId="other-owner" />));
+          } else {
+            // An editor event can already be queued when the sync disables its control.
+            await act(async () => tree.root.findByProps({ "aria-label": "Code editor" }).props.onChange({
+              target: { value: "def answer():\n    return 9001\n" },
+            }));
+          }
+          await act(async () => { release(); await syncing; });
+          assert.equal(uploads.length, boundary === "catalog" ? 0 : 1,
+            "a superseded sync cannot upload more source snapshots");
+          assert.deepEqual(links, [], "a superseded sync cannot attach obsolete files to the project");
+          assert.deepEqual(state.syncs, [], "the obsolete snapshot cannot become the saved workspace");
+          if (change === "draft") {
+            assert.equal(tree.root.findByProps({ "aria-label": "Code editor" }).props.value, "def answer():\n    return 9001\n");
+          }
+        } finally { await act(async () => { release(); await syncing; }); }
+      });
+    });
+  }
+}
+
 test("Fly renders an agent-first Codex-style workspace with explicit runtime boundaries", () => {
   const html = renderToString(<FlyWorkspace client={{} as CoworkerClient} accountId="test-account" />);
   assert.match(html, /Fly code workspace/);
