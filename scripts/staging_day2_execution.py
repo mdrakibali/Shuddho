@@ -541,12 +541,25 @@ def run_probe(
     document_id = str(upload.get("id") or "")
     if not document_id or document_id == owner_b_document_id:
         raise Day2Failure("The two owners did not receive distinct private document IDs.")
+    source_version_id = upload.get("version_id")
+    try:
+        if not isinstance(source_version_id, str):
+            raise ValueError("missing version")
+        uuid.UUID(source_version_id)
+    except (ValueError, AttributeError, TypeError):
+        raise Day2Failure("Private document create did not return a valid source version identity.") from None
 
     doc_content = f"/api/v1/documents/{document_id}/content"
     owner_b_doc_content = f"/api/v1/documents/{owner_b_document_id}/content"
     checked(client.put(doc_content, headers=b, content=source), 404, "cross-owner B upload of A document")
     checked(client.put(owner_b_doc_content, headers=a, content=owner_b_source), 404, "cross-owner A upload of B document")
-    checked(client.put(doc_content, headers=a, content=source), 200, "owner A document upload")
+    uploaded = obj(
+        checked(client.put(doc_content, headers=a, content=source), 200, "owner A document upload"),
+        "owner A document upload",
+    )
+    if (uploaded.get("id") != document_id or uploaded.get("version_id") != source_version_id
+            or uploaded.get("state") != "uploaded"):
+        raise Day2Failure("Owner A document upload did not preserve the created source identity.")
     checked(client.put(owner_b_doc_content, headers=b, content=owner_b_source), 200, "owner B document upload")
 
     checked(client.get(doc_content, headers=b), 404, "cross-owner B read of A document")
@@ -584,6 +597,8 @@ def run_probe(
     deadline = time.monotonic() + timeout_seconds
     while True:
         result = obj(checked(client.get(task_route, headers=a), 200, "task read"), "task read")
+        if result.get("id") != task_id:
+            raise Day2Failure("Task readback does not match the admitted task identity.")
         if result.get("state") in TERMINAL:
             break
         if time.monotonic() >= deadline:
@@ -610,9 +625,8 @@ def run_probe(
         and item.get("sha256") == source_sha and item.get("label") == filename
         and isinstance(item.get("id"), str) and item["id"].strip()
     )]
-    if len(selected_sources) != 1:
+    if len(selected_sources) != 1 or selected_sources[0]["id"] != source_version_id:
         raise Day2Failure("Completed report lacks exact selected-document version provenance.")
-    source_version_id = selected_sources[0]["id"]
     usage = result.get("usage")
     if (
         not isinstance(usage, dict)
