@@ -3,6 +3,7 @@ import { fetchWithTimeout } from "../lib/fetchWithTimeout";
 export type TaskState = "queued" | "running" | "cancelling" | "completed" | "needs_input" | "failed" | "cancelled";
 export type CoworkerView = "drafts" | "goals" | "automations" | "browser" | "sandbox" | "transactions" | "negotiations" | "actions" | "agent" | "conversations" | "projects" | "library" | "settings";
 export type Artifact = { id: string; filename: string; content_type: string; byte_size: number; sha256: string; created_at?: string };
+export type ArtifactDetail = { artifact: Artifact; task_id: string; origin: { conversation_id: string | null; project_id: string | null } };
 
 const TEXT_ARTIFACT_TYPES = new Set(["text/plain", "text/markdown"]);
 const MAX_TEXT_ARTIFACT_BYTES = 1024 * 1024;
@@ -420,7 +421,7 @@ export type ProgressEvent = { sequence: number; state: TaskState; phase: string;
 export const terminal = (state: TaskState) => ["completed", "needs_input", "failed", "cancelled"].includes(state);
 
 export class WorkspaceError extends Error {
-  constructor(message: string, readonly status = 0) { super(message); }
+  constructor(message: string, readonly status = 0, readonly code?: string) { super(message); }
 }
 
 export function sourceLink(value?: string): string | undefined {
@@ -549,7 +550,8 @@ export class CoworkerClient {
     }, timeout);
     if (!response.ok) {
       const body = await response.json().catch(() => null);
-      throw new WorkspaceError(typeof body?.error?.message === "string" ? body.error.message : "Your workspace could not be reached. Please try again.", response.status);
+      throw new WorkspaceError(typeof body?.error?.message === "string" ? body.error.message : "Your workspace could not be reached. Please try again.", response.status,
+        typeof body?.error?.code === "string" ? body.error.code : undefined);
     }
     return response;
   }
@@ -751,6 +753,9 @@ export class CoworkerClient {
   }
   conversations(signal?: AbortSignal) {
     return this.json<{ items: ConversationRecord[] }>("/api/v1/conversations", { signal });
+  }
+  conversation(id: string, signal?: AbortSignal) {
+    return this.json<ConversationRecord>(`/api/v1/conversations/${identifier(id)}`, { signal });
   }
   createConversation(title: string, key: string) {
     return this.json<ConversationRecord>("/api/v1/conversations", {
@@ -1237,13 +1242,24 @@ export class CoworkerClient {
     return this.json<CoworkerTask>("/api/v1/tasks", { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(input) });
   }
 
-  async upload(file: File): Promise<SourceDocument> {
+  document(id: string, signal?: AbortSignal) {
+    return this.json<SourceDocument>(`/api/v1/documents/${identifier(id)}`, { signal });
+  }
+
+  artifact(id: string, signal?: AbortSignal) {
+    return this.json<ArtifactDetail>(`/api/v1/artifacts/${identifier(id)}`, { signal });
+  }
+
+  async upload(file: File, idempotencyKey?: string): Promise<SourceDocument> {
     if (!/\.(txt|docx|pdf|csv|xlsx|pptx)$/i.test(file.name) || file.size < 1 || file.size > 8 * 1024 * 1024) {
       throw new WorkspaceError("Choose a TXT, DOCX, PDF, CSV, XLSX, or PPTX file up to 8 MB.");
     }
     const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
     const sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
-    const document = await this.json<SourceDocument>("/api/v1/documents", { method: "POST", headers: { "Content-Type": "application/json" },
+    if (idempotencyKey !== undefined && !/^[A-Za-z0-9_.:-]{8,128}$/.test(idempotencyKey)) {
+      throw new WorkspaceError("The upload request key is invalid.");
+    }
+    const document = await this.json<SourceDocument>("/api/v1/documents", { method: "POST", headers: { "Content-Type": "application/json", ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}) },
       body: JSON.stringify({ filename: file.name, byte_size: file.size, sha256 }) });
     return (await this.response(`/api/v1/documents/${identifier(document.id)}/content`, { method: "PUT", body: file }, 40000)).json();
   }

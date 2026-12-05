@@ -574,6 +574,18 @@ jobs:
           name: day4-reviewed-task-briefs
           path: /tmp/day4-reviewed-task-briefs.xml
           if-no-files-found: warn
+      - name: Qualify Writing origin and upload retry identities without skips
+        run: |
+          uv run --extra coworker pytest tests/test_writing_roundtrip.py tests/test_writing_roundtrip_postgres.py -q -rs --junitxml=/tmp/writing-roundtrip.xml
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/writing-roundtrip.xml --required-module tests.test_writing_roundtrip
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/writing-roundtrip.xml --required-module tests.test_writing_roundtrip_postgres
+      - name: Preserve Writing roundtrip evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: writing-roundtrip
+          path: /tmp/writing-roundtrip.xml
+          if-no-files-found: warn
       - name: Verify durable conversation ownership and PostgreSQL races
         run: |
           uv run --extra coworker pytest tests/test_coworker_projects.py tests/test_conversations.py tests/test_conversation_replies.py tests/test_conversation_context.py tests/test_conversation_dispatch.py tests/test_coworker_postgres.py tests/test_coworker.py::test_simple_question_does_not_create_agent_run -q -rs --junitxml=/tmp/conversations.xml
@@ -762,6 +774,8 @@ jobs:
         run: npx playwright install --with-deps chromium --only-shell
       - name: Qualify Coworker mobile navigation after delayed authentication
         run: node --test apps/web-editor/test/coworker-navigation-browser.test.mjs
+      - name: Qualify Writing round trips through the public application routes
+        run: node --test apps/web-editor/test/writing-roundtrip-browser.test.mjs
       - name: Qualify real Chromium browser-worker network boundary without skips
         run: node --test scripts/browser_worker_chromium.test.mjs
       - uses: actions/setup-python@v5
