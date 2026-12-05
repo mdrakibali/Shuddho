@@ -247,4 +247,3 @@ objects, and the November API deployment without a persistent worker.
 Natural schedule and live provider qualification remain `BLOCKED_OPERATOR`.
 Fresh published-head CI and an independent maintainer's approval remain
 separate gates before merge.
-

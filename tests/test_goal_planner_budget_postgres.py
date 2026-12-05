@@ -373,4 +373,3 @@ def test_goal_budget_edit_overlap_does_not_deadlock_owner_goal_locks(fixture, op
         allow_edit.set()
         event.remove(engine, "before_cursor_execute", before)
         event.remove(engine, "after_cursor_execute", after)
-
