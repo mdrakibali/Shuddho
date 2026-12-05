@@ -18,6 +18,10 @@ network netlink raw,
 /newroot/** rw,
 /proc/{self,thread-self,[0-9]*}/{uid_map,gid_map,setgroups} rw,
 /oldroot/proc/{self,thread-self,[0-9]*}/{uid_map,gid_map,setgroups} rw,
+# Bubblewrap reads the unmapped ID pair before building its user namespace.
+# These are read-only setup inputs, not payload proc/sys authority.
+/proc/sys/kernel/overflow{uid,gid} r,
+/proc/filesystems r,
 
 # Source: containers/bubblewrap v0.8.0 bubblewrap.c and bind-mount.c. Exact mount
 # types/paths/options intentionally fail closed on a different host sequence.
