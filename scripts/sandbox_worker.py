@@ -29,8 +29,8 @@ POLL_SECONDS = 1.0
 CONTROL_SECONDS = 1.0
 WORKER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
-# Bubblewrap needs a bounded setup fork before the payload exists. The immutable
-# launcher lowers the hard limit inside the namespace before loading user code.
+# The immutable launcher lowers both process limits inside the namespace before
+# loading user code. Trusted namespace setup retains the inherited host limit.
 ISOLATED_PYTHON_LAUNCHER = """import resource
 import runpy
 import sys
@@ -239,7 +239,14 @@ def build_bwrap_command(
         if not launcher.is_file():
             raise WorkerError("sandbox_source_missing")
         command.extend(["--ro-bind", str(launcher), "/work/launcher.py"])
+    # Bubblewrap creates writable root and device tmpfs mounts by default.
+    # Freeze them after constructing all paths; the separate /tmp bind stays
+    # writable and monitored, while ordinary /dev/null device I/O still works.
     command.extend([
+        "--remount-ro",
+        "/dev",
+        "--remount-ro",
+        "/",
         "--",
         "/usr/bin/python3.11",
         "-I",
@@ -373,8 +380,12 @@ def resource_limiter(policy: dict, *, allow_child_processes: bool = False, names
         resource.setrlimit(resource.RLIMIT_AS, (memory_bytes, memory_bytes))
         resource.setrlimit(resource.RLIMIT_FSIZE, (file_bytes, file_bytes))
         resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
-        if hasattr(resource, "RLIMIT_NPROC"):
-            process_limit = 8 if allow_child_processes or namespace_setup else 1
+        # Before the new user namespace, NPROC also counts unrelated processes
+        # sharing the host UID (for example a database in another container).
+        # Keep the inherited limit for trusted bubblewrap setup; the read-only
+        # launcher lowers hard and soft NPROC to one before loading user code.
+        if hasattr(resource, "RLIMIT_NPROC") and not namespace_setup:
+            process_limit = 8 if allow_child_processes else 1
             resource.setrlimit(resource.RLIMIT_NPROC, (process_limit, process_limit))
         if hasattr(resource, "RLIMIT_CORE"):
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
