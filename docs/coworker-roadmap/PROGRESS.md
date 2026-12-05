@@ -1,3 +1,17 @@
+## 6 December 2026 — WP03 Task F final-main synchronization (Asia/Dhaka)
+
+PR #1027 branch `fix/wp03-golden-schema-boundary` now includes current main `6eed8b6206e48e69e6acb2df120baa18dea9e9c2` after former head `d497ddfeb68ca3503baf86f792cff54741aac551`. The merge preserved the Days 3–6 source Alembic-head check and the newer Day 7 stored-schedule-revision changes. No conflict or new runtime behavior was introduced. The local merged tree passed 953 Days 3–6, migration-alignment, scheduled-profile and two-day-gate tests with zero skips; all four required-module JUnit gates passed. Exact new-head GitHub CI and independent maintainer approval remain required; see the PR for the immutable commit and checks.
+
+A fresh Package 02 read-only inventory still shows staging PostgreSQL 17.11 at `0070`, zero users and workers, and an empty private bucket. The API remains on its 14 November source. Hosted golden-workflow evidence remains `BLOCKED_OPERATOR`; this branch synchronization does not integrate the PR into main or establish deployment, migration, provider execution or a freeze.
+
+## 5 December 2026 — WP03 Task F golden workflow schema verification (Asia/Dhaka)
+
+Base `8a03eeab5ec5e47a41fd0232de26813d52d30d22`, branch `fix/wp03-golden-schema-boundary`. The Days 3–6 verifier previously accepted a frozen database revision whenever the supplied receipts agreed, even if they all named staging's `0070` or a revision absent from source. It now reuses the checked-in Alembic graph to require the unique head of the reviewed source checkout. An unavailable or ambiguous graph and a stale or unknown revision stop the verifier before it writes a result.
+
+RED reproduced six failures, including a CLI invocation that wrote a consistent result for 0070. GREEN passed 599 receipt and migration alignment tests with zero skips. The operator runbook now requires validating from the frozen source checkout. GitHub CI and independent review are recorded in the PR.
+
+Read-only staging inventory confirmed PostgreSQL 17.11, Alembic 0070, a private bucket and zero Auth users or persistent workers. Hosted Day 3/6 execution remains `BLOCKED_OPERATOR` pending the approved aligned deployment, two synthetic owners, protected credentials and the authorized worker. The local result is a receipt consistency check.
+
 ## 5 December 2026 — WP03 Task D private owner receipts (Asia/Dhaka)
 
 Base `8a03eeab5ec5e47a41fd0232de26813d52d30d22`, branch `fix/wp03-private-owner-receipts`. The staging API exercise could pass without comparing the private document download to the upload or checking the artifact catalog, authenticated bytes and signed bytes against the task's persisted metadata. It now requires both workspace identities, exact document bytes and owner-scoped catalogs. In artifact mode it reuses the Day 2 verification helpers for the approved Supabase storage host, size, SHA-256 and foreign download denial, and verifies expiry of the same signed URL.
