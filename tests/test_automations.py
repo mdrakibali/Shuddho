@@ -379,6 +379,17 @@ def test_automation_edit_and_history_are_revisioned_and_owner_scoped(
     )
     assert result["state"] == "accepted"
 
+    later_edit = client.patch(
+        f'/api/v1/automations/{automation["id"]}',
+        headers=alice,
+        json={
+            "expected_revision": value["revision"],
+            "schedule": {"kind": "daily", "hour": 10, "minute": 15, "weekdays": []},
+        },
+    )
+    assert later_edit.status_code == 200
+    assert later_edit.json()["revision"] == 3
+
     history = client.get(
         f'/api/v1/automations/{automation["id"]}/history',
         headers=alice,
@@ -387,6 +398,7 @@ def test_automation_edit_and_history_are_revisioned_and_owner_scoped(
     items = history.json()["history"]
     assert len(items) == 1
     assert items[0]["occurrence_id"] == result["occurrence_id"]
+    assert items[0]["automation_revision"] == 2
     assert items[0]["run_id"] == result["run_id"]
     assert items[0]["trigger_type"] == "schedule"
     assert items[0]["trigger_event_id"] is None

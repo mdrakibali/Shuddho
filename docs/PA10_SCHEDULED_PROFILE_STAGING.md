@@ -40,7 +40,7 @@ export SHUDDHO_STAGING_RUNTIME_MANIFEST_SHA256
 Use that same approved digest for both days, the pause, and the post-pause
 observation. Each command reads the live v3 manifest and checks the complete API
 and healthy worker identity against the approved digest. The daily receipts use
-schema v3 and record the source SHA, build digest, schema revision, model,
+schema v4 and record the source SHA, build digest, schema revision, model,
 task queue, and runtime and worker inventory hashes. If the candidate or digest
 changes, obtain fresh approval and start again with a new baseline. Older daily
 receipts require fresh collection on the approved candidate.
@@ -88,8 +88,12 @@ have an explicit future `expires_at`, and the API must report
 and no schedule error before the probe proceeds. The `goal_id`,
 `goal_revision`, `project_id`, `authorized_document_ids`, expiry, and applied
 schedule revision are captured in the evidence and checked against the Agent
-run's actual `document_ids` on both days. The pause gate then requires the
-Temporal worker to apply the new paused revision with
+run's actual `document_ids` on both days. Each daily receipt also records
+`occurrence_automation_revision` from owner-scoped history and requires it to
+match the applied revision. Both daily receipts and both pause records carry
+the scheduler's `temporal_schedule_id`. Match that ID and revision to the
+independent Temporal histories when verifying both calendar firings. The pause
+gate then requires the Temporal worker to apply the new paused revision with
 `schedule_applied_enabled == false`; the approved expiry must remain after the
 Day 8 pause. Any change of goal revision,
 approved read scope, or run document set fails closed; uploading a new version

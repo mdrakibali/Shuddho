@@ -1,3 +1,9 @@
+## 6 December 2026 — WP03 Task F final-main synchronization (Asia/Dhaka)
+
+PR #1027 branch `fix/wp03-golden-schema-boundary` now includes current main `6eed8b6206e48e69e6acb2df120baa18dea9e9c2` after former head `d497ddfeb68ca3503baf86f792cff54741aac551`. The merge preserved the Days 3–6 source Alembic-head check and the newer Day 7 stored-schedule-revision changes. No conflict or new runtime behavior was introduced. The local merged tree passed 953 Days 3–6, migration-alignment, scheduled-profile and two-day-gate tests with zero skips; all four required-module JUnit gates passed. Exact new-head GitHub CI and independent maintainer approval remain required; see the PR for the immutable commit and checks.
+
+A fresh Package 02 read-only inventory still shows staging PostgreSQL 17.11 at `0070`, zero users and workers, and an empty private bucket. The API remains on its 14 November source. Hosted golden-workflow evidence remains `BLOCKED_OPERATOR`; this branch synchronization does not integrate the PR into main or establish deployment, migration, provider execution or a freeze.
+
 ## 5 December 2026 — WP03 Task F golden workflow schema verification (Asia/Dhaka)
 
 Base `8a03eeab5ec5e47a41fd0232de26813d52d30d22`, branch `fix/wp03-golden-schema-boundary`. The Days 3–6 verifier previously accepted a frozen database revision whenever the supplied receipts agreed, even if they all named staging's `0070` or a revision absent from source. It now reuses the checked-in Alembic graph to require the unique head of the reviewed source checkout. An unavailable or ambiguous graph and a stale or unknown revision stop the verifier before it writes a result.
@@ -21,6 +27,14 @@ Base `08eab0fd155a641cfc57034a6f010b32685ae314`; branch `fix/wp03-day7-frozen-ru
 Local RED reproduced 16 cases (exit 1). The adjacent scheduled-profile, two-day, release-freeze and restored-API suites passed 508 tests with zero skips. PostgreSQL 17.11 and 18.7 each passed 21 mandatory disposable migration tests through 0073 with zero skips. See the PR for exact-head checks and independent review status.
 
 Fresh read-only staging inventory shows PostgreSQL 17.11, Alembic 0070, an empty private bucket and zero application accounts, Auth users, runs or workers. Hosted backup/restore, candidate deployment and credential parity, two-owner artifact proof, natural Temporal occurrences and the live golden workflow remain `BLOCKED_OPERATOR`. The next operator inputs are a dated staging decision, the isolated restore destination, the protected runtime credentials, the approved Day 7 v3 digest, and the two authorized synthetic owners. No live DDL, provisioning, deployment, model calls, telemetry or production activation occurred.
+
+## 5 December 2026 — WP03 Task E daily briefing schedule identity (Asia/Dhaka)
+
+Base `dffb627d1e34a78162d6d2ef993a55a0dbc87a10`, branch `fix/wp03-day7-occurrence-revision`. The owner-scoped history API now returns the revision stored on each occurrence. Daily briefing receipts use schema v4 and require that revision to match the applied schedule revision. The Day 7 and Day 8 receipts, applied pause, post-pause observation and final report share the scheduler's canonical Temporal schedule ID. The Day 8 collector checks the prior receipt's schema, schedule and stored occurrence revision before re-reading its immutable run pins. Recapture older daily receipts before qualifying the pair.
+
+Local RED reproduced 23 failures. The combined scheduled-profile, two-day gate, automation history, release-freeze and restored-API suite passed 614 tests with zero skips. The lightweight CI environment passed both receipt modules (354 tests, zero skips), including the guard that rejects a revision or schedule mismatch before the pause request. See the PR for the published head and hosted checks.
+
+Hosted Task E remains `BLOCKED_OPERATOR` pending a schema-aligned candidate and persistent worker, protected staging credentials, two authorized synthetic owners, and owner approval to capture two consecutive natural Temporal firings and the following paused opportunity. Match the recorded schedule identity to the authenticated Temporal audit histories for each natural firing.
 
 ## 5 December 2026 — WP03 Day 2 operator command verification (Asia/Dhaka)
 

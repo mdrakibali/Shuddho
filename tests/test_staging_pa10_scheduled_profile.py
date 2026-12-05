@@ -360,7 +360,7 @@ def test_verify_rejects_unapproved_daily_run_pins_before_writing_evidence(monkey
         },
         "daily_scope": {"goal_id": "goal-1", "goal_revision": 1, "project_id": "project-1",
                         "authorized_document_ids": ["doc-1"]},
-        "history": [{"occurrence_id": "occ-1", "trigger_type": "schedule",
+        "history": [{"occurrence_id": "occ-1", "trigger_type": "schedule", "automation_revision": 1,
                      "occurrence_state": "accepted", "run_state": "completed",
                      "run_id": "run-1", "due_at": "2026-11-12T02:00:00Z"}],
         "notifications": [
@@ -497,15 +497,22 @@ def test_scheduled_profile_private_writer_failed_replace_keeps_original(
     assert sorted(path.name for path in tmp_path.iterdir()) == ["schedule-state.json"]
 
 
-@pytest.mark.parametrize(("case", "should_pass"), [
-    ("new_unmatched_same_automation", False),
-    ("new_notice_other_automation", True),
-    ("old_notice_in_prepared_baseline", True),
+@pytest.mark.parametrize(("case", "error"), [
+    ("new_unmatched_same_automation", "unexpected new notification"),
+    ("new_notice_other_automation", None),
+    ("old_notice_in_prepared_baseline", None),
+    ("missing_occurrence_revision", "occurrence revision"),
+    ("different_occurrence_revision", "occurrence revision"),
+    ("boolean_occurrence_revision", "occurrence revision"),
+    ("float_occurrence_revision", "occurrence revision"),
+    ("second_day", None),
+    ("legacy_prior_schema", "Prior daily briefing evidence"),
+    ("prior_different_schedule", "Prior daily briefing evidence"),
+    ("prior_different_revision", "Prior daily briefing evidence"),
 ])
-def test_daily_verify_counts_all_new_notices_for_selected_automation(
-    monkeypatch, tmp_path, case, should_pass,
+def test_daily_verify_binds_schedule_history_and_counts_scoped_notices(
+    monkeypatch, tmp_path, case, error,
 ):
-    """An orphan/duplicate owner notice must not disappear behind occurrence filtering."""
     from argparse import Namespace
     import json
 
@@ -560,6 +567,7 @@ def test_daily_verify_counts_all_new_notices_for_selected_automation(
         },
         "history": [{
             "occurrence_id": "occ-1", "trigger_type": "schedule",
+            "automation_revision": 1,
             "occurrence_state": "accepted", "run_state": "completed",
             "run_id": "run-1", "due_at": "2026-11-12T02:00:00+00:00",
         }],
@@ -569,6 +577,43 @@ def test_daily_verify_counts_all_new_notices_for_selected_automation(
             existing if case == "old_notice_in_prepared_baseline" else extra,
         ],
     }
+    revisions = {
+        "missing_occurrence_revision": None,
+        "different_occurrence_revision": 2,
+        "boolean_occurrence_revision": True,
+        "float_occurrence_revision": 1.0,
+    }
+    if case in revisions:
+        current["notifications"].pop()
+        if revisions[case] is None:
+            del current["history"][0]["automation_revision"]
+        else:
+            current["history"][0]["automation_revision"] = revisions[case]
+    prior_path = source_edit_path = None
+    prior_changes = {
+        "second_day": {},
+        "legacy_prior_schema": {"schema_version": 3},
+        "prior_different_schedule": {"temporal_schedule_id": "shuddho-automation-other"},
+        "prior_different_revision": {"occurrence_automation_revision": 2},
+    }
+    if case in prior_changes:
+        current["notifications"].pop()
+        prior = {
+            **current["daily_scope"],
+            "schema_version": 4, "evidence_kind": "pa10_scheduled_profile",
+            "status": "passed", "scenario": "daily_coworker", "release": release,
+            "owner_id": "owner-1", "automation_id": "automation-1",
+            "temporal_schedule_id": "shuddho-automation-automation-1",
+            "occurrence_automation_revision": 1,
+            "run_id": "prior-run", "input_version_ids": ["v1"],
+            **prior_changes[case],
+        }
+        prior_path = tmp_path / "day7.json"
+        prior_path.write_text(json.dumps(prior), encoding="utf-8")
+        source_edit_path = tmp_path / "source-edit.json"
+        source_edit_path.write_text(json.dumps({
+            "document_id": "doc-1", "previous_version_id": "v1", "new_version_id": "v2",
+        }), encoding="utf-8")
 
     class Client:
         def __enter__(self):
@@ -578,10 +623,16 @@ def test_daily_verify_counts_all_new_notices_for_selected_automation(
             return False
 
         def get(self, path, **_kwargs):
+            if path == "/api/v1/agent-runs/prior-run":
+                assert case == "second_day"
+                return _ScopeResponse({
+                    "id": "prior-run", "state": "completed",
+                    "document_ids": ["doc-1"], "input_version_ids": ["v1"],
+                })
             assert path == "/api/v1/agent-runs/run-1"
             return _ScopeResponse({
                 "id": "run-1", "state": "completed",
-                "document_ids": ["doc-1"], "input_version_ids": ["v1"],
+                "document_ids": ["doc-1"], "input_version_ids": ["v2" if prior_path else "v1"],
             })
 
     monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_SCHEDULED_PROFILES", "true")
@@ -597,18 +648,25 @@ def test_daily_verify_counts_all_new_notices_for_selected_automation(
     args = Namespace(
         state=state_path, rollout=tmp_path / "rollout.json",
         provider_policy_plan=tmp_path / "provider.json",
-        output=tmp_path / "verified.json", prior_evidence=None,
+        output=tmp_path / "verified.json", prior_evidence=prior_path,
+        source_edit_receipt=source_edit_path,
         operator_case_reference="CASE-7", timeout=1, poll_interval=1,
     )
-    if should_pass:
+    if error is None:
         report = probe.verify(args)
         assert report["status"] == "passed"
+        assert report["schema_version"] == 4
         assert report["new_notification_count"] == 1
+        assert report["temporal_schedule_id"] == "shuddho-automation-automation-1"
+        assert report["occurrence_automation_revision"] == 1
+        if prior_path is not None:
+            assert report["prior_run_input_version_ids"] == ["v1"]
+            assert report["input_version_ids"] == ["v2"]
         assert args.output.exists()
     else:
         with pytest.raises(
             probe.ScheduledProfileProbeFailure,
-            match="unexpected new notification|one new notification",
+            match=error,
         ):
             probe.verify(args)
         assert not args.output.exists()
@@ -706,6 +764,7 @@ def test_day7_verify_invokes_prepared_profile_readback_gate(monkeypatch, tmp_pat
         },
         "history": [{
             "occurrence_id": "occ-1", "trigger_type": "schedule",
+            "automation_revision": 1,
             "occurrence_state": "accepted", "run_state": "completed",
             "run_id": "run-1", "due_at": "2026-11-12T02:00:00+00:00",
         }],
