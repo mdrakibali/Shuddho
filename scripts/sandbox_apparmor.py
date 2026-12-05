@@ -26,6 +26,7 @@ SOURCE_FILES = PROFILES + ("shuddho-sandbox-runtime.inc", "shuddho-sandbox-setup
 APPARMOR_ROOT = Path("/sys/kernel/security/apparmor")
 APPARMOR_PARAMETERS = Path("/sys/module/apparmor/parameters")
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+RAW_POLICY_PREFIX = b"\x04\x08\x00version\x00"
 
 
 class PolicyError(RuntimeError):
@@ -69,11 +70,18 @@ def compile_profiles(directory: Path, output: Path, *, parser: str = "apparmor_p
         "--abort-on-error", "-I", str(snapshot.resolve()),
         "--warn=rule-not-enforced", "--warn=rule-downgraded",
         "--Werror=rule-not-enforced", "--Werror=rule-downgraded"]
+    # AppArmor 5 defaults to a Zstd container whose bytes differ from the
+    # decompressed policy hashed by kernel raw_sha256. Request the original
+    # kernel serialization where supported; legacy parsers already emit it.
+    help_text = _invoke([parser, "--config-file", "/dev/null", "--help"]).stdout
+    if b"--zstd-compress-level" in help_text:
+        command.append("--zstd-compress-level=0")
     for include in include_dirs or []:
         command.extend(["-I", str(include.resolve())])
     if kernel_features is not None:
         command.extend(["--kernel-features", str(kernel_features.resolve())])
-    manifest = {"version": CONTRACT, "sources": source_hashes(snapshot), "profiles": {},
+    manifest = {"version": CONTRACT, "serialization": "raw-kernel-policy",
+        "sources": source_hashes(snapshot), "profiles": {},
         "kernel": platform.release(),
         "parser": _invoke([parser, "--config-file", "/dev/null", "--version"]).stdout.decode().splitlines()[0]}
     for name in PROFILES:
@@ -82,8 +90,8 @@ def compile_profiles(directory: Path, output: Path, *, parser: str = "apparmor_p
         if names != [name]:
             raise PolicyError("sandbox_apparmor_unexpected_profile_names")
         raw = _invoke(command + ["-S", str(source)]).stdout
-        if not raw:
-            raise PolicyError("sandbox_apparmor_empty_binary")
+        if not raw.startswith(RAW_POLICY_PREFIX):
+            raise PolicyError("sandbox_apparmor_raw_serialization_required")
         path = output / (name + ".bin")
         path.write_bytes(raw)
         path.chmod(0o444)
@@ -150,7 +158,9 @@ def _verified_record(folder: Path, expected: dict) -> dict:
     except OSError as error:
         raise PolicyError("sandbox_apparmor_kernel_hash_unavailable") from error
     if mode != "enforce" or raw_hash != digest:
-        raise PolicyError("sandbox_apparmor_kernel_policy_mismatch")
+        detail = {"profile": folder.name, "mode": mode[:32],
+            "expected_raw_sha256": digest, "observed_raw_sha256": raw_hash[:128]}
+        raise PolicyError("sandbox_apparmor_kernel_policy_mismatch: " + json.dumps(detail, sort_keys=True))
     return {"binary_sha256": digest, "kernel_raw_sha256": raw_hash, "mode": mode}
 
 

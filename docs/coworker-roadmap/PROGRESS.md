@@ -1,3 +1,9 @@
+## 6 December 2026 — AppArmor raw policy serialization boundary (Asia/Dhaka)
+
+Draft #1049 at `3e22575b56f525992eac32ee36867a309ba90d5a` built its real image and passed **43 source cases, zero skips**, in [run 47564212592 / Coworker job 145812240792](https://github.com/rumman52/Shuddho/actions/runs/47564212592/job/145812240792). Host load/attest stopped at a kernel hash mismatch before any container launch; cleanup refused the mismatched policy. The artifact establishes AppArmor parser 5.0.2 / kernel 7.0.0-1020-azure and compressed-container output, while the kernel hashes unpacked raw policy bytes.
+
+The bounded correction detects the parser's supported compression option, requests original raw serialization, rejects a non-raw header and retains exact live kernel hash/mode comparison. Legacy parser output is preserved. New regression RED: **two failures, one pass**; full focused GREEN: **46 passed, zero skips/failures/errors**. No policy rule, capability, namespace, container cleanup or global host setting changes. See the [prototype contract](CW10_SCOPED_APPARMOR_PROTOTYPE_2026-12-06.md#first-enforced-host-attempt-serializer-correction) for artifact hashes and upstream source. Actual next-head enforced readback and image isolation remain required; no hosted qualification or activation.
+
 ## 6 December 2026 — Scoped AppArmor source/CI prototype (Asia/Dhaka)
 
 The refreshed UID child #1046 at `5c20ec32b78b399744e3d43b979f279b2bd5b53a` rebuilt successfully but reproduced the independent `docker-default (enforce)` root-mount denial in [run 47562369556 / Coworker job 145806889564](https://github.com/rumman52/Shuddho/actions/runs/47562369556/job/145806889564): one failed controlled image case in 0.71 seconds, UID/GID 10002 and private cleanup verified. Earlier finite-process identity evidence remains historical; no passing image receipt is inferred.

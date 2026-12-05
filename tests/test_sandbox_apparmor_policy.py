@@ -260,6 +260,49 @@ def test_all_three_real_profiles_compile_without_downgraded_rules(tmp_path):
         assert hashlib.sha256(raw).hexdigest() == record["binary_sha256"]
 
 
+@pytest.mark.parametrize("modern", [False, True])
+def test_compilation_uses_same_uncompressed_bytes_as_kernel_hash(monkeypatch, tmp_path, modern):
+    # Parser 5's default -S output is a container header plus Zstd frame; the
+    # kernel hashes the unpacked policy. Model that actual CI serialization
+    # difference while retaining the legacy parser's accepted option set.
+    raw_policy = b"\x04\x08\x00version\x00\x02\x05\x00\x00\x00controlled-policy"
+    compressed_container = b"\x01\x03\x00\x00\x00\x00\x00\x00\x28\xb5\x2f\xfdcompressed"
+    def parser(command):
+        if "--version" in command:
+            output = b"AppArmor parser version " + (b"5.0.2" if modern else b"3.0.8") + b"\n"
+        elif "--help" in command:
+            output = b"--zstd-compress-level" if modern else b"--stdout"
+        elif "-N" in command:
+            output = Path(command[-1]).name.encode() + b"\n"
+        else:
+            assert "-S" in command
+            if not modern:
+                assert "--zstd-compress-level=0" not in command
+            output = compressed_container if modern and "--zstd-compress-level=0" not in command else raw_policy
+        return subprocess.CompletedProcess(command, 0, stdout=output, stderr=b"")
+    monkeypatch.setattr(policy, "_invoke", parser)
+    manifest = policy.compile_profiles(POLICY_DIR, tmp_path / "compiled", parser="controlled-parser")
+    for name, record in manifest["profiles"].items():
+        assert (tmp_path / "compiled" / (name + ".bin")).read_bytes() == raw_policy
+        assert record["binary_sha256"] == hashlib.sha256(raw_policy).hexdigest()
+
+
+def test_compilation_refuses_compressed_parser_output_even_if_raw_was_requested(monkeypatch, tmp_path):
+    def parser(command):
+        if "--version" in command:
+            output = b"AppArmor parser version 5.0.2\n"
+        elif "--help" in command:
+            output = b"--zstd-compress-level"
+        elif "-N" in command:
+            output = Path(command[-1]).name.encode() + b"\n"
+        else:
+            output = b"\x01\x03\x00\x00\x00\x00\x00\x00\x28\xb5\x2f\xfdcompressed"
+        return subprocess.CompletedProcess(command, 0, stdout=output, stderr=b"")
+    monkeypatch.setattr(policy, "_invoke", parser)
+    with pytest.raises(policy.PolicyError, match="raw_serialization_required"):
+        policy.compile_profiles(POLICY_DIR, tmp_path / "compiled", parser="controlled-parser")
+
+
 def container_double(monkeypatch, tmp_path, receipt, *, lost="", remove_fails=False):
     """Real host lifecycle functions with only Docker/kernel observation faked."""
     state = tmp_path / "state"
