@@ -50,7 +50,7 @@ Independent review reproduced a stronger problem than weak assertions: a module 
 
 **The strict 03B positive-test/zero-discovery qualification requirement remains incomplete.** A future qualified profile needs a trusted outer evaluator that owns supported case enumeration, assertions and outcomes while treating isolated project execution as untrusted values. This PR does not claim to have implemented that profile. Failed reports can still inform a bounded inert repair because the diagnostics are explicitly untrusted and application requires fresh human review.
 
-Bubblewrap setup receives a finite outer process allowance. An application-owned read-only launcher lowers the hard inner process limit to one before loading project code. This permits namespace setup without allowing the test process to spawn children. The real-image fixture checks both startup and denied `fork()`.
+Trusted Bubblewrap setup retains the inherited host process limit: lowering `RLIMIT_NPROC` before the new user namespace would also count unrelated processes sharing the host UID. An application-owned read-only launcher lowers both hard and soft inner process limits to one before loading project or legacy Python code. CPU, address space, file size, descriptor and core limits still apply before setup; the real-image fixture retains its container PID limit of 64 and checks both startup and denied `fork()`.
 
 ### Repair
 
@@ -85,6 +85,22 @@ CI extends the existing mandatory Fly gate with the execution, worker and shared
 Local Docker and Podman are unavailable. The actual local bubblewrap probe fails with `bwrap: loopback: Failed to create NETLINK_ROUTE socket: Operation not permitted`. Local subprocess fixtures substitute namespace launch and therefore provide no isolation qualification. The container lane's actual result must be inspected on the exact PR head before making any container claim.
 
 Follow-up source checks passed **282 web-editor tests and the production build**, **60 shared admission/worker tests**, and **7 uncertain-commit cleanup cases**, all with zero skips. The lock tests inspect actual ORM admission boundaries and stored capacity behavior; they do not reproduce PostgreSQL lock scheduling. The inherited Session → Execution cancellation/expiry order versus Execution → Session worker order remains a separate control-plane concurrency limitation, so operated cancellation/expiry qualification is still required.
+
+### Shared host UID startup regression
+
+At diagnostic head `200ea39f668e5b720d7bdaa4720918f3cce6a7c5`, [the real-image job in run 47559916882](https://github.com/rumman52/Shuddho/actions/runs/47559916882/job/145798634478) failed before the runner with `bwrap: Creating new namespace failed: Resource temporarily unavailable`. The bounded fixture recorded UID/GID 999, `docker-default (enforce)` and verified private cleanup. The job also ran a PostgreSQL container. This is consistent with shared host-UID process accounting; the exact hosted UID process count was not captured. [Docker's official NPROC documentation](https://docs.docker.com/reference/cli/docker/container/run/#for-nproc-usage) describes this cross-container limit.
+
+A bounded local probe with 12 same-UID sibling threads reproduced the identical Bubblewrap error with the old pre-namespace `(8, 8)` limit; retaining the inherited limit let the same user/PID/IPC/UTS namespace command exit zero. This probe did not qualify network isolation. The production fix defers only the process-limit reduction until the existing immutable launcher. It changes no container privileges, network or mount policy, other resource limits, flags or mandatory checks.
+
+The strengthened real-process regression holds 12 idle same-UID sibling processes, requires an actual trusted setup fork, and then loads both repository and legacy Python through the exact launcher. Both source paths observe `(1, 1)` immediately and cannot fork; the repository case also cannot raise its hard limit. Test-first RED: **2 failed, zero skips**. GREEN: **2 passed, zero skips**. The compatibility run of `tests/test_fly_repository_worker.py`, `tests/test_sandbox_worker_lifecycle.py` and `tests/test_sandbox_control_plane.py` passed **140 tests, zero skips**. All controlled siblings and private files were reaped. These checks qualify source behavior and process supervision; Docker is unavailable locally and the full network namespace probe remains denied by the local host. Full isolated-image qualification still requires fresh CI on the final published head.
+
+### Read-only root and device mounts review follow-up
+
+Review of diagnostic commit `d5c1cd290a7b2bb302c6e994414e7f4c736dc9ea` reproduced that Bubblewrap's default root and device tmpfs mounts allowed regular files at `/`, `/work`, `/usr`, `/dev` and `/dev/shm`. These writes bypassed the worker's monitored scratch directory, and the new mandatory root/work assertions would fail after namespace startup was corrected. The reproduction used real filesystem namespaces and inert shell builtins; it omitted the locally blocked network namespace and does not qualify network or full container isolation.
+
+The bounded correction starts from integrated parent `45352ce771bb945e64580736fe325cc6ae5d63a4` on branch `fix/review-fly-readonly-root-20261206`. After creating all paths and binding source, launcher, repository and scratch, the worker remounts `/dev` and `/` read-only. The separate `/tmp` bind remains writable and monitored; ordinary device writes such as `/dev/null` remain functional. No namespace flag, capability, process/resource limit, worker protocol or feature flag changes. The mandatory real image test checks all five denied regular-file paths and both intended write paths.
+
+The original filesystem probe reproduced all five unintended writes. With the correction, both legacy and repository command layouts reject all five while preserving `/tmp` and `/dev/null`. The actual embedded container program compiles. Worker, lifecycle and control-plane regressions passed **140 tests, zero skips, in 39.77 seconds**; all three required-module JUnit gates, syntax and diff checks passed. These checks overlap prior startup coverage. Exact-head hosted image CI remains required.
 
 ### Controlled local journey receipt
 

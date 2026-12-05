@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import json
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from urllib.parse import quote
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -19,7 +19,7 @@ from .interactive_artifacts import (
     verify_preview_token,
 )
 from .models import (
-    Account, AgentCodeProposal, AgentCodeReview, AgentRun, Artifact, AuditEvent,
+    Account, AgentCodeProposal, AgentCodeReview, AgentRun, Artifact, AuditEvent, DocumentVersion,
     FlyPatchProposal, FlyWorkspaceManifest, Project, SandboxExecution, SandboxSession, Workspace, utcnow,
 )
 from .repository import aware, iso, not_found
@@ -599,7 +599,7 @@ class SandboxRepository:
                 .limit(max(1, min(limit, 10)))
                 .with_for_update(skip_locked=True)
             ).all()
-            prepared_claims: list[tuple[SandboxExecution, SandboxSession, dict]] = []
+            prepared_claims: list[tuple[SandboxExecution, SandboxSession, dict, datetime | None]] = []
             for execution in rows:
                 session = db.get(SandboxSession, execution.session_id)
                 if session is None:
@@ -664,6 +664,7 @@ class SandboxRepository:
                 else:
                     source = spec.get("source")
                 fly_metadata_valid = True
+                source_expires_at = None
                 if execution.kind == "repository_test":
                     rejection = self._repository_claim_denial(db, execution)
                     if rejection is not None:
@@ -698,6 +699,19 @@ class SandboxRepository:
                         and spec.get("fly_patch_proposal_id") == execution.fly_patch_proposal_id
                         and isinstance(spec.get("fly_test_runners"), list)
                     )
+                    if fly_metadata_valid:
+                        # Full verification already locked these exact source
+                        # versions. Retain their earliest deadline for the final
+                        # batch grant without reading private objects again.
+                        version_ids = {item["version_id"] for item in current_manifest.files}
+                        version_count, source_expires_at = db.execute(select(
+                            func.count(DocumentVersion.id), func.min(DocumentVersion.expires_at),
+                        ).where(
+                            DocumentVersion.owner_id == execution.owner_id,
+                            DocumentVersion.id.in_(version_ids),
+                            DocumentVersion.state == "uploaded",
+                        )).one()
+                        fly_metadata_valid = version_count == len(version_ids) and source_expires_at is not None
                 try:
                     encoded = source.encode("utf-8") if isinstance(source, str) else None
                 except UnicodeError:
@@ -755,17 +769,39 @@ class SandboxRepository:
                     "attempt": execution.attempts,
                     "expires_at": iso(session.expires_at),
                     "policy": dict(session.execution_policy or {}),
-                }))
+                }, source_expires_at))
             # A batch may spend time verifying later files after an earlier
             # candidate was read. Grant repository authority only after all
             # potentially blocking source checks, using the final timestamp.
             now = utcnow()
             claimed: list[dict] = []
-            for execution, session, payload in prepared_claims:
+            for execution, session, payload, source_expires_at in prepared_claims:
+                # A later candidate can close a shared session after this
+                # source was verified. Never hand out its earlier claim, and
+                # retain cleanup owed by any previously dispatched sibling.
+                if session.state in TERMINAL_SANDBOX_STATES or session.cancel_requested:
+                    execution.state = "failed"
+                    execution.error_code = "sandbox_session_closed"
+                    execution.request_spec = {"source_scrubbed": True}
+                    execution.finished_at = now
+                    execution.lease_until = None
+                    execution.claimed_by = None
+                    session.cleanup_state = (
+                        "required" if session.cleanup_state == "required" or execution.attempts > 1
+                        else "not_required"
+                    )
+                    session.updated_at = now
+                    continue
                 if execution.kind == "repository_test":
                     if aware(session.expires_at) <= now:
                         self._reject_repository_execution(
                             db, execution, session, now, "session_expired",
+                            cleanup_required=execution.attempts > 1,
+                        )
+                        continue
+                    if source_expires_at is None or aware(source_expires_at) <= now:
+                        self._reject_repository_execution(
+                            db, execution, session, now, "fly_workspace_source_expired",
                             cleanup_required=execution.attempts > 1,
                         )
                         continue
