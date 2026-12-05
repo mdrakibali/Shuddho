@@ -70,7 +70,7 @@ Place a JSON object at `/secure/day2/founder-c-authorization.json` with file mod
 After authorization, original archive and both isolated restores **actually exist**, and the task and active worker restart have been observed:
 
 ```bash
-uv run --extra coworker python scripts/staging_day2_acceptance.py \
+uv run --extra coworker python -m scripts.staging_day2_acceptance \
   --freeze /secure/day2/release-frozen.json \
   --execution /secure/day2/document-execution.json \
   --recovery /secure/day2/temporal-recovery.json \
