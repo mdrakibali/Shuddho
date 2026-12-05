@@ -200,6 +200,7 @@ jobs:
     env:
       SHUDDHO_TEST_POSTGRES_URL: postgresql+psycopg://shuddho_test:ci-only-password@localhost:5432/shuddho_coworker_test
       SHUDDHO_TEMPORAL_TESTS: "true"
+      SHUDDHO_FLY_APPARMOR_STATE: /tmp/shuddho-fly-apparmor-${{ github.run_id }}-${{ github.run_attempt }}
       # Large coworker wheels (for example botocore/temporalio) can exceed uv's
       # default 30s HTTP timeout on a slow GitHub-hosted runner. Keep the
       # dependency install fail-closed while allowing bounded network slowness.
@@ -224,6 +225,17 @@ jobs:
         run: uv sync --frozen --group dev --extra coworker
       - name: Build isolated sandbox worker image
         run: docker build -f Dockerfile.sandbox-worker -t shuddho-sandbox-worker:ci .
+      - name: Verify scoped AppArmor source contracts without skips
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          command -v apparmor_parser
+          uv run --locked --extra coworker pytest tests/test_sandbox_apparmor_policy.py -q -rs --junitxml=/tmp/fly-apparmor-source.xml
+          uv run --locked python -m scripts.mandatory_test_gate /tmp/fly-apparmor-source.xml --required-module tests.test_sandbox_apparmor_policy
+      - name: Add and attest only the reviewed sandbox AppArmor profiles
+        id: sandbox-apparmor-load
+        run: >-
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 scripts/sandbox_apparmor.py
+          load --state-dir "$SHUDDHO_FLY_APPARMOR_STATE" > /tmp/fly-apparmor-load.json
       - name: Qualify isolated Fly Python repository runner without skips
         env:
           SHUDDHO_FLY_WORKER_IMAGE: shuddho-sandbox-worker:ci
@@ -232,6 +244,21 @@ jobs:
         run: |
           uv run --locked --extra coworker pytest tests/test_fly_repository_container.py -q -rs --junitxml=/tmp/fly-repository-container.xml
           uv run --locked python -m scripts.mandatory_test_gate /tmp/fly-repository-container.xml --required-module tests.test_fly_repository_container
+      - name: Read back actual enforced sandbox policy after image execution
+        if: always() && steps.sandbox-apparmor-load.outcome == 'success'
+        run: >-
+          sudo python3 scripts/sandbox_apparmor.py readback
+          --state-dir "$SHUDDHO_FLY_APPARMOR_STATE" > /tmp/fly-apparmor-after.json
+      - name: Verify container destruction and remove only this run's exact sandbox policies
+        if: always()
+        run: |
+          if sudo test -f "$SHUDDHO_FLY_APPARMOR_STATE/state.json"; then
+            sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 scripts/sandbox_apparmor.py unload --state-dir "$SHUDDHO_FLY_APPARMOR_STATE" > /tmp/fly-apparmor-cleanup.json
+          fi
+      - name: Keep only scoped AppArmor denial diagnostics
+        if: failure()
+        run: |
+          sudo dmesg --ctime | python3 -c 'import sys; lines=[line for line in sys.stdin if "apparmor=" in line and "shuddho-sandbox-" in line]; print("".join(lines[-80:]), end="")' > /tmp/fly-apparmor-denials.log
       - name: Keep Fly isolated runner evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -240,6 +267,13 @@ jobs:
           path: |
             /tmp/fly-repository-container.xml
             /tmp/fly-repository-container-evidence.json
+            /tmp/fly-apparmor-source.xml
+            /tmp/fly-apparmor-load.json
+            /tmp/fly-apparmor-after.json
+            /tmp/fly-apparmor-cleanup.json
+            /tmp/fly-apparmor-denials.log
+            /tmp/shuddho-fly-apparmor-${{ github.run_id }}-${{ github.run_attempt }}/*.json
+            /tmp/shuddho-fly-apparmor-${{ github.run_id }}-${{ github.run_attempt }}/*.bin
       # The lightweight Python suite skips SQLAlchemy-dependent cohort health tests.
       # Require the actual health STOP/CONTINUE and rollout-reader regressions with
       # coworker dependencies, and fail if either module was silently skipped.

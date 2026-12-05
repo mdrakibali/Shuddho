@@ -1,0 +1,19 @@
+abi <abi/3.0>,
+# Docker must explicitly start under this profile. Loading it on top of
+# docker-default cannot remove docker-default's deny-mount rule.
+profile shuddho-sandbox-setup-v1 flags=(attach_disconnected,mediate_deleted) {
+  #include <shuddho-sandbox-runtime.inc>
+  #include <shuddho-sandbox-setup.inc>
+  /usr/bin/python3.11 rix,
+  /usr/bin/bwrap rPx -> shuddho-sandbox-setup-v1//&shuddho-sandbox-bwrap-v1,
+  /worker/ r,
+  /worker/** r,
+  /run/shuddho-sandbox/apparmor.json r,
+  /etc/{passwd,group,nsswitch.conf,hosts,resolv.conf,gai.conf} r,
+  /etc/ssl/** r,
+  /usr/share/ca-certificates/** r,
+  # Only the trusted supervisor can create IP sockets; the controlled image is
+  # still --network none. The payload profile does not permit any network.
+  network inet stream,
+  network inet6 stream,
+}

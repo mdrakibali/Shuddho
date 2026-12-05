@@ -1,0 +1,15 @@
+abi <abi/3.0>,
+profile shuddho-sandbox-payload-v1 flags=(attach_disconnected,mediate_deleted) {
+  #include <shuddho-sandbox-runtime.inc>
+  /usr/bin/python3.11 rix,
+  # Explicit independent denials survive any permission in the setup profiles.
+  deny mount,
+  deny umount,
+  deny pivot_root,
+  deny capability,
+  # No network allow rule: every socket family is denied by this component.
+  # A catch-all deny uses extended Unix mediation that ABI 3.0 cannot enforce.
+  deny /proc/** w,
+  deny /sys/** w,
+  # No change_profile/change_hat rule and no executable besides the interpreter.
+}

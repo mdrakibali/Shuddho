@@ -1,0 +1,110 @@
+# CW-10 / Package 03 — scoped AppArmor image qualification prototype
+
+## Task contract
+
+- Objective: qualify the existing private Python worker image on an AppArmor host without disabling AppArmor or granting host capabilities. Trusted namespace setup and untrusted project execution must have different, monotonic authority.
+- Base: [PR #1046](https://github.com/rumman52/Shuddho/pull/1046), exact head `5c20ec32b78b399744e3d43b979f279b2bd5b53a`, including parent #1040 `a5b7c2f85df7284aabdb88ca1c695828b5429abd` and main `ac9d7b0dcb0c16363e2ff5947bf68a04f1df5808`. Reuse these updates; do not overwrite their branches.
+- Work branch: `feat/fly-sandbox-apparmor-ci-20261206`; a separate source-only draft stacked on the identity child. Independent source review and actual final-head container qualification remain mandatory.
+- Reused interfaces: `scripts/sandbox_worker.py::execute_claim`, existing repository/legacy executor contracts, actual Docker isolation pytest, mandatory JUnit gate and default-off feature flags. No worker/API/schema/history format change.
+- New files: five policy sources in `infra/apparmor`, host helper `scripts/sandbox_apparmor.py`, fixed image entry guard and controlled image fixture, focused guard/hash/parser tests, and this contract. Existing Dockerfile, actual container pytest, CI and progress evidence are the bounded integration points.
+- Out of scope: hosted profile deployment, production activation, credentials, DDL, paid inference, provider traffic, arbitrary test-report authentication, Node/TypeScript qualification and security approval.
+
+## Actual failure, distinct from source tests
+
+The original identity candidate `c9f0fab2d697ff2215d950c2913f747f14f96ee3` built successfully in [run 47561168099 / job 145802627611](https://github.com/rumman52/Shuddho/actions/runs/47561168099/job/145802627611). UID/GID 10002 advanced beyond the earlier namespace-clone `EAGAIN` failure, then the controlled image failed at:
+
+```text
+bwrap: Failed to make / slave: Permission denied
+```
+
+Actual label: `docker-default (enforce)`. Both inert process-limit probes, at 8 and 64, reached the same mount denial. Private source/scratch cleanup was verified; **one case failed in 0.46 seconds**. This is not a passing isolation receipt.
+
+The refreshed parent/identity head `5c20ec32b78b399744e3d43b979f279b2bd5b53a` independently reproduced the same denial in [run 47562369556 / job 145806889564](https://github.com/rumman52/Shuddho/actions/runs/47562369556/job/145806889564), **one failed case in 0.71 seconds**. Its image built and UID/GID 10002 and cleanup were confirmed. General, PostgreSQL, frontend and browser jobs passed; the mandatory worker-image gate remained red.
+
+Docker's [documented AppArmor behavior](https://docs.docker.com/engine/security/apparmor/) and [default policy template](https://github.com/moby/profiles/blob/main/apparmor/template.go) explain the independent mount boundary. Adding another profile on top of `docker-default` cannot remove its denial. The prototype therefore selects an explicit, separately reviewed setup profile for this one container; it never changes `docker-default` or global host policy.
+
+## Authority transitions
+
+| Stage | Enforced profile set | Permitted authority |
+| --- | --- | --- |
+| Fixed image entry and supervisor | `shuddho-sandbox-setup-v1` | Root-owned fixed scripts; private temporary source/scratch; existing supervisor control path; bounded namespace construction rules |
+| Exact `/usr/bin/bwrap` execution | setup + `shuddho-sandbox-bwrap-v1` | Same trusted setup rules, narrowed executable set; no caller-supplied shell or interpreter command |
+| Exact inner `/usr/bin/python3.11` execution | setup + bwrap + `shuddho-sandbox-payload-v1` | Read-only runtime/source, private `/tmp` scratch, ordinary safe device I/O; no mount, pivot, unmount, capability, network or profile-change authority |
+
+The setup profile's bwrap transition is `Px -> setup//&bwrap`. The bwrap component adds `bwrap//&payload` at the interpreter execution while the setup component inherits. Every component is retained. Re-executing Python retains all three. There is no fallback transition to unconfined and no profile-change grant.
+
+The [upstream AppArmor stacking description](https://gitlab.com/apparmor/apparmor/-/wikis/AppArmorStacking/diff?version_id=a6670913fcbf1b5030ac458e58595bb2fae529fa) specifies independent per-profile transitions and intersection of permissions. Linux [v6.8 `security/apparmor/domain.c`](https://github.com/torvalds/linux/blob/v6.8/security/apparmor/domain.c) implements subset checks under no-new-privileges, including monotonic stacking. Ordinary profile replacement must not be substituted for these stack transitions.
+
+The Docker entry guard uses isolated Python startup, checks root ownership and non-writability by the worker UID of the image programs/policy sources, and dispatches only the fixed worker or fixed synthetic qualification program. Arbitrary Docker command text is rejected by this entry point. An operator able to override Docker entrypoints, images, mounts or host policy remains outside this untrusted-project boundary; CI records and reviews the exact Docker invocation.
+
+## Concrete setup permissions
+
+The allowlist is derived from upstream bubblewrap **v0.8.0** [namespace construction](https://github.com/containers/bubblewrap/blob/v0.8.0/bubblewrap.c), [bind/remount implementation](https://github.com/containers/bubblewrap/blob/v0.8.0/bind-mount.c) and [private loopback setup](https://github.com/containers/bubblewrap/blob/v0.8.0/network.c), matching the Debian worker image's reviewed implementation.
+
+The setup and bwrap components enumerate:
+
+- Root recursive-slave propagation; tmpfs at `/tmp`; recursive bind of `/tmp/newroot`; first pivot into that tmpfs with `/tmp/oldroot`.
+- Proc at `/newroot/proc`, device tmpfs at `/newroot/dev` and devpts at its `pts` directory.
+- The exact Python executable, runtime libraries, private main/launcher files and repository snapshot as read-only bind destinations; the separate private scratch as writable `/newroot/tmp`.
+- Only the existing safe device files and the proc covers selected by bubblewrap. Explicit remount flag sets retain the runtime/source/root/device read-only state and writable scratch.
+- Old-root recursive-private propagation, detachment, final pivot and old-root detachment.
+
+There is no unrestricted `mount,` grant. Unexpected paths, filesystems or mount options fail closed and require inspection of the actual denial before changing the allowlist.
+
+AppArmor capability checks allow `sys_admin`, `sys_chroot`, `setuid`, `setgid` and `net_admin` only in the trusted setup components. They do **not** add Linux host capabilities: Docker retains `--cap-drop ALL`, and bubblewrap receives only its existing capabilities inside newly created user/network namespaces. The payload component explicitly denies every capability. Local Unix/netlink setup sockets are allowed only in setup components; payload has no network allow rule. The trusted supervisor's stream sockets do not bypass the controlled Docker `--network none` setting.
+
+All existing resource controls remain: trusted setup inherits the parent's host process limit, the immutable launcher lowers hard and soft NPROC to **1** before project code, the outer image has PID cap **64**, and CPU/memory/file-size/descriptors/core/wall-time limits and process-group cleanup remain. The inherited CI `seccomp=unconfined` choice is unchanged by this prototype and is not a production seccomp qualification. No AppArmor-unconfined fallback or additional Docker capability is introduced.
+
+## Policy identity and host mutation boundaries
+
+The stdlib host helper has five operations: compile, load, readback, run and unload. Compile does not mutate kernel policy. Load/run/unload require root and an explicit GitHub-hosted disposable-runner context; the helper is not an operator deployment command.
+
+It snapshots the exact five checked-in sources, compiles each named profile as its own binary load buffer with cache disabled and unsupported/downgraded-rule warnings treated as errors, and checks that each source declares exactly its expected name. It checks kernel stacking and post-NNP-subset support. All three names must be absent before load; each is **added**, never replaced.
+
+Each added profile must be in `enforce` mode and its kernel `raw_sha256` must equal the SHA-256 of the exact binary submitted. The host must also report AppArmor enabled and global mode `enforce`; no global setting is changed. Linux's [AppArmor securityfs implementation](https://github.com/torvalds/linux/blob/v6.8/security/apparmor/apparmorfs.c) exposes profile mode/raw policy hashes; [policy unpacking](https://github.com/torvalds/linux/blob/v6.8/security/apparmor/policy_unpack.c) hashes the supplied load buffer. Its [profile mode macros](https://github.com/torvalds/linux/blob/v6.8/security/apparmor/include/policy.h) also account for global mode, so per-profile labels alone are insufficient. This is a live byte/mode identity check, not a name-only assertion.
+
+A root-owned receipt records source hashes, binary hashes, actual kernel hashes/modes, feature support, parser version, kernel identity and observation time. The image requires a read-only receipt mount, source hashes matching its own root-owned source copies, all three enforced hash records, actual setup label, no-new-privileges **1**, effective capabilities **0**, and a readback no more than five minutes old. The same live readback must run after the image test. A host root administrator remains trusted and must not mutate profiles during the run.
+
+The helper records profile-load intent before invoking the parser. If a successful kernel add loses its userspace acknowledgement, recovery reads that exact attempted name and binary hash; it does not blindly add again or claim cleanup while the policy remains. Cleanup refuses changed or unknown policy bytes and verifies that no target name remains before reporting success.
+
+Container creation is also recorded before the daemon call. The fixed command binds an immutable image ID, generated owner nonce/name and then exact container ID. A lost create response is reconciled by those bindings. A timed-out Docker client does not imply that its container stopped: `finally` cleanup removes the exact owned container and queries the daemon to verify removal. The always-run unload operation recovers this cleanup after an interrupted test and refuses to remove any profile while an owned, unknown or indeterminately retained container still uses it. No anonymous `--rm` assumption or best-effort cleanup can produce a passing receipt.
+
+## Acceptance and evidence
+
+The fixed image program retains controlled positive/failing/zero-test cases, timeout rejection, private cleanup and legacy direct Python. It extends the actual repository case to **ten** checks, including all six private namespace identities, exact enforced payload stack, NNP/capability state, denied profile removal and mount syscalls, real read-only mount flags, source/host/secret/network/process boundaries and writable monitored scratch. A separate legacy Python re-exec must retain the full stack. The arbitrary unittest report boundary remains **unverified**; these are known synthetic image fixtures, not authenticated user-authored tests.
+
+The old broad `/usr` + `/usr/bin/true` startup probes are outside this profile's deliberately smaller mount/executable allowlist and are not repeated by the new qualifier. Historical receipts remain above. The actual worker's bounded stderr, label and cleanup diagnostics remain available on failure.
+
+Local acceptance began with an expected collection failure for the absent new guard/helper. Independent review then reproduced missing daemon-side container cleanup, unrecorded successful profile adds after a lost acknowledgement, and incomplete global-mode attestation. All three have targeted regression coverage and source fixes. The independent recheck passed **43 focused cases, zero skips/failures/errors**, against unchanged reviewed source hashes. A deliberately different older feature fixture returned **42 passed / one compile failure** because a Unix socket rule would be downgraded; refusing that downgrade is expected and no fallback was added.
+
+The final combined source run passed **101 tests with zero skips/failures/errors** across the guard/hash/parser, existing worker and lifecycle modules. These counts overlap with the focused review and earlier 92-case run. The three profiles compiled using a checksum-verified Debian AppArmor 3.0.8 parser against ABI 3.0, with no kernel load. All ten embedded image cases compile. These checks do not replace the mandatory real image lane.
+
+```bash
+uv run --locked --extra coworker pytest \
+  tests/test_sandbox_apparmor_policy.py tests/test_fly_repository_worker.py \
+  tests/test_sandbox_worker_lifecycle.py -q -rs --junitxml=/tmp/fly-apparmor-source.xml
+uv run --locked python -m scripts.mandatory_test_gate /tmp/fly-apparmor-source.xml \
+  --required-module tests.test_sandbox_apparmor_policy
+```
+
+The source-only parser check requires an installed parser; it may use an explicitly supplied test parser/ABI location on a host without AppArmor. The mandatory CI module cannot skip it. Local Docker is unavailable and local namespace setup is denied; no local isolation execution is claimed.
+
+| Level | Status | Boundary |
+| --- | --- | --- |
+| Implemented | Source prototype | Policy/entry/hash/readback design and source tests exist |
+| Repository-verified | Pending exact final-head image CI | Local 101-case source result is separate from image enforcement |
+| Staging-verified | No | No hosted profile or worker change |
+| Production-qualified | No | Independent security and release/operator review still required |
+| Activated | No | Existing capability flags remain off |
+
+## Compatibility, operator inputs and rollback
+
+Hosts lacking enforced AppArmor, stacking/post-NNP-subset support, exported raw policy hashes, the reviewed parser ABI or the exact mount sequence are unsupported and fail closed. An old image invocation without a fresh read-only receipt also fails before claiming work. There is no compatibility fallback that runs project code under setup-only or unconfined policy.
+
+A future host deployment needs explicit approval of the exact profile source and compiled hashes, kernel/parser/image identities, Docker entrypoint and security options, root-owned policy custody, UID allocation/concurrency topology, supervisor control-plane network policy, an independently reviewed seccomp posture, and an operator rollback/cleanup procedure. CI approval covers only loading these names on its disposable runner. It supplies neither hosted policy authority nor production security approval.
+
+Rollback of this source prototype is a reviewed image rebuild with the corresponding prior host contract; do not restore an unqualified broad profile or enable the feature while doing so. Preserve old executor/history formats and keep Package 02's hosted qualification blockers and Package 03's default-off state.
+
+The CI lane now requires source tests and their zero-skip gate, uses the runner's existing parser, adds only these three profiles, runs the fixed real image, reads back global/profile hashes, proves container destruction and removes only matching policy bytes. Its failure artifact includes at most 80 kernel denial lines matching these profile names. It does not install global profiles, change kernel settings, or replace host policy. Successful source tests and this reviewed sequence are not a hosted security approval.
+
+Next action: publish the separate draft and inspect its exact-head disposable CI result. Preserve every failure and adjust only a demonstrated, bounded incompatibility. Do not present a drafted or compiled policy as an enforced image pass.
