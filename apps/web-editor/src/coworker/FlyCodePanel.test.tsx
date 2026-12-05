@@ -3,10 +3,11 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import React from "react";
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
-import FlyCodePanel, { flyTestState } from "./FlyCodePanel";
+import FlyCodePanel, { flyTestState, type FlyCodePanelProps } from "./FlyCodePanel";
 import type { CoworkerClient, FlyPatchProposal, FlyRepositoryTest, FlyWorkspaceManifest } from "./client";
 
 const projectId = "00000000-0000-4000-8000-000000000001";
+const sessionId = "00000000-0000-4000-8000-000000000004";
 const digest = "a".repeat(64);
 const future = "2099-01-01T00:00:00Z";
 const manifest: FlyWorkspaceManifest = { project_id: projectId, revision: 1, sha256: digest,
@@ -20,10 +21,10 @@ const proposal: FlyPatchProposal = {
     after_sha256: "e".repeat(64), diff: "--- a/src/add.py\n+++ b/src/add.py\n-return a-b\n+return a+b\n" }],
 };
 const testRun: FlyRepositoryTest = {
-  id: "00000000-0000-4000-8000-000000000003", session_id: "00000000-0000-4000-8000-000000000004",
+  id: "00000000-0000-4000-8000-000000000003",
   kind: "repository_test", sequence: 1, source_sha256: "f".repeat(64), source_bytes: 100,
   state: "failed", error_code: null, attempts: 1, created_at: "2026-01-01T00:00:00Z", started_at: null, finished_at: future,
-  fly_project_id: projectId, fly_workspace_revision: 1, fly_manifest_sha256: digest, fly_patch_proposal_id: proposal.id,
+  fly_project_id: projectId, fly_workspace_revision: 1, fly_manifest_sha256: digest, fly_patch_proposal_id: null,
   result: { exit_code: 1, stdout: "", stderr: "Assertion failed", stdout_sha256: "1".repeat(64), stderr_sha256: "2".repeat(64),
     repository_test: { version: 1, profile: "python_unittest", tests_run: 1, failures: 1, errors: 0, skipped: 0, outcome: "failed" } },
 };
@@ -49,7 +50,7 @@ function fixture() {
     },
     runFlyRepositoryTests: async (_project: string, _revision: number, key: string, _proposal?: string,
       _options?: { profile: string; case_manifest_path?: string }) => {
-      calls.tests.push(key); return { session_id: testRun.session_id, execution: { ...structuredClone(testRun), state: "prepared" as const } };
+      calls.tests.push(key); return { session_id: sessionId, execution: { ...structuredClone(testRun), state: "prepared" as const } };
     },
     cancelFlyRepositoryTest: async () => ({ ...structuredClone(testRun), state: "cancelled" as const }),
     generateFlyRepair: async (_project: string, _execution: string, key: string) => {
@@ -223,7 +224,7 @@ test("Fly lost-response test admission retries once identity and preserves cance
   }, data => { data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
     data.calls.tests.push(key);
     if (data.calls.tests.length === 1) throw new Error("response lost after admission");
-    return { session_id: testRun.session_id, execution: { ...structuredClone(testRun), state: "prepared" } };
+    return { session_id: sessionId, execution: { ...structuredClone(testRun), state: "prepared" } };
   }; });
 });
 
@@ -247,7 +248,10 @@ const caseWorkspace: FlyWorkspaceManifest = { ...manifest, files: [
     byte_size: new TextEncoder().encode(caseContent).length, origin: null, content: caseContent },
 ] };
 function stdioResult(): FlyRepositoryTest {
-  return { ...structuredClone(testRun), state: "succeeded", result: { exit_code: 0,
+  return { ...structuredClone(testRun), test_profile: "python_stdio_v1", stdio_plan: {
+    case_manifest_path: "fly-tests.json", case_manifest_sha256: "6".repeat(64), plan_sha256: "7".repeat(64),
+    case_manifest_version_id: "cases-v1", entrypoint: "main.py", case_ids: ["bangla"], declared_cases: 1,
+  }, state: "succeeded", result: { exit_code: 0,
     executor_contract: "bwrap-python311-stdio-v1", test_result_verified: true,
     test_evidence_trust: "trusted_stdio_supervisor", repository_test: {
       version: 2, profile: "python_stdio_v1", tests_run: 1, declared_cases: 1, failures: 0, errors: 0, skipped: 0, outcome: "passed",
@@ -264,9 +268,9 @@ function functionalFixture(data: ReturnType<typeof fixture>) {
     supported_test_profiles: ["python_unittest", "python_stdio_v1"] });
   data.client.flyWorkspace = async () => structuredClone(caseWorkspace);
 }
-async function selectFunctionalCases(tree: ReactTestRenderer) {
+async function selectFunctionalCases(tree: ReactTestRenderer, path = "fly-tests.json") {
   await act(async () => tree.root.findByProps({ "aria-label": "Repository test profile" }).props.onChange({ target: { value: "python_stdio_v1" } }));
-  await act(async () => tree.root.findByProps({ "aria-label": "Functional case file" }).props.onChange({ target: { value: "fly-tests.json" } }));
+  await act(async () => tree.root.findByProps({ "aria-label": "Functional case file" }).props.onChange({ target: { value: path } }));
 }
 
 test("Fly explicitly reviews functional case bytes and preserves exact profile identity on retry", async () => {
@@ -391,5 +395,359 @@ test("Fly ignores a generation response after changing the selected project", as
     await act(async () => { resolve(proposal); await pending!; });
     assert.equal(tree.root.findAllByProps({ "aria-label": "Exact patch review" }).length, 0);
     assert.ok(!text(tree).includes("Repair বাংলা arithmetic"));
+  });
+});
+
+function panelProps(data: ReturnType<typeof fixture>, changes: Partial<FlyCodePanelProps> = {}): FlyCodePanelProps {
+  return { client: data.client as unknown as CoworkerClient, projectId, localChanges: false, parentBusy: false,
+    editorManifestSha256: digest, syncWorkspace: async current => current, onWorkspaceApplied: () => undefined,
+    onWorkspaceLoaded: () => undefined, onBusyChange: () => undefined, ...changes };
+}
+
+function queuedStdio(): FlyRepositoryTest {
+  return { ...stdioResult(), state: "prepared", result: {}, attempts: 0, started_at: null, finished_at: null };
+}
+
+function extraCaseFile(data: ReturnType<typeof fixture>) {
+  functionalFixture(data);
+  data.client.flyWorkspace = async () => ({ ...structuredClone(caseWorkspace), files: [
+    ...structuredClone(caseWorkspace.files), { ...structuredClone(caseWorkspace.files[1]), path: "cases-b.json", version_id: "cases-b-v1" },
+  ] });
+}
+
+test("Fly rejects a captured test callback after selecting another profile", async () => {
+  await mounted(async (tree, data) => {
+    const stale = button(tree.root, "Run repository tests").props.onClick;
+    await selectFunctionalCases(tree);
+    await act(async () => { await stale(); });
+    assert.deepEqual(data.calls.tests, [], "old unittest callback must not submit after selecting stdio");
+  }, functionalFixture);
+});
+
+test("Fly rejects a captured functional callback after selecting another case file", async () => {
+  await mounted(async (tree, data) => {
+    await selectFunctionalCases(tree);
+    const stale = button(tree.root, "Run reviewed cases").props.onClick;
+    await selectFunctionalCases(tree, "cases-b.json");
+    await act(async () => { await stale(); });
+    assert.deepEqual(data.calls.tests, [], "old case-file callback must not admit another plan");
+  }, extraCaseFile);
+});
+
+for (const [label, changed] of [
+  ["unsaved local text", { localChanges: true }],
+  ["different editor digest", { editorManifestSha256: "9".repeat(64) }],
+  ["parent editor work", { parentBusy: true }],
+  ["another project", { projectId: "00000000-0000-4000-8000-000000000099" }],
+] as const) {
+  test(`Fly rejects a captured test callback after ${label}`, async () => {
+    await mounted(async (tree, data) => {
+      const stale = button(tree.root, "Run repository tests").props.onClick;
+      await act(async () => tree.update(<FlyCodePanel {...panelProps(data, changed)} />));
+      await act(async () => { await stale(); });
+      assert.deepEqual(data.calls.tests, []);
+    });
+  });
+}
+
+test("Fly rejects a captured callback after owner-client replacement and unmount", async () => {
+  await mounted(async (tree, data) => {
+    const stale = button(tree.root, "Run repository tests").props.onClick;
+    const other = fixture();
+    await act(async () => tree.update(<FlyCodePanel {...panelProps(other)} />));
+    await act(async () => { await stale(); });
+    assert.deepEqual(data.calls.tests, []);
+    assert.deepEqual(other.calls.tests, []);
+    const unmounted = button(tree.root, "Run repository tests").props.onClick;
+    await act(async () => tree.unmount());
+    await act(async () => { await unmounted(); });
+    assert.deepEqual(other.calls.tests, []);
+  });
+});
+
+test("Fly retains each uncertain admission key across case A to B to A", async () => {
+  await mounted(async (tree, data) => {
+    await selectFunctionalCases(tree);
+    await click(tree, "Run reviewed cases");
+    await selectFunctionalCases(tree, "cases-b.json");
+    await click(tree, "Run reviewed cases");
+    await selectFunctionalCases(tree);
+    await click(tree, "Run reviewed cases");
+    assert.equal(data.calls.tests.length, 3);
+    assert.equal(data.calls.tests[0], data.calls.tests[2]);
+    assert.notEqual(data.calls.tests[0], data.calls.tests[1]);
+  }, data => {
+    extraCaseFile(data);
+    data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+      data.calls.tests.push(key); throw new Error("response lost after server commit");
+    };
+  });
+});
+
+for (const state of ["prepared", "running", "cancelled", "expired"] as const) {
+  test(`Fly labels a ${state} stdio run from safe server metadata without a result body`, async () => {
+    await mounted(async tree => {
+      const row = tree.root.findAllByType("article").find(item => item.props.className === "rukh-fly-code-test-result");
+      assert.ok(row);
+      assert.equal(row.findByType("header").findByType("span").children.join(""), "python_stdio_v1");
+      assert.ok(!text(tree).includes('"Passed"'));
+    }, data => {
+      functionalFixture(data);
+      data.client.flyRepositoryTests = async () => ({ items: [{ ...queuedStdio(), state }] });
+    });
+  });
+}
+
+test("Fly validates a queued stdio admission before consuming its retry identity", async () => {
+  await mounted(async (tree, data) => {
+    await selectFunctionalCases(tree);
+    await click(tree, "Run reviewed cases");
+    assert.ok(text(tree).includes('"Queued"'));
+    assert.ok(text(tree).includes('"python_stdio_v1"'));
+    await click(tree, "Cancel tests");
+    await click(tree, "Run reviewed cases");
+    assert.equal(data.calls.tests.length, 2);
+    assert.notEqual(data.calls.tests[0], data.calls.tests[1], "confirmed admission permits an intentional new run");
+  }, data => {
+    functionalFixture(data);
+    data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+      data.calls.tests.push(key); return { session_id: sessionId, execution: queuedStdio() };
+    };
+    data.client.cancelFlyRepositoryTest = async () => ({ ...queuedStdio(), state: "cancelled" });
+  });
+});
+
+const admissionMutations: Array<[string, (run: FlyRepositoryTest) => void]> = [
+  ["project", run => { run.fly_project_id = "00000000-0000-4000-8000-000000000099"; }],
+  ["revision", run => { run.fly_workspace_revision += 1; }],
+  ["workspace digest", run => { run.fly_manifest_sha256 = "9".repeat(64); }],
+  ["profile", run => { run.test_profile = "python_unittest"; }],
+  ["case path", run => { run.stdio_plan!.case_manifest_path = "other.json"; }],
+  ["case digest", run => { run.stdio_plan!.case_manifest_sha256 = "9".repeat(64); }],
+  ["case version", run => { run.stdio_plan!.case_manifest_version_id = "another-version"; }],
+  ["entrypoint", run => { run.stdio_plan!.entrypoint = "other.py"; }],
+  ["case ids", run => { run.stdio_plan!.case_ids = ["other"]; }],
+  ["case count", run => { run.stdio_plan!.declared_cases = 2; }],
+];
+for (const [label, mutate] of admissionMutations) {
+  test(`Fly rejects an admission for another ${label} and retains the uncertain key`, async () => {
+    await mounted(async (tree, data) => {
+      await selectFunctionalCases(tree);
+      await click(tree, "Run reviewed cases");
+      assert.ok(text(tree).includes("The test admission does not match"));
+      assert.ok(!text(tree).includes('"Queued"'));
+      await click(tree, "Run reviewed cases");
+      assert.equal(data.calls.tests.length, 2);
+      assert.equal(data.calls.tests[0], data.calls.tests[1]);
+    }, data => {
+      functionalFixture(data);
+      data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+        data.calls.tests.push(key);
+        const execution = queuedStdio(); mutate(execution);
+        return { session_id: sessionId, execution };
+      };
+    });
+  });
+}
+
+test("Fly suppresses a delayed admission after a newer draft and retries with the same key", async () => {
+  await mounted(async (tree, data) => {
+    await selectFunctionalCases(tree);
+    let resolve!: (value: { session_id: string; execution: FlyRepositoryTest }) => void;
+    data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+      data.calls.tests.push(key); return new Promise(value => { resolve = value; });
+    };
+    let pending!: Promise<void>;
+    await act(async () => { pending = button(tree.root, "Run reviewed cases").props.onClick(); });
+    await act(async () => tree.update(<FlyCodePanel {...panelProps(data, { localChanges: true })} />));
+    await act(async () => { resolve({ session_id: sessionId, execution: queuedStdio() }); await pending; });
+    assert.ok(!text(tree).includes('"Queued"'));
+    assert.ok(!text(tree).includes("Repository tests queued"));
+    await act(async () => tree.update(<FlyCodePanel {...panelProps(data)} />));
+    data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+      data.calls.tests.push(key); return { session_id: sessionId, execution: queuedStdio() };
+    };
+    await click(tree, "Run reviewed cases");
+    assert.equal(data.calls.tests.length, 2);
+    assert.equal(data.calls.tests[0], data.calls.tests[1]);
+    assert.ok(text(tree).includes('"Queued"'));
+  }, functionalFixture);
+});
+
+test("Fly refuses a pass when the result differs from its admitted profile or case plan", () => {
+  for (const [, mutate] of admissionMutations.filter(([label]) => ["profile", "case path", "case digest", "entrypoint", "case ids", "case count"].includes(label))) {
+    const run = stdioResult(); mutate(run);
+    assert.equal(flyTestState(run), "Unavailable");
+  }
+});
+
+test("Fly does not guess a profile for explicitly unknown scrubbed history", async () => {
+  await mounted(async tree => {
+    const row = tree.root.findAllByType("article").find(item => item.props.className === "rukh-fly-code-test-result");
+    assert.ok(row);
+    assert.equal(row.findByType("header").findByType("span").children.join(""), "Unavailable profile");
+    assert.ok(!text(tree).includes('"Passed"'));
+  }, data => {
+    data.client.flyRepositoryTests = async () => ({ items: [{ ...testRun, test_profile: null, state: "cancelled", result: {} }] });
+  });
+  assert.equal(flyTestState({ ...testRun, state: "succeeded", test_profile: null, result: { exit_code: 0,
+    repository_test: { version: 1, profile: "python_unittest", tests_run: 1, failures: 0, errors: 0, skipped: 0, outcome: "passed" } } }), "Unavailable");
+});
+
+test("Fly requires safe admitted metadata for a stdio pass and queued admission", async () => {
+  for (const change of [{ test_profile: null }, { test_profile: undefined }, { stdio_plan: null }, { stdio_plan: undefined }]) {
+    assert.equal(flyTestState({ ...stdioResult(), ...change }), "Unavailable");
+  }
+  await mounted(async (tree, data) => {
+    await selectFunctionalCases(tree);
+    await click(tree, "Run reviewed cases");
+    assert.ok(text(tree).includes("The test admission does not match"));
+    assert.ok(!text(tree).includes('"Queued"'));
+    await click(tree, "Run reviewed cases");
+    assert.equal(data.calls.tests[0], data.calls.tests[1]);
+  }, data => {
+    functionalFixture(data);
+    data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+      data.calls.tests.push(key);
+      return { session_id: sessionId, execution: { ...queuedStdio(), test_profile: null, stdio_plan: null } };
+    };
+  });
+});
+
+test("Fly retires uncertain keys when the owner client changes", async () => {
+  await mounted(async (tree, data) => {
+    await click(tree, "Run repository tests");
+    const other = fixture();
+    other.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+      other.calls.tests.push(key); throw new Error("response lost after server commit");
+    };
+    await act(async () => tree.update(<FlyCodePanel {...panelProps(other)} />));
+    await click(tree, "Run repository tests");
+    assert.equal(data.calls.tests.length, 1);
+    assert.equal(other.calls.tests.length, 1);
+    assert.notEqual(data.calls.tests[0], other.calls.tests[0]);
+  }, data => { data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+    data.calls.tests.push(key); throw new Error("response lost after server commit");
+  }; });
+});
+
+test("Fly keeps separate uncertain bindings for a changed case version and restores the original key", async () => {
+  await mounted(async (tree, data) => {
+    await selectFunctionalCases(tree);
+    await click(tree, "Run reviewed cases");
+    data.client.flyWorkspace = async () => ({ ...structuredClone(caseWorkspace), files: caseWorkspace.files.map(file =>
+      file.path === "fly-tests.json" ? { ...file, version_id: "cases-v2", sha256: "8".repeat(64) } : file) });
+    await click(tree, "Refresh status");
+    await click(tree, "Run reviewed cases");
+    data.client.flyWorkspace = async () => structuredClone(caseWorkspace);
+    await click(tree, "Refresh status");
+    await click(tree, "Run reviewed cases");
+    assert.equal(data.calls.tests.length, 3);
+    assert.equal(data.calls.tests[0], data.calls.tests[2]);
+    assert.notEqual(data.calls.tests[0], data.calls.tests[1]);
+  }, data => {
+    functionalFixture(data);
+    data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+      data.calls.tests.push(key); throw new Error("response lost after server commit");
+    };
+  });
+});
+
+for (const profile of ["python_unittest", "python_stdio_v1"] as const) {
+  test(`Fly accepts the actual ${profile} admission DTO with only top-level session identity`, async () => {
+    await mounted(async (tree, data) => {
+      if (profile === "python_stdio_v1") await selectFunctionalCases(tree);
+      await click(tree, profile === "python_stdio_v1" ? "Run reviewed cases" : "Run repository tests");
+      assert.equal(data.calls.tests.length, 1);
+      assert.ok(text(tree).includes('"Queued"'));
+      assert.ok(!text(tree).includes("The test admission does not match"));
+    }, data => {
+      functionalFixture(data);
+      data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+        data.calls.tests.push(key);
+        const execution = profile === "python_stdio_v1" ? queuedStdio() : { ...testRun, state: "prepared" as const, result: {} };
+        assert.equal(Object.hasOwn(execution, "session_id"), false, "actual execution DTO has no session_id field");
+        return { session_id: sessionId, execution };
+      };
+    });
+  });
+}
+
+test("Fly refuses a missing top-level admission session and keeps the uncertain key", async () => {
+  await mounted(async (tree, data) => {
+    await selectFunctionalCases(tree);
+    await click(tree, "Run reviewed cases");
+    assert.ok(text(tree).includes("The test admission does not match"));
+    assert.ok(!text(tree).includes('"Queued"'));
+    await click(tree, "Run reviewed cases");
+    assert.equal(data.calls.tests[0], data.calls.tests[1]);
+  }, data => {
+    functionalFixture(data);
+    data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+      data.calls.tests.push(key); return { session_id: "", execution: queuedStdio() };
+    };
+  });
+});
+
+for (const profile of ["python_unittest", "python_stdio_v1"] as const) {
+  test(`Fly accepts the server-inferred applied proposal for ${profile} after a fresh history load`, async () => {
+    await mounted(async (tree, data) => {
+      if (profile === "python_stdio_v1") await selectFunctionalCases(tree);
+      await click(tree, profile === "python_stdio_v1" ? "Run reviewed cases" : "Run repository tests");
+      assert.equal(data.calls.tests.length, 1);
+      assert.ok(text(tree).includes('"Queued"'));
+      assert.ok(!text(tree).includes("The test admission does not match"));
+    }, data => {
+      functionalFixture(data);
+      data.client.flyPatchProposals = async () => [];
+      data.client.runFlyRepositoryTests = async (_project, _revision, key, requestedProposal) => {
+        assert.equal(requestedProposal, undefined, "matching applied proposal is absent from the limited UI list");
+        data.calls.tests.push(key);
+        const execution = profile === "python_stdio_v1" ? queuedStdio() : { ...testRun, state: "prepared" as const, result: {} };
+        return { session_id: sessionId, execution: { ...execution, fly_patch_proposal_id: proposal.id } };
+      };
+    });
+  });
+}
+
+test("Fly never labels reserved launcher-exit125 observations as verified functional cases", async () => {
+  const execution = stdioResult();
+  execution.state = "failed";
+  execution.result.exit_code = 1;
+  const proof = execution.result.repository_test!;
+  proof.errors = 1; proof.outcome = "failed";
+  proof.cases![0].exit_code = 125; proof.cases![0].passed = false;
+  await mounted(async tree => {
+    assert.ok(text(tree).includes('"Failed"'));
+    assert.ok(!text(tree).includes("Verified cases: "));
+    assert.ok(text(tree).includes("Reported counts: "));
+  }, data => {
+    functionalFixture(data);
+    data.client.flyRepositoryTests = async () => ({ items: [execution] });
+  });
+});
+
+test("Fly requires the exact explicitly requested applied proposal and preserves retries on mismatch", async () => {
+  await mounted(async (tree, data) => {
+    await selectFunctionalCases(tree);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await click(tree, "Run reviewed cases");
+      assert.ok(text(tree).includes("The test admission does not match"));
+      assert.ok(!text(tree).includes('"Queued"'));
+    }
+    await click(tree, "Run reviewed cases");
+    assert.equal(data.calls.tests.length, 3);
+    assert.equal(new Set(data.calls.tests).size, 1);
+    assert.ok(text(tree).includes('"Queued"'));
+  }, data => {
+    functionalFixture(data);
+    data.client.flyPatchProposals = async () => [{ ...structuredClone(proposal), state: "applied", applied_revision: 1,
+      applied_manifest_sha256: digest }];
+    data.client.runFlyRepositoryTests = async (_project, _revision, key, requestedProposal) => {
+      assert.equal(requestedProposal, proposal.id);
+      data.calls.tests.push(key);
+      return { session_id: sessionId, execution: { ...queuedStdio(), fly_patch_proposal_id: data.calls.tests.length === 3
+        ? proposal.id : data.calls.tests.length === 1 ? null : "00000000-0000-4000-8000-000000000099" } };
+    };
   });
 });

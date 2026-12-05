@@ -156,6 +156,8 @@ def validate_stdio_receipt(receipt: object, plan: dict, snapshot_sha256: str,
         _require(type(row["exit_code"]) is int and -255 <= row["exit_code"] <= 255
                  and _uint(row["elapsed_ms"]) and row["elapsed_ms"] <= 120000
                  and type(row["passed"]) is bool, "Functional observation types are invalid.")
+        _require(row["exit_code"] != LAUNCHER_SETUP_FAILURE_EXIT,
+                 "Launcher setup failure is not a functional case observation.")
         for stream in ("stdout", "stderr"):
             size, digest = row[stream + "_bytes"], row[stream + "_sha256"]
             _require(_uint(size) and _sha(digest) and (size > 0 or digest == _EMPTY_SHA),
@@ -383,9 +385,9 @@ def execute_stdio_snapshot(snapshot: dict, plan: dict, policy: dict, *, snapshot
                     raise StdioExecutionError(monitor_errors[0])
             input_path.unlink()
             check_budget()
-        control()
         check_budget()
     # Both read-only input/source and every per-case scratch have been removed.
+    control()  # Cleanup may block or overlap revocation; obtain fresh authority.
     check_budget()
     errors = sum(row["exit_code"] != 0 for row in observations)
     failures = sum(row["exit_code"] == 0 and not row["passed"] for row in observations)

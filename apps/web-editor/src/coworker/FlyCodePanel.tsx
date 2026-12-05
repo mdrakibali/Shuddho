@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { CoworkerClient, FlyCodeStatus, FlyPatchProposal, FlyRepositoryTest, FlyTestOptions, FlyWorkspaceManifest } from "./client";
+import type { CoworkerClient, FlyCodeStatus, FlyPatchProposal, FlyRepositoryTest, FlyStdioPlan, FlyTestOptions, FlyTestProfile, FlyWorkspaceManifest } from "./client";
 import "./fly-code-panel.css";
 
 export type FlyCodePanelProps = {
@@ -23,22 +23,44 @@ const uint = (value: unknown): value is number => Number.isSafeInteger(value) &&
 const caseId = (value: unknown): value is string => typeof value === "string" && Array.from(value).length >= 1 &&
   Array.from(value).length <= 64 && value.trim() === value && !/[\x00-\x1f\x7f]/.test(value);
 
+function admittedProfile(test: FlyRepositoryTest): FlyTestProfile | null {
+  if (test.test_profile !== undefined) {
+    return test.test_profile === "python_unittest" || test.test_profile === "python_stdio_v1" ? test.test_profile : null;
+  }
+  // Only old, unverified unittest DTOs can omit the server's profile identity.
+  const reported = test.result.repository_test?.profile;
+  return reported === undefined || reported === "python_unittest" ? "python_unittest" : null;
+}
+
+function validStdioPlan(plan: FlyStdioPlan | null | undefined): plan is FlyStdioPlan {
+  return Boolean(plan && typeof plan.case_manifest_path === "string" && plan.case_manifest_path &&
+    typeof plan.entrypoint === "string" && plan.entrypoint && typeof plan.case_manifest_version_id === "string" &&
+    plan.case_manifest_version_id && sha256(plan.case_manifest_sha256) && sha256(plan.plan_sha256) &&
+    uint(plan.declared_cases) && plan.declared_cases >= 1 && plan.declared_cases <= 8 &&
+    Array.isArray(plan.case_ids) && plan.case_ids.length === plan.declared_cases &&
+    plan.case_ids.every(caseId) && new Set(plan.case_ids).size === plan.declared_cases);
+}
+
 function verifiedFunctionalResult(test: FlyRepositoryTest): boolean {
   const proof = test.result.repository_test;
-  if (test.result.test_result_verified !== true || test.result.test_evidence_trust !== "trusted_stdio_supervisor" ||
+  const plan = test.stdio_plan;
+  if (test.test_profile !== "python_stdio_v1" || !validStdioPlan(plan) ||
+    test.result.test_result_verified !== true || test.result.test_evidence_trust !== "trusted_stdio_supervisor" ||
     test.result.executor_contract !== "bwrap-python311-stdio-v1" || proof?.profile !== "python_stdio_v1" || proof.version !== 2 ||
     !uint(proof.tests_run) || proof.tests_run < 1 || proof.tests_run > 8 || proof.declared_cases !== proof.tests_run ||
     proof.skipped !== 0 || !uint(proof.failures) || !uint(proof.errors) ||
     !sha256(proof.snapshot_sha256) || !sha256(test.source_sha256) || proof.snapshot_sha256 !== test.source_sha256 ||
     proof.attempt !== test.attempts || !uint(proof.attempt) || proof.attempt < 1 ||
-    !sha256(proof.case_manifest_sha256) || !sha256(proof.plan_sha256) || !proof.case_manifest_path || !proof.entrypoint ||
+    proof.case_manifest_sha256 !== plan.case_manifest_sha256 || proof.plan_sha256 !== plan.plan_sha256 ||
+    proof.case_manifest_path !== plan.case_manifest_path || proof.entrypoint !== plan.entrypoint ||
+    proof.declared_cases !== plan.declared_cases ||
     !Array.isArray(proof.cases) || proof.cases.length !== proof.tests_run ||
     !proof.cases.every(item => item !== null && typeof item === "object" && !Array.isArray(item) && caseId(item.id) &&
-      Number.isSafeInteger(item.exit_code) && typeof item.passed === "boolean" && (!item.passed || item.exit_code === 0) &&
+      Number.isSafeInteger(item.exit_code) && item.exit_code !== 125 && typeof item.passed === "boolean" && (!item.passed || item.exit_code === 0) &&
       uint(item.stdout_bytes) && uint(item.stderr_bytes) && uint(item.elapsed_ms) && sha256(item.stdout_sha256) && sha256(item.stderr_sha256) &&
       (item.stdout_bytes > 0 || item.stdout_sha256 === emptySha256) &&
       (item.stderr_bytes > 0 || item.stderr_sha256 === emptySha256)) ||
-    new Set(proof.cases.map(item => item.id)).size !== proof.tests_run) return false;
+    proof.cases.some((item, index) => item.id !== plan.case_ids[index])) return false;
   const errors = proof.cases.filter(item => item.exit_code !== 0).length;
   const failures = proof.cases.filter(item => item.exit_code === 0 && !item.passed).length;
   const passed = errors === 0 && failures === 0;
@@ -59,7 +81,8 @@ function functionalPreview(workspace: FlyWorkspaceManifest | null, path: string)
         caseId(item.id) &&
         typeof item.stdin === "string" && typeof item.expected_stdout === "string" &&
         new TextEncoder().encode(item.stdin).length <= 4096 && new TextEncoder().encode(item.expected_stdout).length <= 4096)) return null;
-    return { file, entrypoint: plan.entrypoint as string, count: plan.cases.length as number };
+    return { file, entrypoint: plan.entrypoint as string, count: plan.cases.length as number,
+      caseIds: plan.cases.map((item: { id: string }) => item.id) };
   } catch { return null; }
 }
 
@@ -71,7 +94,7 @@ export function flyTestState(test: FlyRepositoryTest): string {
   if (test.state !== "succeeded") return "Unavailable";
   if (verifiedFunctionalResult(test) && test.result.repository_test?.outcome === "passed") return "Passed";
   const proof = test.result.repository_test;
-  return test.result.exit_code === 0 && proof?.version === 1 && proof.profile === "python_unittest" &&
+  return admittedProfile(test) === "python_unittest" && test.result.exit_code === 0 && proof?.version === 1 && proof.profile === "python_unittest" &&
     Number.isSafeInteger(proof.tests_run) && proof.tests_run > 0 && Number.isSafeInteger(proof.skipped) &&
     proof.skipped >= 0 && proof.tests_run > proof.skipped && proof.failures === 0 && proof.errors === 0 && proof.outcome === "passed"
     ? "Completed — unverified" : "Unavailable";
@@ -104,10 +127,13 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
   const readSequence = useRef(0);
   const operation = useRef(false);
   const generationAttempt = useRef<{ fingerprint: string; key: string } | null>(null);
-  const testAttempt = useRef<{ fingerprint: string; key: string } | null>(null);
+  const testAttempts = useRef(new Map<string, string>());
   const repairAttempts = useRef(new Map<string, string>());
   const busyCallback = useRef(onBusyChange);
   busyCallback.current = onBusyChange;
+  const latest = useRef({ client, projectId, localChanges, editorManifestSha256, workspace, testProfile, caseManifestPath, parentBusy, status, tests });
+  latest.current = { client, projectId, localChanges, editorManifestSha256, workspace, testProfile, caseManifestPath, parentBusy, status, tests };
+  const renderScope = scope.current;
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const epoch = scope.current;
@@ -138,7 +164,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
     setStatus(null); setWorkspace(null); setProposals([]); setSelected(null); setTests([]); setReviewed(false); setReplaceLocal(false);
     setError(""); setNotice(""); setInstruction(""); setBusy(""); operation.current = false;
     setTestProfile("python_unittest"); setCaseManifestPath("");
-    generationAttempt.current = null; testAttempt.current = null; repairAttempts.current.clear();
+    generationAttempt.current = null; testAttempts.current.clear(); repairAttempts.current.clear();
     void refresh(controller.signal).catch(failure => { if (!controller.signal.aborted) setError(message(failure)); });
     return () => { scope.current += 1; readSequence.current += 1; controller.abort(); busyCallback.current(false); };
   }, [refresh]);
@@ -163,12 +189,13 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
   }, [client, projectId, pending]);
 
   async function perform(label: string, action: (current: () => boolean) => Promise<void>) {
-    if (parentBusy || operation.current) return;
+    if (parentBusy || latest.current.parentBusy || operation.current || renderScope !== scope.current ||
+      latest.current.client !== client || latest.current.projectId !== projectId) return;
     operation.current = true;
     const epoch = scope.current;
     readSequence.current += 1;
     setBusy(label); setError(""); setNotice(""); busyCallback.current(true);
-    const current = () => scope.current === epoch;
+    const current = () => scope.current === epoch && latest.current.client === client && latest.current.projectId === projectId;
     try { await action(current); }
     catch (failure) { if (current()) setError(message(failure)); }
     finally {
@@ -200,7 +227,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
   const approved = Boolean(reviewable && selected?.review?.decision === "approve" && !selected.review.revoked_at &&
     selected.review.review_sha256 === selected.review_sha256 && unexpired(selected.review.expires_at));
   const mutable = Boolean(projectId && workspace && status?.generation_enabled && !busy);
-  const sameEditorSnapshot = Boolean(workspace?.revision && editorManifestSha256 === workspace.sha256 && !localChanges);
+  const sameEditorSnapshot = Boolean(workspace?.revision && workspace.project_id === projectId && editorManifestSha256 === workspace.sha256 && !localChanges);
   const testEnabled = Boolean(status?.repository_execution_enabled && status.supported_test_profiles?.includes(testProfile));
   const casePreview = functionalPreview(workspace, caseManifestPath);
   const caseSelectionReady = testProfile === "python_unittest" || Boolean(casePreview);
@@ -232,18 +259,43 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
   }
 
   function runTests() {
-    if (!workspace || !testEnabled || !caseSelectionReady || !sameEditorSnapshot || pending) return;
+    if (!workspace || !testEnabled || !caseSelectionReady || !sameEditorSnapshot || pending || parentBusy || latest.current.parentBusy ||
+      operation.current || renderScope !== scope.current || latest.current.client !== client || latest.current.projectId !== projectId) return;
+    const sameSnapshot = () => {
+      const live = latest.current;
+      const liveFile = live.workspace?.files.find(item => item.path === caseManifestPath);
+      return !live.localChanges && live.testProfile === testProfile && live.editorManifestSha256 === workspace.sha256 &&
+        live.workspace?.project_id === projectId && live.workspace.revision === workspace.revision && live.workspace.sha256 === workspace.sha256 &&
+        (testProfile === "python_unittest" || (live.caseManifestPath === caseManifestPath && Boolean(casePreview) &&
+          liveFile?.version_id === casePreview?.file.version_id && liveFile?.sha256 === casePreview?.file.sha256));
+    };
+    if (!sameSnapshot() || latest.current.tests.some(activeTest) || !latest.current.status?.repository_execution_enabled ||
+      !latest.current.status.supported_test_profiles?.includes(testProfile)) return;
     const patch = proposals.find(item => item.state === "applied" && item.applied_revision === workspace.revision && item.applied_manifest_sha256 === workspace.sha256);
     const options: FlyTestOptions = testProfile === "python_stdio_v1"
       ? { profile: testProfile, case_manifest_path: caseManifestPath } : { profile: testProfile };
-    const fingerprint = [projectId, workspace.revision, workspace.sha256, patch?.id ?? "", options.profile, options.case_manifest_path ?? ""].join("|");
-    if (testAttempt.current?.fingerprint !== fingerprint) testAttempt.current = { fingerprint, key: "fly-test-" + crypto.randomUUID() };
-    const attempt = testAttempt.current;
+    const fingerprint = JSON.stringify([projectId, workspace.revision, workspace.sha256, patch?.id ?? null, options.profile,
+      options.case_manifest_path ?? null, testProfile === "python_stdio_v1" ? casePreview?.file.version_id : null,
+      testProfile === "python_stdio_v1" ? casePreview?.file.sha256 : null]);
+    if (!testAttempts.current.has(fingerprint)) testAttempts.current.set(fingerprint, "fly-test-" + crypto.randomUUID());
+    const key = testAttempts.current.get(fingerprint)!;
     return perform("tests", async current => {
-      const response = await client.runFlyRepositoryTests(projectId, workspace.revision, attempt.key, patch?.id, options);
-      if (!current()) return;
-      setTests(items => [response.execution, ...items.filter(item => item.id !== response.execution.id)]);
-      testAttempt.current = null;
+      if (!current() || !sameSnapshot()) return;
+      const response = await client.runFlyRepositoryTests(projectId, workspace.revision, key, patch?.id, options);
+      if (!current() || !sameSnapshot()) return;
+      const receipt = response.execution;
+      const plan = receipt.stdio_plan;
+      if (receipt.kind !== "repository_test" || receipt.fly_project_id !== projectId || receipt.fly_workspace_revision !== workspace.revision ||
+        receipt.fly_manifest_sha256 !== workspace.sha256 || (patch && receipt.fly_patch_proposal_id !== patch.id) ||
+        typeof response.session_id !== "string" || !response.session_id || admittedProfile(receipt) !== testProfile ||
+        (testProfile === "python_stdio_v1" && (!validStdioPlan(plan) || !casePreview ||
+          plan.case_manifest_path !== caseManifestPath || plan.case_manifest_sha256 !== casePreview.file.sha256 ||
+          plan.case_manifest_version_id !== casePreview.file.version_id || plan.entrypoint !== casePreview.entrypoint ||
+          plan.declared_cases !== casePreview.count || plan.case_ids.some((id, index) => id !== casePreview.caseIds[index])))) {
+        throw new Error("The test admission does not match the selected profile, case file and saved workspace. Refresh status before continuing.");
+      }
+      setTests(items => [receipt, ...items.filter(item => item.id !== receipt.id)]);
+      testAttempts.current.delete(fingerprint);
       setNotice("Repository tests queued for the exact saved workspace.");
     });
   }
@@ -346,7 +398,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
         <button type="button" disabled={!testEnabled || !caseSelectionReady || !sameEditorSnapshot || Boolean(busy) || pending} onClick={runTests}>
           {testProfile === "python_stdio_v1" ? "Run reviewed cases" : "Run repository tests"}</button>
         {tests.map(item => <article key={item.id} className="rukh-fly-code-test-result">
-          <header><strong>{flyTestState(item)}</strong><span>{item.result.repository_test?.profile ?? "python_unittest"}</span></header>
+          <header><strong>{flyTestState(item)}</strong><span>{admittedProfile(item) ?? "Unavailable profile"}</span></header>
           <p>Tested revision {item.fly_workspace_revision} · <code>{item.fly_manifest_sha256}</code></p>
           {item.result.repository_test && <p>{verifiedFunctionalResult(item) ? "Verified cases: " : "Reported counts: "}{item.result.repository_test.tests_run} tests · {item.result.repository_test.failures} failures · {item.result.repository_test.errors} errors · {item.result.repository_test.skipped} skipped</p>}
           {item.result.repository_test?.case_manifest_sha256 && <p>Case-file SHA-256 <code>{item.result.repository_test.case_manifest_sha256}</code></p>}

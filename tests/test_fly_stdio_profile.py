@@ -306,6 +306,55 @@ def test_cancellation_before_next_case_stops_suite_and_cleans_private_files(monk
     assert all(not item["source"].parent.exists() and not item["scratch"].exists() for item in observed)
 
 
+@pytest.mark.parametrize("after_cleanup", ["continue", "stop", "lost_response"])
+def test_final_source_cleanup_is_followed_by_fresh_control_before_any_receipt(monkeypatch, after_cleanup):
+    observed = local_launch(monkeypatch)
+    original = profile().tempfile.TemporaryDirectory
+    cleaned = False
+    final_controls, completed, children = [], [], []
+    spawn = profile().subprocess.Popen
+
+    class CleanupBoundary(original):
+        def __exit__(self, *args):
+            nonlocal cleaned
+            result = super().__exit__(*args)
+            if "shuddho-sandbox-source-" in self.name:
+                cleaned = True
+            return result
+
+    def track_child(*args, **kwargs):
+        process = spawn(*args, **kwargs)
+        children.append(process)
+        return process
+
+    monkeypatch.setattr(profile().tempfile, "TemporaryDirectory", CleanupBoundary)
+    monkeypatch.setattr(profile().subprocess, "Popen", track_child)
+
+    class Client:
+        def post(self, path, payload):
+            if path.endswith("/control"):
+                if cleaned:
+                    final_controls.append(payload)
+                    if after_cleanup == "lost_response":
+                        raise worker.WorkerError("sandbox_worker_api_unavailable")
+                    return {"action": after_cleanup}
+                return {"action": "continue"}
+            assert path.endswith("/complete")
+            completed.append(payload)
+            return {}
+
+    if after_cleanup == "continue":
+        worker.execute_claim(Client(), "stdio-worker", claim(), "/usr/bin/bwrap")
+        assert len(completed) == 1
+    else:
+        with pytest.raises(worker.WorkerError, match="^worker_interrupted$"):
+            worker.execute_claim(Client(), "stdio-worker", claim(), "/usr/bin/bwrap")
+        assert not completed
+    assert cleaned and len(final_controls) == 1
+    assert len(children) == 2 and all(process.poll() is not None for process in children)
+    assert all(not item["source"].parent.exists() and not item["scratch"].exists() for item in observed)
+
+
 def test_suite_wall_bound_is_not_reset_for_each_case(monkeypatch):
     local_launch(monkeypatch)
     source = "import sys,time\ntime.sleep(.65)\nsys.stdout.write(sys.stdin.read())\n"

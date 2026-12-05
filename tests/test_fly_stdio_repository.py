@@ -151,7 +151,7 @@ def test_stdio_api_derives_complete_bilingual_evidence_and_replays_private_recei
     "empty", "duplicate", "reordered", "unknown", "trimmed_id", "snapshot", "plan", "case_digest",
     "case_path", "entrypoint", "receipt_attempt", "count", "zero_count", "boolean_count", "outcome",
     "invented_pass", "stdout_digest", "exit_code", "extra_oracle", "elapsed_sum", "elapsed_wall",
-    "legacy_contract", "legacy_receipt", "float_version", "isolation_false", "output_budget",
+    "legacy_contract", "legacy_receipt", "float_version", "isolation_false", "output_budget", "launcher_setup_exit",
 ])
 def test_stdio_api_rejects_incomplete_forged_or_misbound_proof(container, signed_client, fault):
     _owner, _project, _payload, _admitted, claim = _ready(container, signed_client)
@@ -185,6 +185,12 @@ def test_stdio_api_rejects_incomplete_forged_or_misbound_proof(container, signed
     elif fault == "float_version": receipt["version"] = 2.0
     elif fault == "isolation_false": observation["network_isolated"] = False
     elif fault == "output_budget": receipt["cases"][0]["stderr_bytes"] = container.settings.sandbox_max_output_bytes
+    elif fault == "launcher_setup_exit":
+        # Counts and hashes are internally consistent, but the immutable
+        # launcher's reserved failure is never a functional case observation.
+        receipt["cases"][0].update(exit_code=125, passed=False)
+        receipt.update(errors=1, outcome="failed")
+        observation["exit_code"] = 1
     denied = _complete(container, client, claim, observation)
     assert denied.status_code in {409, 422}, denied.text
     with container.repository.sessions() as db:
@@ -192,6 +198,50 @@ def test_stdio_api_rejects_incomplete_forged_or_misbound_proof(container, signed
         assert row.state == "running" and row.finished_at is None
         assert not (row.result or {}).get("test_result_verified")
     assert _complete(container, client, claim, _observation(claim)).status_code == 200
+
+
+@pytest.mark.parametrize("terminal", ["succeeded", "failed", "cancelled", "expired", "worker_failed"])
+def test_stdio_owner_identity_is_metadata_only_and_survives_terminal_scrubbing(container, signed_client, terminal):
+    owner, project_id, _payload, admitted, claim = _ready(container, signed_client)
+    client, headers = signed_client
+    with container.repository.sessions() as db:
+        expected_plan = deepcopy(db.get(SandboxExecution, claim["id"]).request_spec["fly_stdio"])
+    assert set(expected_plan) == {"case_manifest_path", "case_manifest_sha256", "plan_sha256", "entrypoint",
+        "case_manifest_version_id", "case_ids", "declared_cases"}
+    assert admitted["execution"].get("test_profile") == PROFILE
+    assert admitted["execution"].get("stdio_plan") == expected_plan
+    path = f"/api/v1/projects/{project_id}/fly/tests/{claim['id']}"
+    running = client.get(path, headers=headers()).json()
+    assert running["state"] == "running" and running.get("test_profile") == PROFILE
+    assert running.get("stdio_plan") == expected_plan
+    if terminal in {"succeeded", "failed"}:
+        response = _complete(container, client, claim, _observation(claim, fail=terminal == "failed"))
+    elif terminal == "cancelled":
+        response = client.delete(path, headers=headers())
+    elif terminal == "expired":
+        with container.repository.sessions.begin() as db:
+            db.get(SandboxSession, admitted["session_id"]).expires_at = utcnow() - timedelta(seconds=1)
+        response = client.get(path, headers=headers())
+    else:
+        response = client.post(f"/api/v1/internal/sandbox-worker/executions/{claim['id']}/fail",
+            headers=_worker_headers(container), json={"worker_id": "stdio-worker", "attempt": claim["attempt"],
+                "error_code": "sandbox_timeout", "sandbox_destroyed": True})
+    assert response.status_code == 200, response.text
+    receipt = client.get(path, headers=headers()).json()
+    assert receipt["state"] == ("failed" if terminal in {"expired", "worker_failed"} else terminal)
+    assert receipt.get("test_profile") == PROFILE and receipt.get("stdio_plan") == expected_plan
+    listed = client.get(f"/api/v1/projects/{project_id}/fly/tests", headers=headers()).json()
+    rows = listed["items"]
+    assert next(item for item in rows if item["id"] == claim["id"])["stdio_plan"] == expected_plan
+    assert "completion_binding" not in json.dumps(receipt)
+    assert "expected_stdout" not in json.dumps(receipt["stdio_plan"])
+    assert client.get(path, headers=headers("bob")).status_code == 404
+    with container.repository.sessions() as db:
+        row = db.get(SandboxExecution, claim["id"])
+        assert row.request_spec["source_scrubbed"] is True and "source" not in row.request_spec
+        assert row.request_spec.get("fly_test_profile") == PROFILE
+        assert row.request_spec.get("fly_stdio") == expected_plan
+        assert row.claimed_by is None and row.lease_until is None
 
 
 @pytest.mark.parametrize("fault", ["zero", "duplicate", "extra", "entrypoint", "wrong_profile", "bool_version", "cpu", "json_duplicates"])
