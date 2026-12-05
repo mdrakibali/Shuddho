@@ -12,6 +12,7 @@ RUN apt-get update \
 
 WORKDIR /worker
 COPY scripts/sandbox_worker.py /worker/sandbox_worker.py
+COPY scripts/fly_stdio_profile.py /worker/fly_stdio_profile.py
 # Keep the trusted supervisor root-owned. The dedicated non-root UID avoids
 # sharing RLIMIT_NPROC accounting with service images' conventional UID 999.
 

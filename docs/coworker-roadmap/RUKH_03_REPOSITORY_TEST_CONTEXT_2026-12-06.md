@@ -1,5 +1,59 @@
 # Package 03 repository test context
 
+## Current context and stdin/stdout integration
+
+The current standard merge starts from published #1050 `698199c7a687793979684ca95107c4a3a591602c` and integrates published #1052 `a1e13d3ef3becfc6313f1f68feb88c19c5e76e99`, including the tested #1051 lifecycle regressions. Local branch: `fix/rukh-fly-stdio-entry-context-20261206`; remote continuation: `fix/rukh-fly-runner-context-20261206`. Publication will retarget existing PR #1050 to #1052's `feat/rukh-fly-verified-io-20261206` branch. Only `PROGRESS.md` conflicted; both complete records were retained.
+
+The inherited repository cwd correction applies to both test profiles: repository code starts at `/repo`, while direct Python retains `/work`. Relative to the parent stdio supervisor, the sole new line inserts `entrypoint.parent` ahead of the existing repository-root import path. This preserves nested sibling imports and root imports without redirecting relative data reads into the script directory. The exact selected entrypoint, argv, `runpy` invocation, oracle separation, comparisons, budgets and cleanup remain unchanged. No public signature, receipt, schema, policy, flag, provider or frontend behavior changes.
+
+Changed paths relative to #1052 are the inherited worker/context tests, `scripts/fly_stdio_profile.py`, `tests/test_fly_stdio_profile.py`, the existing image fixture, this contract and `PROGRESS.md`. The source fixture now follows production `/repo` cwd while retaining a separate scratch `TMPDIR`. Its existing scratch-overrun candidate writes explicitly under `TMPDIR`; the original resource-limit and final synchronous-inspection assertions remain.
+
+### Reproduction, scope and current verification
+
+Before the bootstrap change, the two new supervisor cases reported **one failure and one pass**, zero skips. Ordinary Python executed the nested sibling import successfully; the unchanged bootstrap raised `ModuleNotFoundError: No module named 'helper'`. The repository-root import control passed. After the one-line correction, both cases passed with exact entrypoint/argv, repository data, oracle-exclusion and bilingual-output assertions. Raw root reproduction and readable RED/GREEN logs/JUnit are retained in `/workspace/scratch/476122c6c31d/verification/pr1050-stdio-context-integration/`. These subprocess fixtures substitute namespace launch and do not establish isolation.
+
+The combined actual-image program retains eight isolation cases, both original unittest context cases with their snapshot digests, legacy `/work` behavior and all seven stdio scenarios. The existing positive stdio scenario now selects `src/main.py`, imports `src/helper.py` and reads `data/suffix.txt`. It still expects exactly `hello ✓\n` and `বাংলা ✓\n`, denies selected-oracle access and asserts exact `/repo/src/main.py` argv/file identity. Each scenario's observer and receipt assert that scenario's exact entrypoint. All four positive-case files participate in the existing snapshot construction. Its source-only reconstructed SHA-256 is `41ad82610a9e7c6de8eaffa3e9ca2ca487fd686e09dd7ccfc980b5dc38f8d1e4`; this is not an execution receipt.
+
+Static comparisons preserve all parent worker test functions, including the 22 deadline/batch cases, and the original nine context cases. Lifecycle production and the twelve-way PostgreSQL matrix are byte-identical to the already-tested parent, so its 76-case PostgreSQL module is not rerun. CI, Dockerfile, AppArmor profile, API and frontend source remain byte-identical to #1052. The worker, supervisor, changed test modules, actual embedded image program and new candidate/helper sources compile. Independent automated source/test review found no blocker; this is not independent maintainer approval.
+
+| Completion level | Current evidence |
+| --- | --- |
+| Implemented | Bounded context integration and one-line nested-entrypoint correction complete. |
+| Repository verification | New focused GREEN: two passed, zero skips. The mandatory Fly/stdio scope passed 303 tests in 136.33 seconds with zero failures/errors/skips; all eight required-module gates passed. Combined published-head image and remaining required CI pending. |
+| Staging / production qualification | Not operated or established by this slice. Existing frozen-candidate, matching API/persistent-worker source/build/schema/heartbeat and approved operator scope remain required. |
+| Activation | No deployment, hosted mutation, runtime authority, budget increase or flag change. Qualified profiles remain empty; unittest reports remain unverified. |
+
+The mandatory report includes 94 repository-worker cases (the inherited 85 plus nine context cases), 71 stdio-profile cases, 73 stdio-repository cases and the existing coding/execution/admission/control checks. The focused run overlaps this report and is not added as separate coverage. Evidence files in the directory above: `stdio-context-red.xml`, `stdio-context-green.xml`, `mandatory-fly-stdio.xml`, matching logs, `mandatory-gates.json` and `static-preservation.json`.
+
+Reproduce using the existing Coworker environment; no dependency installation or PostgreSQL rerun is needed for this bounded slice:
+
+```bash
+python -m pytest tests/test_fly_stdio_profile.py -q -rs -k nested_stdio_entrypoint
+python -m pytest \
+  tests/test_coworker.py::test_provider_capacity_settings_fail_closed \
+  tests/test_sandbox_control_plane.py::test_sandbox_worker_command_is_networkless_minimal_and_fail_closed \
+  tests/test_fly_repository_coding.py tests/test_fly_repository_execution.py \
+  tests/test_fly_repository_worker.py tests/test_sandbox_admission_locking.py \
+  tests/test_fly_stdio_profile.py tests/test_fly_stdio_repository.py \
+  -q -rs --junitxml=/tmp/fly-context-stdio-required.xml
+for module in tests.test_coworker tests.test_sandbox_control_plane tests.test_fly_repository_coding tests.test_fly_repository_execution tests.test_fly_repository_worker tests.test_sandbox_admission_locking tests.test_fly_stdio_profile tests.test_fly_stdio_repository; do
+  python -m scripts.mandatory_test_gate /tmp/fly-context-stdio-required.xml --required-module "$module"
+done
+```
+
+Next: publish this sealed standard merge on existing #1050 with #1052 as its base, then inspect the exact combined-head image and required CI results and obtain independent maintainer approval. Prior successful image results below do not waive that gate.
+
+### Actual prior image evidence and the remaining combined gate
+
+- Context head `698199c7a687793979684ca95107c4a3a591602c`: [run 47566235213 / job 145818561843](https://github.com/rumman52/Shuddho/actions/runs/47566235213/job/145818561843), artifact `15952486009`, archive SHA-256 `5b63d1a89472d445b7a74774456ad3069931823e57744ab59fee8f8415be2c84`. One outer pytest case passed, zero failures/errors/skips, with eight isolation cases, both context cases, legacy `/work`, rejection/cleanup and filter controls. Package/data snapshot digests: `c024dee84c9d2934bb3464864badfb0ce53baf0166598bd10acdcb9f5ccd5cc7` and `8c4e65513c545fe59647b2f085f8574522a5fc439bd21027eabfbd797a913e02`.
+- Original stdio head `ee88a884146e13515457f5190b8d0ec0fd38e598`: [run 47566185917 / job 145818386964](https://github.com/rumman52/Shuddho/actions/runs/47566185917/job/145818386964), artifact `15951414618`, archive SHA-256 `286e0f590d1eefebba1aeb3a92476a6b8d15c585aa9a81c0b649c85ac1daef0e`. One outer pytest case passed, zero failures/errors/skips, with eight isolation cases and seven stdio scenarios. Original stdio JSON SHA-256: `3bc2176dc60a53c6e584d37ceadb882e72840afb6b94e762f23e9b16fc96ce49`.
+
+Those artifacts establish their exact earlier controlled-image assertions. Neither executes the new combined fixture or establishes a full-workflow pass, arbitrary project test authenticity, hosted qualification or activation. No actual image result for `a1e13d3e` is claimed here. The new published head must execute the unchanged mandatory container lane and its zero-skip gate. Local Docker is unavailable; compilation and substituted subprocess fixtures cannot replace that gate.
+
+## Historical unittest context contract and evidence
+
+The following records preserve the original context implementation and its earlier #1040 synchronization. Current integration scope and completion status are recorded above.
+
 - Objective and user-visible behavior: explicitly selected Python unittest files retain package-relative imports and repository-relative data reads in the immutable private snapshot.
 - Dependency tasks and current evidence: builds on PR #1040's Python-only repository runner and unverified framework reports. Related PRs #1044, #1046 and #1048 address deadlines, image process identity and lifecycle locks; their changes do not implement this context correction.
 - Base branch/SHA: originally `feat/fly-private-workspace-review` at `a5b7c2f85df7284aabdb88ca1c695828b5429abd`; current main at selection was `ac9d7b0dcb0c16363e2ff5947bf68a04f1df5808`. The current standard merge starts from published child `f8afc0044b83e5c80d3f3d9cafc4251b61d5aec0` and integrates current parent `5190fc10e8da1832fb4acdaa08125e7d0cd1c1a9`.

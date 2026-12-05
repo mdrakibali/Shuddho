@@ -27,6 +27,8 @@ test("Fly client binds review, application and test admissions to explicit owned
     await client.runFlyRepositoryTests(project, 2, "fly-tests-once", proposal);
     await client.cancelFlyRepositoryTest(project, execution);
     await client.generateFlyRepair(project, execution, "fly-repair-once");
+    await client.runFlyRepositoryTests(project, 2, "fly-functional-once", proposal,
+      { profile: "python_stdio_v1", case_manifest_path: "বাংলা/fly-tests.json" });
     assert.deepEqual(JSON.parse(String(seen[2].options?.body)), { expected_revision: 1, repository: "acme/demo", branch: "main", commit_sha: "b".repeat(40), files: [] });
     assert.deepEqual(JSON.parse(String(seen[3].options?.body)), { expected_revision: 2, instruction: "Fix the বাংলা test" });
     assert.equal(new Headers(seen[3].options?.headers).get("Idempotency-Key"), "fly-patch-once");
@@ -37,11 +39,14 @@ test("Fly client binds review, application and test admissions to explicit owned
     assert.equal(seen[7].options?.method, "DELETE");
     assert.equal(seen[8].url, `/backend/api/v1/projects/${project}/fly/tests/${execution}/repair`);
     assert.equal(new Headers(seen[8].options?.headers).get("Idempotency-Key"), "fly-repair-once");
+    assert.deepEqual(JSON.parse(String(seen[9].options?.body)), { expected_revision: 2, patch_proposal_id: proposal,
+      profile: "python_stdio_v1", case_manifest_path: "বাংলা/fly-tests.json" });
+    assert.equal(new Headers(seen[9].options?.headers).get("Idempotency-Key"), "fly-functional-once");
     assert.ok(seen.every(item => new Headers(item.options?.headers).get("Authorization") === "Bearer fly-owner-token"));
     assert.ok(seen.every(item => item.options?.redirect === "error" && item.options?.cache === "no-store"));
     assert.throws(() => client.applyFlyPatch(project, proposal, "changed-digest"));
     assert.throws(() => client.flyWorkspace("../foreign-project"));
-    assert.equal(seen.length, 9);
+    assert.equal(seen.length, 10);
   } finally { globalThis.fetch = original; }
 });
 
