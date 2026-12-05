@@ -145,6 +145,54 @@ def test_canonical_release_accepts_additional_original_boolean_quality_checks():
     assert result["decision"] == "GO_CONTROLLED_COHORT"
 
 
+QUALITY_DETAIL_FIELDS = (
+    "missing_required_terms", "found_forbidden_terms", "empty_path_failures",
+)
+
+
+@pytest.mark.parametrize("field", QUALITY_DETAIL_FIELDS)
+def test_canonical_release_rejects_quality_details_contradicting_pass(field):
+    value = quality_evidence()
+    value["results"][0][field] = ["synthetic original failure detail"]
+    result = evaluate_release(evidence(), rollout(), quality_evidence=value,
+                              rollout_sha256="b" * 64)
+    assert result["decision"] == "NO-GO"
+    assert "quality" in result["staging"]["missing"]
+    with pytest.raises(QualityEvidenceError):
+        validate_quality_report(value)
+
+
+@pytest.mark.parametrize("field", QUALITY_DETAIL_FIELDS)
+@pytest.mark.parametrize("replacement", [
+    pytest.param(DELETE, id="missing"),
+    pytest.param(None, id="null"),
+    pytest.param(False, id="boolean"),
+    pytest.param("", id="string"),
+    pytest.param({}, id="object"),
+    pytest.param([None], id="null-item"),
+    pytest.param(["original detail", 1], id="mixed-items"),
+])
+def test_live_quality_details_require_original_string_arrays(field, replacement):
+    value = quality_evidence()
+    change(value["results"][0], (field,), replacement)
+    result = evaluate_release(evidence(), rollout(), quality_evidence=value,
+                              rollout_sha256="b" * 64)
+    assert result["decision"] == "NO-GO"
+    assert "quality" in result["staging"]["missing"]
+    with pytest.raises(QualityEvidenceError):
+        validate_quality_report(value)
+
+
+def test_live_quality_details_allow_empty_arrays_and_zero_required_facts():
+    value = quality_evidence()
+    for row in value["results"]:
+        row.update(facts_total=0, facts_matched=0)
+    assert validate_quality_report(value)
+    result = evaluate_release(evidence(), rollout(), quality_evidence=value,
+                              rollout_sha256="b" * 64)
+    assert result["decision"] == "GO_CONTROLLED_COHORT"
+
+
 @pytest.mark.parametrize("path,replacement", [
     (("results",), DELETE),
     (("results",), []),

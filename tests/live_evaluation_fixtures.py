@@ -41,6 +41,8 @@ def quality_evidence(**kwargs):
                 "missing_information_contract": True, "empty_path_contracts": True,
             },
             "facts_total": 2, "facts_matched": 2,
+            "missing_required_terms": [], "found_forbidden_terms": [],
+            "empty_path_failures": [],
             "tokens": tokens, "latency_ms": latency,
             "generation": {
                 "model": model, "total_tokens": tokens, "latency_ms": latency,

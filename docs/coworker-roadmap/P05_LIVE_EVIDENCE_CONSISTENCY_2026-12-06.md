@@ -42,7 +42,128 @@ The quality validator now requires the original successful generation outcome, n
 
 Focused GREEN passed **203 tests**; the direct eight-module validator/producer/release-consumer scope passed **746 tests**, both with zero skips. All eight mandatory JUnit module assertions passed, and `git diff --check` passed. Evidence: `/tmp/ali-pr-review-1043-producer-outcome-green.xml` and `/tmp/ali-pr-review-1043-producer-outcome-consumers.xml`. These overlapping local scopes supersede the earlier counts for the affected modules. The real producer parity test still uses actual score/aggregate/generation metadata and replaces only the model boundary; unchanged reports reach canonical GO, while contradictory or incomplete variants reach NO-GO. Final published-head CI and independent review of this correction remain pending.
 
-### Reproduction commands
+### PR #1043 quality-detail continuation contract
+
+This bounded continuation starts from published head
+`26354100e809c14dfebbe79bb101bf032565e4c4`, which already contains main
+`ac9d7b0dcb0c16363e2ff5947bf68a04f1df5808`. Local branch:
+`fix/rukh05-quality-detail-20261206`. Preserve the preceding producer-check,
+generation/error, model/budget and main-synchronization changes.
+
+Every schema-valid scored quality row contains the producer's original
+`missing_required_terms`, `found_forbidden_terms` and `empty_path_failures`
+arrays. Each must be a present list of strings, preserving order and duplicates.
+The missing-term count must equal `facts_total - facts_matched`. The emptiness
+of the three arrays must respectively agree with `required_fact_preservation`,
+`forbidden_claim_absence` and `empty_path_contracts`. Empty arrays, measured
+zeros and zero required facts remain valid; no fixed corpus or fact count is
+introduced.
+
+A schema-valid, honestly failed quality row remains valid internal evidence
+when its detail arrays, false checks, counts, outcome summaries and producer
+generation metadata agree. The producer records `failed` and
+`quality_evaluation_failed` for that row. Public live evidence validation and
+the canonical release consumer continue to require a clean PASS. Provider
+failures and schema errors keep their existing rejection behavior. The
+explicit historical no-rollout scale reader, historical plain-`live` planner
+and signed schema-v16 ledger semantics remain unchanged.
+
+Acceptance first reproduces all three canonical false-GO cases, absent or
+malformed arrays, and the failure-detail count discrepancy. Actual producer
+parity supplies both successful and honestly failed controls with only the
+model boundary replaced by synthetic data. The focused regression module
+already belongs to the mandatory Day 10 source gate; no CI lane or dependency
+change is needed. RED/GREEN results and exact commands are recorded below.
+No protected corpus, real provider/model call, hosted
+operation or activation is part of this continuation.
+
+The tests-first continuation reproduced **29 failures / 204 passed / 0 errors /
+0 skipped** against the unchanged published validator (pytest exit 1). These
+include the three false-GO contradictions through both direct synthetic reports
+and the actual producer, 21 missing/invalid array shapes, the honest failure
+control, and its inconsistent missing-fact count. Local RED evidence is in
+`/workspace/scratch/476122c6c31d/verification/pr1043-quality-detail-fix/red.xml`
+and `red.log`; `red-command.json` records the exact command and environment.
+
+Tests-first commit: `fbd3e9a29a483576b6b39b855c9ad5541c2144b0`. The production
+continuation changes only `scripts/coworker_quality_evidence.py`: validate the
+three original arrays and their paired checks/counts, and recognize the actual
+producer metadata for an internally consistent quality failure. No array is
+rewritten, deduplicated or reordered. The public clean-PASS gate and thresholds
+are unchanged.
+
+| Continuation verification | Actual result | Local evidence |
+| --- | --- | --- |
+| Focused validator and actual producer controls | 233 passed; 0 failures/errors/skips; pytest exit 0 | `green-focused.xml`, `green-focused.log` |
+| Remaining affected consumers and mandatory Day 10 source modules | 783 passed; 0 failures/errors/skips; pytest exit 0 | `green-consumers.xml`, `green-consumers.log` |
+| Distinct GREEN cases across the two reports | 1,016; no duplicate testcase identities | `verification-summary.json` |
+| Required-module assertions | 10 passed, each exit 0; includes all four existing Day 10 modules | `mandatory-gates.json` |
+| Release contract | Passed, empty failures, exit 0 | `release-contract-check.log` |
+| Independent read-only review | No blocking finding; no duplicate test run | Producer contract, strict public boundary, details/counts, compatibility |
+
+All continuation artifacts in the table are under the local directory
+`/workspace/scratch/476122c6c31d/verification/pr1043-quality-detail-fix`.
+Runtime: Python 3.12.16, pytest 8.4.2, existing locked Coworker environment.
+The focused report contains 204 live-evidence and 29 quality-producer cases.
+The consumer report contains 10 planner-producer, 60 canonical-gate, 17 scale,
+13 activation-bundle, 77 ledger, 366 Day 10 decision, 138 freeze and 102 pilot
+admission cases. These two GREEN reports do not overlap; the earlier historical
+scopes above do overlap and must not be added to this total.
+
+### Continuation commands and limits
+
+The recorded commands use this local environment and working directory:
+
+```bash
+quality_root=/workspace/scratch/476122c6c31d/quality-evidence-fix
+quality_py=/workspace/scratch/476122c6c31d/Shuddho/.venv/bin/python
+quality_packet=/workspace/scratch/476122c6c31d/verification/pr1043-quality-detail-fix
+cd "$quality_root"
+export PYTHONPATH="$quality_root:$quality_root/tests"
+export PYTHONDONTWRITEBYTECODE=1
+```
+
+The RED command ran against unchanged production source, subsequently captured
+by tests-first commit `fbd3e9a29a483576b6b39b855c9ad5541c2144b0`; its expected
+exit code was 1:
+
+```bash
+"$quality_py" -m pytest tests/test_live_evaluation_evidence.py tests/test_coworker_quality_eval.py -q -rs --tb=short -p no:cacheprovider --junitxml="$quality_packet/red.xml"
+```
+
+The following commands ran after the production correction, all with exit 0.
+The two pytest invocations deliberately partition the affected modules. The
+four existing mandatory Day 10 modules are checked in their respective report
+without repeating already-green cases:
+
+```bash
+"$quality_py" -m pytest tests/test_live_evaluation_evidence.py tests/test_coworker_quality_eval.py -q -rs --tb=short -p no:cacheprovider --junitxml="$quality_packet/green-focused.xml"
+"$quality_py" -m pytest tests/test_agent_eval.py tests/test_cohort_release_gate.py tests/test_cohort_scale_review.py tests/test_release_activation_bundle.py tests/test_cohort_release_ledger.py tests/test_day10_release_decision.py tests/test_staging_release_freeze.py tests/test_pilot_admission_verify.py -q -rs --tb=short -p no:cacheprovider --junitxml="$quality_packet/green-consumers.xml"
+"$quality_py" -m scripts.mandatory_test_gate "$quality_packet/green-focused.xml" --required-module tests.test_live_evaluation_evidence
+"$quality_py" -m scripts.mandatory_test_gate "$quality_packet/green-focused.xml" --required-module tests.test_coworker_quality_eval
+"$quality_py" -m scripts.mandatory_test_gate "$quality_packet/green-consumers.xml" --required-module tests.test_agent_eval
+"$quality_py" -m scripts.mandatory_test_gate "$quality_packet/green-consumers.xml" --required-module tests.test_cohort_release_gate
+"$quality_py" -m scripts.mandatory_test_gate "$quality_packet/green-consumers.xml" --required-module tests.test_cohort_scale_review
+"$quality_py" -m scripts.mandatory_test_gate "$quality_packet/green-consumers.xml" --required-module tests.test_release_activation_bundle
+"$quality_py" -m scripts.mandatory_test_gate "$quality_packet/green-consumers.xml" --required-module tests.test_cohort_release_ledger
+"$quality_py" -m scripts.mandatory_test_gate "$quality_packet/green-consumers.xml" --required-module tests.test_day10_release_decision
+"$quality_py" -m scripts.mandatory_test_gate "$quality_packet/green-consumers.xml" --required-module tests.test_staging_release_freeze
+"$quality_py" -m scripts.mandatory_test_gate "$quality_packet/green-consumers.xml" --required-module tests.test_pilot_admission_verify
+"$quality_py" -m scripts.release_contract_check
+git diff --check
+```
+
+The `*-command.json` and `mandatory-gates.json` artifacts retain the actual
+argument vectors, environment overrides, exit codes and elapsed times. Final
+local commit/tree identity is supplied in the publication handoff, avoiding a
+self-referential commit identifier in this contract. The published PR head and
+main remained `26354100e809c14dfebbe79bb101bf032565e4c4` and
+`ac9d7b0dcb0c16363e2ff5947bf68a04f1df5808` at the final pre-publication read.
+This is local source evidence; published exact-head CI and independent human
+review remain pending. No protected corpus, real provider/model call, hosted
+operation or qualification evidence was produced.
+
+### Original reproduction commands
 
 Run from this branch with the installed Coworker dependencies:
 

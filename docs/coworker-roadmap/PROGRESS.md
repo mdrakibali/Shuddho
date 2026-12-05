@@ -1,3 +1,31 @@
+## 6 December 2026 — Package 05 original quality-detail consistency (Asia/Dhaka)
+
+Bounded continuation of [PR #1043](https://github.com/rumman52/Shuddho/pull/1043)
+from published head `26354100e809c14dfebbe79bb101bf032565e4c4`, which already
+includes main `ac9d7b0dcb0c16363e2ff5947bf68a04f1df5808`. Local branch
+`fix/rukh05-quality-detail-20261206`; tests-first commit
+`fbd3e9a29a483576b6b39b855c9ad5541c2144b0`. No additional merge was needed.
+Preserve all preceding PR corrections and incoming progress records.
+
+The canonical gate accepted original failure-detail arrays behind passing
+checks. RED reproduced 29 failures / 204 passed / zero errors or skips. The
+quality validator now requires the three original string arrays, checks their
+emptiness against the corresponding boolean checks, and reconciles missing-term
+length with fact counts. It preserves original order and duplicate entries.
+Actual-producer successful and honestly failed reports are positive internal
+consistency controls; the failed report remains rejected by both the unchanged
+public clean-PASS requirement and the canonical release consumer.
+
+GREEN: 233 focused plus 783 distinct affected consumer/Day 10 cases, **1,016
+passed / zero failures, errors or skips**. All ten required-module assertions
+and the release contract passed. Independent read-only review found no blocker
+and did not repeat tests. The [existing task contract](P05_LIVE_EVIDENCE_CONSISTENCY_2026-12-06.md#continuation-commands-and-limits)
+records exact commands, module counts, local XML/log paths and compatibility
+limits. These are local source checks; final published-head CI and independent
+human review remain required. **SOURCE_ONLY / NO-GO** for operated qualification.
+No protected corpus, model/provider call, hosted action, schema/flag/authority
+change or activation occurred. Parent owns publication of this continuation.
+
 ## 6 December 2026 — Package 05 original live-evidence consistency (Asia/Dhaka)
 
 Base `ae31abda84f08293773bb78d9dea4cfad8122def`; branch `fix/rukh-live-evidence-consistency-20261206`. The canonical gate could return `GO_CONTROLLED_COHORT` for empty or failed original quality results behind a scalar PASS. Modern planner producer modes were rejected by the old model guard, while a historical-mode scalar report could qualify. Initial tests-first RED: 65 failed / 16 passed / zero skips. Root and independent review then reproduced contradictory model inventories and supplied budgets still receiving GO; follow-up RED: 74 failed / 89 passed / zero skips, including four actual canonical-gate cases.

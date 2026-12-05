@@ -8,7 +8,7 @@ from pathlib import Path
 from scripts import _live_evaluation_evidence as measured
 
 
-# Successful coworker_quality_eval.score rows always include these checks.
+# Schema-valid coworker_quality_eval.score rows always include these checks.
 # Research also records citation validation; additional boolean checks are allowed.
 REQUIRED_QUALITY_CHECKS = frozenset({
     "schema_valid", "task_type_match", "language_match", "source_reference_valid",
@@ -72,8 +72,10 @@ def _validate_original_results(value: dict) -> None:
         measured.require(isinstance(generation, dict)
                          and generation.get("model") == value.get("provider_model"),
                          "Original generation model does not match the reviewed provider model.")
-        measured.require(generation.get("validator_result") == "passed"
-                         and generation.get("error_class") is None
+        measured.require(generation.get("validator_result") == ("passed" if row["passed"] else "failed")
+                         and generation.get("error_class") == (
+                             None if row["passed"] else "quality_evaluation_failed"
+                         )
                          and row.get("model_error") is None and row.get("error") is None,
                          "Quality outcome contradicts its original generation or error metadata.")
         measured.count_matches(generation, "total_tokens", row.get("tokens"))
@@ -99,6 +101,20 @@ def _validate_original_results(value: dict) -> None:
         measured.require(checks["required_fact_preservation"]
                          == (row["facts_matched"] == row["facts_total"]),
                          "Quality fact counts contradict the preservation check.")
+        for detail, check in (
+            ("missing_required_terms", "required_fact_preservation"),
+            ("found_forbidden_terms", "forbidden_claim_absence"),
+            ("empty_path_failures", "empty_path_contracts"),
+        ):
+            failures = row.get(detail)
+            measured.require(isinstance(failures, list)
+                             and all(isinstance(item, str) for item in failures),
+                             f"Quality {detail} must contain the original string array.")
+            measured.require(checks[check] == (not failures),
+                             f"Quality {detail} contradicts its original check.")
+        measured.require(row["facts_total"] - row["facts_matched"]
+                         == len(row["missing_required_terms"]),
+                         "Quality fact counts do not match missing required terms.")
     measured.measurements(value, rows, modern=True, average=True)
     measured.model_inventory(value, modern=True)
     measured.budgets(value, rows, modern=True)
