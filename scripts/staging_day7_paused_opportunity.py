@@ -171,6 +171,7 @@ def collect_paused_opportunity(args: argparse.Namespace) -> dict:
             "new_run_count": len(new_run_ids - baseline_runs),
             "new_notification_count": len(new_notice_ids - baseline_notices),
             "owner_id": first["owner_id"], "automation_id": automation_id,
+            "temporal_schedule_id": paused["temporal_schedule_id"],
             "release": release, "automation_state": current["state"],
             "schedule_applied_revision": current["schedule_applied_revision"],
             "schedule_applied_enabled": current["schedule_applied_enabled"],

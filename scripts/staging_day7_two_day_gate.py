@@ -15,6 +15,8 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from services.coworker.automation_schemas import schedule_id
+
 if __package__:
     from .staging_pa10_scheduled_profile import DAILY_BRIEFING_EVIDENCE_SCHEMA_VERSION, load_json
 else:
@@ -139,6 +141,9 @@ def verify_two_day(
         value = first.get(field)
         require(isinstance(value, str) and bool(value.strip()),
                 f"Evidence must have a nonblank {field}.")
+    temporal_schedule_id = schedule_id(first["automation_id"])
+    require(first.get("temporal_schedule_id") == temporal_schedule_id,
+            "Day 7 temporal_schedule_id must match the canonical ID for the automation.")
     goal_id = first.get("goal_id")
     goal_revision = first.get("goal_revision")
     require(isinstance(goal_id, str) and bool(goal_id.strip())
@@ -147,9 +152,9 @@ def verify_two_day(
     project_id = first.get("project_id")
     require(isinstance(project_id, str) and bool(project_id.strip()),
             "Daily briefing must identify one owner-approved project.")
-    identity = ("release", "owner_id", "automation_id", "synthetic_account_label",
-                "goal_id", "goal_revision", "project_id", "authorized_document_ids",
-                "expires_at")
+    identity = ("release", "owner_id", "automation_id", "temporal_schedule_id",
+                "synthetic_account_label", "goal_id", "goal_revision", "project_id",
+                "authorized_document_ids", "expires_at")
     schedule_identity = ("timezone", "schedule", "automation_revision", "run_profile",
                          "output_language", "quiet_hours", "overlap_policy",
                          "catchup_window_seconds", "schedule_applied_revision",
@@ -193,6 +198,9 @@ def verify_two_day(
                 and item["schedule_applied_revision"] == revision
                 and item.get("schedule_applied_enabled") is True,
                 f"Day {index} must prove the current Temporal schedule revision is active.")
+        require(type(item.get("occurrence_automation_revision")) is int
+                and item["occurrence_automation_revision"] == revision,
+                f"Day {index} occurrence automation revision must match the active schedule revision.")
         expiry = timestamp(item.get("expires_at"), f"Day {index} expires_at")
         require(expiry > timestamp(item.get("due_at"), f"Day {index} due_at"),
                 f"Day {index} occurrence must precede the approved schedule expiry.")
@@ -326,6 +334,8 @@ def verify_two_day(
         observation = paused.get("post_pause_observation")
         require(isinstance(observation, dict),
                 "Post-pause scheduled-opportunity observation is required before qualification.")
+        require(observation.get("temporal_schedule_id") == temporal_schedule_id,
+                "Post-pause observation must match the approved temporal_schedule_id.")
         require(timestamp(observation.get("due_at"), "post-pause opportunity due_at") == post_due,
                 "Post-pause observation does not match the next approved local schedule due time.")
         observed_at = timestamp(observation.get("observed_at"), "post-pause observed_at")
@@ -348,6 +358,7 @@ def verify_two_day(
         "scenario": "day7_two_day_daily_briefing",
         "release": first["release"], "owner_id": first["owner_id"],
         "automation_id": first["automation_id"], "project_id": first["project_id"],
+        "temporal_schedule_id": temporal_schedule_id,
         "expires_at": first["expires_at"],
         "schedule_applied_revision": first["schedule_applied_revision"],
         "timezone": first["timezone"],
