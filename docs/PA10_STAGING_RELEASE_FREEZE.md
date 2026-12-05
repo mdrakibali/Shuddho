@@ -5,7 +5,7 @@ Controlled staging must start from one exact reviewed non-production release. Do
 The dedicated contract is:
 
 - `docs/pa10-staging-rollout.template.json` — narrow PA-10 staging capability/rollback declaration;
-- `scripts.staging_release_freeze.py prepare` — binds the intended source SHA, runtime build digest, schema, model, Temporal queue, build/image reference, deployment reference, rollout hash, provider-policy hash and synthetic-account reference before deployment;
+- `python -m scripts.staging_release_freeze prepare` — binds the intended source SHA, runtime build digest, schema, model, Temporal queue, build/image reference, deployment reference, rollout hash, provider-policy hash and synthetic-account reference before deployment;
 - `scripts/staging_release_freeze.py verify` — authenticates to the deployed staging API and proves `/api/v1/runtime-manifest/v3` and its healthy worker inventory exactly match the prepared candidate.
 
 ## Why two phases
