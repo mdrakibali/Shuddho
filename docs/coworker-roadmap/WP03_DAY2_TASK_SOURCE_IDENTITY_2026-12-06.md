@@ -101,3 +101,85 @@ the approved isolated restore operation, not this local rehearsal.
 Final source revision and review disposition are recorded in `PROGRESS.md`
 and the corresponding PR. Next action is exact-head CI and independent
 maintainer review, followed by the separately authorized hosted sequence.
+
+## Current-main synchronization — 6 December 2026 (Asia/Dhaka)
+
+The existing [PR #1031](https://github.com/rumman52/Shuddho/pull/1031) now
+integrates main `ae31abda84f08293773bb78d9dea4cfad8122def` with its prior head
+`dfa798cfd32d9618fc0c883ef69765c47ee52862`. Main includes the merged
+[#1027](https://github.com/rumman52/Shuddho/pull/1027) schema boundary at
+`8a9158c4ff05e2e3abca1e41569ed46ad4a637ec` and
+[#1029](https://github.com/rumman52/Shuddho/pull/1029) complete restored-object
+readback at `ae31abda84f08293773bb78d9dea4cfad8122def`. The sole merge conflict
+was the independently prepended `PROGRESS.md` entries; both are preserved.
+The task/upload/source identity implementation and its regression tests are
+unchanged by this synchronization. This continuation uses the existing PR
+and does not merge it into main.
+
+### Verification of the combined source
+
+The locked Coworker dependency environment ran the 13-module Day 2 CI group
+plus `tests/test_staging_days3_6_acceptance.py`: **1,202 passed, zero skips**
+(621 Day 2 cases and 581 Days 3–6 cases). All 14 required-module JUnit gates
+passed, as did both guarded Day 2 CLI help commands, affected Python
+compilation and `git diff --check`. The first attempt encountered a full local
+workspace volume: 1,200 passed, one temporary-file setup error and one
+private-object fixture write failure. The unchanged suite passed after
+placing temporary fixtures on `/tmp`; no source change or hosted-storage
+conclusion is attributed to that infrastructure failure.
+
+At the inspected main SHA, [CI run 47557842591](https://github.com/rumman52/Shuddho/actions/runs/47557842591)
+provides the following separate evidence:
+
+| Check | Observed result | Limit |
+| --- | --- | --- |
+| [PostgreSQL compatibility job](https://github.com/rumman52/Shuddho/actions/runs/47557842591/job/145792192439) | 21 migration tests on PostgreSQL **17.12**, 21 on **18.7**, 22 native archive/isolated-restore tests, and 261 worker/transaction/rollback tests; mandatory module gates passed with zero skips | Disposable CI databases and synthetic data; the PG17 minor differs from hosted 17.11 |
+| [A-03 replay step in Coworker](https://github.com/rumman52/Shuddho/actions/runs/47557842591/job/145792192416) | Five tests, zero failures/errors/skips; downloaded artifact ZIP SHA-256 `a3fe139fa742c3ae50e8d2655e2a0960689062217fe02ad5f96e5d7f57d9150d` matches GitHub metadata | Two synthetic legacy histories generated from frozen workflow source `b6e57dd8f378b0b878c66fd6ef8ceb1d09dbcb4d`; not an archived operated history corpus or a deployed mixed-version drain |
+| General tests, frontend and browser | Passed at the inspected main SHA | Does not establish API/worker deployment parity or human language acceptance |
+| [Governance audit](https://github.com/rumman52/Shuddho/actions/runs/47557842591/job/145792192133) | Failed before token creation: both `V01_RULESET_APP_CLIENT_ID` and `V01_RULESET_APP_PRIVATE_KEY` are missing | The repository/environment administrator must provide the approved App inputs; this continuation does not change governance or supply credentials |
+
+The full main Coworker job was still running at this checkpoint, although
+its A-03 step had completed. These results are main-baseline evidence. The
+new PR head requires its own exact-head CI and independent maintainer review;
+neither is inferred from an older run. PR #1031 had no recorded reviews or
+review threads before this update. Its earlier run's merge gate rejected
+the then-draft state; the subsequently started readiness run is a separate
+observation.
+
+### Read-only hosted inventory and missing operator inputs
+
+Read-only Render and Supabase queries on 6 December independently observed:
+
+- Supabase `shuddho-staging` is PostgreSQL **17.11**, with Coworker schema
+  **`0070`**. Auth users, application accounts, tasks, Agent runs, registered
+  workers, worker claims, documents, artifacts and automations each have zero
+  rows. The `shuddho-coworker-staging` bucket is private with zero objects.
+- Render's [staging API](https://dashboard.render.com/web/srv-dav98otg1s2s73cod4gg)
+  is still deployment `dep-dbsbon4r5hns73b3dv9g`, source
+  `0e0b662fad0a02817a79a4514abba8f94e0ad022` from 14 November, on the free
+  web-service plan with auto-deployment disabled. The confirmed workspace
+  inventory has no persistent background worker.
+
+This empty inventory is **not** the original database/object baseline
+attestation, an archive checksum, a restore receipt, or an authenticated
+two-owner workflow. Preserve the original `0070` archive and explicit empty
+object baseline through the existing Phase 0 tools **before** authorized
+synthetic seeding or migration. Later nonempty task-byte restore evidence
+is separately required; never substitute the zero-object baseline for it.
+
+| Owner | Exact missing input or action |
+| --- | --- |
+| Repository/environment administrator | Approved GitHub App client ID/private-key references for `v01-governance`, followed by the live governance audit; no weakened gate |
+| Founder and operator C | Distinct dated decisions binding the exact reviewed source/build, approved staging services, worker region/plan, bounded spend/duration/provider attempts, original backup custody, rollback owner/procedure and approved operation window |
+| Authorized restore operator, independently checked by D | Separately approved database and private bucket fingerprints plus restored HTTPS API-origin hash; original archive/attestation and post-task archive; actual isolated restore and full byte/owner readback |
+| Runtime/secret operator | Protected database, S3 and Temporal credentials; authorized persistent worker; source/build/schema/model/queue and runtime-manifest-v3 parity for the API and workers; immutable prepare/deploy/verify freeze |
+| Synthetic-account and model-budget owners | Two distinct managed synthetic identities with protected valid tokens; exact approved model configuration and cost/attempt budget; authorized workflow, interruption/drain/rollback observations and retained evidence |
+| Independent reviewer D / maintainer | Review the original authority and evidence, exact final-head source/CI, and the real hosted observations; automated source tests do not provide this approval |
+
+Hosted backup/restore, aligned deployment, two-owner private output, worker
+recovery and release freeze remain **BLOCKED_OPERATOR**. No staging DDL,
+account creation, object writes, provider/model calls, credential edits,
+deployment, worker operation or production activation occurred in this
+continuation. The next source step is exact-head CI and independent review
+of this synchronized PR; the next hosted step remains the authorized
+original-state preservation sequence, not qualification from empty counts.

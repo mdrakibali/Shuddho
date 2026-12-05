@@ -293,6 +293,22 @@ def test_restore_readback_detects_corrupt_target_and_emits_no_pass(tmp_path):
     assert not output.exists()
 
 
+def test_restore_readback_rejects_unexpected_object_added_during_verification(tmp_path):
+    archive, _, _ = _archive(tmp_path)
+
+    class ChangedTarget(LocalObjectStore):
+        def get(self, key, limit):
+            data = super().get(key, limit)
+            self.put("unexpected-private-object", b"extra", "application/octet-stream")
+            return data
+
+    target = ChangedTarget(tmp_path / "isolated-target")
+    output = tmp_path / "restore.json"
+    with pytest.raises(backup.ObjectArchiveError, match="inventory changed during readback"):
+        backup.restore_store(target, DST, archive, output)
+    assert not output.exists()
+
+
 def test_archive_existing_output_directory_is_never_overwritten(tmp_path):
     source, _ = _source(tmp_path)
     archive = tmp_path / "already-there"
