@@ -29,6 +29,11 @@ def test_fly_repository_isolated_worker_container():
         import sandbox_worker
         from sandbox_worker import execute_claim, WorkerError
 
+        # The finite setup quota is shared by real UID even across containers.
+        # Do not share it with root, the CI database, or the Coworker image.
+        assert os.geteuid() not in {0, 999, 10001}, "Worker UID shares another service's process quota"
+        assert os.getegid() not in {0, 999, 10001}, "Worker GID is not reserved for sandbox execution"
+
         # Controlled fixtures contain no private input. Preserve bounded runner
         # diagnostics when startup fails before the worker can write a report;
         # the production worker's generic errors and cleanup remain unchanged.
@@ -185,6 +190,7 @@ def test_fly_repository_isolated_worker_container():
         assert direct['exit_code'] == 0 and direct['executor_contract'] == 'bwrap-python311-v1'
         assert 'repository_test' not in direct
         print(json.dumps({'evidence_scope': 'Controlled real image isolation fixtures; arbitrary unittest reports remain unverified',
+            'worker_identity': {'uid': os.geteuid(), 'gid': os.getegid()},
             'isolation_tests': passed['repository_test'],
             'snapshot_sha256': passed['snapshot_sha256'],
             'stdout_sha256': passed['stdout_sha256'], 'stderr_sha256': passed['stderr_sha256'],
