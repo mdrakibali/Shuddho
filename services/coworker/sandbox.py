@@ -19,7 +19,7 @@ from .interactive_artifacts import (
     verify_preview_token,
 )
 from .models import (
-    Account, AgentCodeProposal, AgentCodeReview, AgentRun, Artifact, AuditEvent,
+    Account, AgentCodeProposal, AgentCodeReview, AgentRun, Artifact, AuditEvent, DocumentVersion,
     FlyPatchProposal, FlyWorkspaceManifest, Project, SandboxExecution, SandboxSession, Workspace, utcnow,
 )
 from .repository import aware, iso, not_found
@@ -192,6 +192,13 @@ class SandboxRepository:
         if not self.settings.fly_repository_execution_enabled:
             return "fly_repository_execution_disabled"
         spec = execution.request_spec if isinstance(execution.request_spec, dict) else {}
+        # AuditEvent's Account FK also takes KEY SHARE at completion. Acquire
+        # that owner lock before Project, matching Account -> Project erasure
+        # and edits without serializing unrelated workers against one another.
+        if db.scalar(select(Account.id).where(
+            Account.id == execution.owner_id,
+        ).with_for_update(read=True, key_share=True)) is None:
+            return "fly_repository_source_mismatch"
         project = db.scalar(select(Project).where(
             Project.id == execution.fly_project_id, Project.owner_id == execution.owner_id,
             Project.deleted.is_(False),
@@ -266,7 +273,7 @@ class SandboxRepository:
         )
         if owner is not None:
             query = query.where(SandboxSession.owner_id == owner)
-        rows = db.scalars(query.with_for_update()).all()
+        rows = db.scalars(query.order_by(SandboxSession.id).with_for_update()).all()
         for row in rows:
             row.state = "expired"
             row.cancel_requested = True
@@ -275,7 +282,7 @@ class SandboxRepository:
             for execution in db.scalars(select(SandboxExecution).where(
                 SandboxExecution.session_id == row.id,
                 SandboxExecution.state.in_(("prepared", "running")),
-            ).with_for_update()).all():
+            ).order_by(SandboxExecution.id).with_for_update()).all():
                 if execution.state == "running":
                     row.cleanup_state = "required"
                 execution.state = "failed"
@@ -448,6 +455,8 @@ class SandboxRepository:
             AgentCodeReview.run_id == run.id,
             AgentCodeReview.owner_id == execution.owner_id,
         ).with_for_update())
+        # Approval may have expired while Run/Proposal/Review was contested.
+        now = utcnow()
         if (
             review is None
             or review.decision != "approve"
@@ -533,9 +542,9 @@ class SandboxRepository:
             raise CoworkerError("sandbox_worker_capability_invalid", "The sandbox worker advertised unsupported execution kinds.", 422)
         if repository_executor_contract != REPOSITORY_EXECUTOR_CONTRACT:
             supported = tuple(kind for kind in supported if kind != "repository_test")
-        now = utcnow()
         with self.sessions.begin() as db:
             self._expire_stale_sessions(db)
+            now = utcnow()
             exhausted = db.scalars(
                 select(SandboxExecution)
                 .join(SandboxSession, SandboxSession.id == SandboxExecution.session_id)
@@ -546,9 +555,17 @@ class SandboxRepository:
                     SandboxExecution.attempts >= self.settings.sandbox_execution_max_attempts,
                     SandboxSession.state.not_in(tuple(TERMINAL_SANDBOX_STATES)),
                 )
-                .with_for_update(skip_locked=True)
+                .with_for_update(of=SandboxSession, skip_locked=True)
             ).all()
             for execution in exhausted:
+                execution = db.scalar(select(SandboxExecution).where(
+                    SandboxExecution.id == execution.id,
+                ).with_for_update(skip_locked=True).execution_options(populate_existing=True))
+                now = utcnow()
+                if (execution is None or execution.state != "running"
+                        or execution.lease_until is None or aware(execution.lease_until) >= now
+                        or execution.attempts < self.settings.sandbox_execution_max_attempts):
+                    continue
                 session = db.get(SandboxSession, execution.session_id)
                 execution.state = "failed"
                 execution.error_code = "sandbox_worker_lost"
@@ -580,10 +597,22 @@ class SandboxRepository:
                 )
                 .order_by(SandboxExecution.created_at)
                 .limit(max(1, min(limit, 10)))
-                .with_for_update(skip_locked=True)
+                .with_for_update(of=SandboxSession, skip_locked=True)
             ).all()
-            claimed: list[dict] = []
+            candidates: list[tuple[SandboxExecution, SandboxSession, dict]] = []
+            source_deadlines = {}
             for execution in rows:
+                # The join locks only Session. Re-read Execution after its own
+                # lock so a stale join snapshot cannot steal a renewed claim.
+                execution = db.scalar(select(SandboxExecution).where(
+                    SandboxExecution.id == execution.id,
+                ).with_for_update(skip_locked=True).execution_options(populate_existing=True))
+                now = utcnow()
+                if (execution is None or execution.state not in {"prepared", "running"}
+                        or execution.kind not in supported
+                        or execution.attempts >= self.settings.sandbox_execution_max_attempts
+                        or (execution.lease_until is not None and aware(execution.lease_until) >= now)):
+                    continue
                 session = db.get(SandboxSession, execution.session_id)
                 if session is None:
                     continue
@@ -607,6 +636,21 @@ class SandboxRepository:
                         execution.claimed_by = None
                         session.updated_at = now
                     continue
+                if execution.agent_code_proposal_id is not None:
+                    # An earlier candidate/audit can already hold Account.
+                    # Reviewed dispatch/planner locks Run -> Account. Never
+                    # wait in reverse; defer a busy Run without consuming an
+                    # attempt or treating current approval as revoked.
+                    run_id = db.scalar(select(AgentCodeProposal.run_id).where(
+                        AgentCodeProposal.id == execution.agent_code_proposal_id,
+                        AgentCodeProposal.owner_id == execution.owner_id,
+                    ))
+                    run_query = select(AgentRun.id).where(
+                        AgentRun.id == run_id, AgentRun.owner_id == execution.owner_id,
+                    )
+                    if (run_id is not None and db.scalar(run_query) is not None
+                            and db.scalar(run_query.with_for_update(skip_locked=True)) is None):
+                        continue
                 if execution.state == "running" and execution.lease_until and aware(execution.lease_until) < now:
                     db.add(AuditEvent(
                         id=str(uuid4()),
@@ -681,6 +725,17 @@ class SandboxRepository:
                         and spec.get("fly_patch_proposal_id") == execution.fly_patch_proposal_id
                         and isinstance(spec.get("fly_test_runners"), list)
                     )
+                    if fly_metadata_valid:
+                        # These exact versions are already locked/verified.
+                        # Their natural expiry still advances during later
+                        # candidates, even while row mutation is excluded.
+                        source_deadline = db.scalar(select(func.min(DocumentVersion.expires_at)).where(
+                            DocumentVersion.owner_id == execution.owner_id,
+                            DocumentVersion.id.in_([item["version_id"] for item in current_manifest.files]),
+                        ))
+                        fly_metadata_valid = source_deadline is not None
+                        if source_deadline is not None:
+                            source_deadlines[execution.id] = aware(source_deadline)
                 try:
                     encoded = source.encode("utf-8") if isinstance(source, str) else None
                 except UnicodeError:
@@ -726,7 +781,7 @@ class SandboxRepository:
                 if rejection is not None:
                     self._reject_reviewed_claim(db, execution, session, now, rejection)
                     continue
-                claimed.append({
+                candidates.append((execution, session, {
                     "id": execution.id,
                     "sequence": execution.sequence,
                     "kind": execution.kind,
@@ -738,74 +793,117 @@ class SandboxRepository:
                     "attempt": execution.attempts,
                     "expires_at": iso(session.expires_at),
                     "policy": dict(session.execution_policy or {}),
-                })
+                }))
+            # A later candidate may wait on workspace/review authority after
+            # an earlier one was checked. Publish the whole batch against one
+            # current clock, with every candidate's rows still locked.
+            now = utcnow()
+            claimed: list[dict] = []
+            for execution, session, value in candidates:
+                if execution.id in source_deadlines and source_deadlines[execution.id] <= now:
+                    self._reject_repository_execution(
+                        db, execution, session, now, "fly_workspace_source_expired", cleanup_required=True,
+                    )
+                    continue
+                if (session.state in TERMINAL_SANDBOX_STATES or session.cancel_requested
+                        or aware(session.expires_at) <= now):
+                    self._worker_stop_reason(execution, session, now)
+                    continue
+                execution.lease_until = now + timedelta(seconds=self.settings.sandbox_worker_lease_seconds)
+                session.updated_at = now
+                claimed.append(value)
             return claimed
+
+    @staticmethod
+    def _lock_worker_execution(db, execution_id: str) -> tuple[SandboxExecution, SandboxSession]:
+        # Read only immutable binding columns before locking. Loading an ORM
+        # execution here could retain stale state after a competing worker.
+        binding = db.execute(select(SandboxExecution.session_id, SandboxExecution.owner_id).where(
+            SandboxExecution.id == execution_id,
+        )).first()
+        if binding is None:
+            raise not_found()
+        session = db.scalar(select(SandboxSession).where(
+            SandboxSession.id == binding.session_id,
+            SandboxSession.owner_id == binding.owner_id,
+        ).with_for_update())
+        if session is None:
+            raise not_found()
+        execution = db.scalar(select(SandboxExecution).where(
+            SandboxExecution.id == execution_id,
+            SandboxExecution.session_id == session.id,
+            SandboxExecution.owner_id == session.owner_id,
+        ).with_for_update().execution_options(populate_existing=True))
+        if execution is None:
+            raise not_found()
+        return execution, session
+
+    @staticmethod
+    def _require_worker_claim(execution, worker_id: str, attempt: int | None, now) -> None:
+        if (
+            execution.state != "running"
+            or execution.claimed_by != worker_id
+            or execution.lease_until is None
+            or aware(execution.lease_until) <= now
+            or (execution.kind == "repository_test" and (
+                type(attempt) is not int or attempt != execution.attempts))
+        ):
+            raise CoworkerError(
+                "sandbox_worker_claim_invalid",
+                "This sandbox execution is not actively owned by this worker.",
+                409,
+            )
+
+    @staticmethod
+    def _worker_stop_reason(execution, session, now) -> str | None:
+        if session.cancel_requested or session.state == "cancelled":
+            if execution.state in {"prepared", "running"}:
+                execution.state = "cancelled"
+                execution.error_code = "session_cancelled"
+                execution.request_spec = {"source_scrubbed": True}
+                execution.finished_at = now
+                execution.lease_until = None
+                execution.claimed_by = None
+            session.cleanup_state = "required"
+            return "session_cancelled"
+        if aware(session.expires_at) <= now:
+            session.state = "expired"
+            session.cancel_requested = True
+            session.cleanup_state = "required"
+            session.updated_at = now
+            if execution.state in {"prepared", "running"}:
+                execution.state = "failed"
+                execution.error_code = "session_expired"
+                execution.request_spec = {"source_scrubbed": True}
+                execution.finished_at = now
+                execution.lease_until = None
+                execution.claimed_by = None
+            return "session_expired"
+        if session.state in TERMINAL_SANDBOX_STATES:
+            # A different execution can fail the shared session after
+            # this worker acquired its lease. A terminal session must
+            # never renew that lease, even if cancellation/expiry is false.
+            if execution.state in {"prepared", "running"}:
+                execution.state = "failed"
+                execution.error_code = "sandbox_session_closed"
+                execution.request_spec = {"source_scrubbed": True}
+                execution.finished_at = now
+                execution.lease_until = None
+                execution.claimed_by = None
+            session.cleanup_state = "required"
+            session.updated_at = now
+            return "session_closed"
+        return None
 
     def worker_control(self, worker_id: str, execution_id: str, *, attempt: int | None = None) -> dict:
         self._require_enabled()
-        now = utcnow()
         with self.sessions.begin() as db:
-            execution = db.scalar(select(SandboxExecution).where(
-                SandboxExecution.id == execution_id,
-            ).with_for_update())
-            if execution is None:
-                raise not_found()
-            session = db.scalar(select(SandboxSession).where(
-                SandboxSession.id == execution.session_id,
-                SandboxSession.owner_id == execution.owner_id,
-            ).with_for_update())
-            if session is None:
-                raise not_found()
-            if session.cancel_requested or session.state == "cancelled":
-                if execution.state in {"prepared", "running"}:
-                    execution.state = "cancelled"
-                    execution.error_code = "session_cancelled"
-                    execution.request_spec = {"source_scrubbed": True}
-                    execution.finished_at = now
-                    execution.lease_until = None
-                    execution.claimed_by = None
-                session.cleanup_state = "required"
-                return {"action": "stop", "reason": "session_cancelled"}
-            if aware(session.expires_at) <= now:
-                session.state = "expired"
-                session.cancel_requested = True
-                session.cleanup_state = "required"
-                session.updated_at = now
-                if execution.state in {"prepared", "running"}:
-                    execution.state = "failed"
-                    execution.error_code = "session_expired"
-                    execution.request_spec = {"source_scrubbed": True}
-                    execution.finished_at = now
-                    execution.lease_until = None
-                    execution.claimed_by = None
-                return {"action": "stop", "reason": "session_expired"}
-            if session.state in TERMINAL_SANDBOX_STATES:
-                # A different execution can fail the shared session after
-                # this worker acquired its lease. A terminal session must
-                # never renew that lease, even if cancellation/expiry is false.
-                if execution.state in {"prepared", "running"}:
-                    execution.state = "failed"
-                    execution.error_code = "sandbox_session_closed"
-                    execution.request_spec = {"source_scrubbed": True}
-                    execution.finished_at = now
-                    execution.lease_until = None
-                    execution.claimed_by = None
-                session.cleanup_state = "required"
-                session.updated_at = now
-                return {"action": "stop", "reason": "session_closed"}
-            if (
-                execution.state != "running"
-                or execution.claimed_by != worker_id
-                or execution.lease_until is None
-                or aware(execution.lease_until) <= now
-                or (execution.kind == "repository_test" and (
-                    type(attempt) is not int or attempt != execution.attempts))
-            ):
-                raise CoworkerError(
-                    "sandbox_worker_claim_invalid",
-                    "This sandbox execution is not actively owned by this worker.",
-                    409,
-                )
+            execution, session = self._lock_worker_execution(db, execution_id)
+            now = utcnow()
+            stopped = self._worker_stop_reason(execution, session, now)
+            if stopped is not None:
+                return {"action": "stop", "reason": stopped}
+            self._require_worker_claim(execution, worker_id, attempt, now)
             rejection = self._reviewed_code_claim_denial(db, execution, session, now)
             if rejection is not None:
                 self._reject_reviewed_claim(db, execution, session, now, rejection)
@@ -815,6 +913,11 @@ class SandboxRepository:
             if rejection is not None:
                 self._reject_repository_execution(db, execution, session, now, rejection, cleanup_required=True)
                 return {"action": "stop", "reason": "repository_source_revoked"}
+            now = utcnow()
+            stopped = self._worker_stop_reason(execution, session, now)
+            if stopped is not None:
+                return {"action": "stop", "reason": stopped}
+            self._require_worker_claim(execution, worker_id, attempt, now)
             execution.lease_until = now + timedelta(seconds=self.settings.sandbox_worker_lease_seconds)
             session.updated_at = now
             return {"action": "continue", "lease_until": iso(execution.lease_until)}
@@ -882,71 +985,53 @@ class SandboxRepository:
             )
         return outcome
 
+    @staticmethod
+    def _reject_closed_completion(db, execution, session, now) -> bool:
+        if (
+            session.cancel_requested
+            or session.state in TERMINAL_SANDBOX_STATES
+            or aware(session.expires_at) <= now
+        ):
+            cancelled = session.cancel_requested or session.state == "cancelled"
+            expired = session.state == "expired" or aware(session.expires_at) <= now
+            execution.state = "cancelled" if cancelled else "failed"
+            execution.error_code = (
+                "session_cancelled" if cancelled
+                else "session_expired" if expired
+                else "sandbox_session_closed"
+            )
+            execution.request_spec = {"source_scrubbed": True}
+            execution.finished_at = now
+            execution.lease_until = None
+            execution.claimed_by = None
+            session.cleanup_state = "required"
+            if aware(session.expires_at) <= now:
+                session.state = "expired"
+                session.cancel_requested = True
+            elif cancelled:
+                # A cancellation flag may race ahead of the session state.
+                session.state = "cancelled"
+                session.cancel_requested = True
+            # Otherwise preserve the failed/completed/expired terminal
+            # session state set by the competing execution.
+            session.updated_at = now
+            db.add(AuditEvent(
+                id=str(uuid4()),
+                owner_id=execution.owner_id,
+                resource_id=session.id,
+                action="sandbox_execution.late_completion_rejected",
+            ))
+            return True
+        return False
+
     def _complete_execution(self, worker_id: str, execution_id: str, observation: dict) -> dict:
         self._require_enabled()
-        now = utcnow()
         with self.sessions.begin() as db:
-            execution = db.scalar(select(SandboxExecution).where(
-                SandboxExecution.id == execution_id,
-            ).with_for_update())
-            if execution is None:
-                raise not_found()
-            session = db.scalar(select(SandboxSession).where(
-                SandboxSession.id == execution.session_id,
-                SandboxSession.owner_id == execution.owner_id,
-            ).with_for_update())
-            if session is None:
-                raise not_found()
-            if (
-                execution.state != "running"
-                or execution.claimed_by != worker_id
-                or execution.lease_until is None
-                or aware(execution.lease_until) <= now
-                or (execution.kind == "repository_test" and (
-                    type(observation.get("attempt")) is not int
-                    or observation["attempt"] != execution.attempts))
-            ):
-                raise CoworkerError(
-                    "sandbox_worker_claim_invalid",
-                    "This sandbox execution is not actively owned by this worker.",
-                    409,
-                )
-            if (
-                session.cancel_requested
-                or session.state in TERMINAL_SANDBOX_STATES
-                or aware(session.expires_at) <= now
-            ):
-                cancelled = session.cancel_requested or session.state == "cancelled"
-                expired = session.state == "expired" or aware(session.expires_at) <= now
-                execution.state = "cancelled" if cancelled else "failed"
-                execution.error_code = (
-                    "session_cancelled" if cancelled
-                    else "session_expired" if expired
-                    else "sandbox_session_closed"
-                )
-                execution.request_spec = {"source_scrubbed": True}
-                execution.finished_at = now
-                execution.lease_until = None
-                execution.claimed_by = None
-                session.cleanup_state = "required"
-                if aware(session.expires_at) <= now:
-                    session.state = "expired"
-                    session.cancel_requested = True
-                elif cancelled:
-                    # A cancellation flag may race ahead of the session state.
-                    session.state = "cancelled"
-                    session.cancel_requested = True
-                # Otherwise preserve the failed/completed/expired terminal
-                # session state set by the competing execution.
-                session.updated_at = now
-                db.add(AuditEvent(
-                    id=str(uuid4()),
-                    owner_id=execution.owner_id,
-                    resource_id=session.id,
-                    action="sandbox_execution.late_completion_rejected",
-                ))
-                # Return a private sentinel to commit terminalization before
-                # the public method raises the same typed 409 as before.
+            execution, session = self._lock_worker_execution(db, execution_id)
+            now = utcnow()
+            self._require_worker_claim(execution, worker_id, observation.get("attempt"), now)
+            if self._reject_closed_completion(db, execution, session, now):
+                # Commit terminalization before the public method raises 409.
                 return {"_rejected_session_closed": True}
             rejection = self._reviewed_code_claim_denial(db, execution, session, now)
             if rejection is not None:
@@ -1002,6 +1087,7 @@ class SandboxRepository:
             elif observation.get("repository_test") is not None:
                 raise CoworkerError("sandbox_result_invalid", "Python executions cannot publish a repository receipt.", 409)
             artifact_manifest = None
+            stored_object = None
             if validated_artifact is not None:
                 artifact_body, artifact_sha = validated_artifact
                 account = db.scalar(select(Account).where(
@@ -1009,6 +1095,10 @@ class SandboxRepository:
                 ).with_for_update())
                 if account is None:
                     raise not_found()
+                now = utcnow()
+                self._require_worker_claim(execution, worker_id, observation.get("attempt"), now)
+                if self._reject_closed_completion(db, execution, session, now):
+                    return {"_rejected_session_closed": True}
                 if account.storage_bytes + len(artifact_body) > self.settings.max_account_bytes:
                     raise CoworkerError(
                         "storage_limit",
@@ -1024,7 +1114,6 @@ class SandboxRepository:
                     f"{execution.owner_id}/outputs/sandbox/"
                     f"{execution.id}/{artifact_sha}.html"
                 )
-                expires_at = now + timedelta(seconds=self.settings.sandbox_artifact_ttl_seconds)
                 try:
                     self.storage.put(
                         object_key,
@@ -1037,6 +1126,34 @@ class SandboxRepository:
                         "The interactive artifact could not be stored privately.",
                         503,
                     ) from None
+                stored_object = object_key
+            else:
+                # The completion audit has an Account FK. Take its implicit
+                # lock explicitly before the final clock; reviewed execution
+                # already owns Run, preserving Run -> Account ordering.
+                if db.scalar(select(Account.id).where(
+                    Account.id == execution.owner_id,
+                ).with_for_update(read=True, key_share=True)) is None:
+                    raise not_found()
+            # Database authority locks and private storage can both outlast
+            # the lease/session window. Publish metadata only after this check.
+            accepted = False
+            try:
+                now = utcnow()
+                self._require_worker_claim(execution, worker_id, observation.get("attempt"), now)
+                if self._reject_closed_completion(db, execution, session, now):
+                    return {"_rejected_session_closed": True}
+                accepted = True
+            finally:
+                if not accepted and stored_object is not None:
+                    try:
+                        self.storage.delete(stored_object)
+                    except Exception:
+                        # No metadata/accounting was published. The existing
+                        # orphan reconciliation sweep retries private cleanup.
+                        pass
+            if validated_artifact is not None:
+                expires_at = now + timedelta(seconds=self.settings.sandbox_artifact_ttl_seconds)
                 db.add(Artifact(
                     id=artifact_id,
                     task_id=None,
@@ -1107,7 +1224,6 @@ class SandboxRepository:
     def fail_execution(self, worker_id: str, execution_id: str, error_code: str, sandbox_destroyed: bool,
                        *, attempt: int | None = None) -> dict:
         self._require_enabled()
-        now = utcnow()
         allowed = {
             "sandbox_timeout",
             "sandbox_output_limit",
@@ -1128,33 +1244,18 @@ class SandboxRepository:
         if error_code not in allowed or sandbox_destroyed is not True:
             raise CoworkerError("sandbox_failure_invalid", "Sandbox failure evidence is invalid.", 409)
         with self.sessions.begin() as db:
-            execution = db.scalar(select(SandboxExecution).where(
-                SandboxExecution.id == execution_id,
-            ).with_for_update())
-            if execution is None:
+            execution, session = self._lock_worker_execution(db, execution_id)
+            if db.scalar(select(Account.id).where(
+                Account.id == execution.owner_id,
+            ).with_for_update(read=True, key_share=True)) is None:
                 raise not_found()
-            session = db.scalar(select(SandboxSession).where(
-                SandboxSession.id == execution.session_id,
-                SandboxSession.owner_id == execution.owner_id,
-            ).with_for_update())
-            if session is None:
-                raise not_found()
-            if (
-                execution.state != "running"
-                or execution.claimed_by != worker_id
-                or execution.lease_until is None
-                or aware(execution.lease_until) <= now
-                or (execution.kind == "repository_test" and (
-                    type(attempt) is not int or attempt != execution.attempts))
-            ):
-                raise CoworkerError(
-                    "sandbox_worker_claim_invalid",
-                    "This sandbox execution is not actively owned by this worker.",
-                    409,
-                )
+            now = utcnow()
+            self._require_worker_claim(execution, worker_id, attempt, now)
+            stopped = self._worker_stop_reason(execution, session, now)
             repository_evidence = self._repository_evidence(execution)
-            execution.state = "failed"
-            execution.error_code = error_code
+            if stopped is None:
+                execution.state = "failed"
+                execution.error_code = error_code
             execution.request_spec = {"source_scrubbed": True}
             execution.finished_at = now
             execution.lease_until = None
@@ -1171,8 +1272,9 @@ class SandboxRepository:
                 "sandbox_destroyed": True,
                 "output_trust": "untrusted",
             }
-            session.state = "failed" if execution.kind == "repository_test" else "prepared"
-            session.cleanup_state = "verified_destroyed"
+            if stopped is None:
+                session.state = "failed" if execution.kind == "repository_test" else "prepared"
+                session.cleanup_state = "verified_destroyed"
             session.updated_at = now
             db.add(AuditEvent(
                 id=str(uuid4()),

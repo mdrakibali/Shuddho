@@ -1,5 +1,6 @@
 """Concurrency guarantees must run against PostgreSQL, not SQLite."""
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
@@ -20,12 +21,16 @@ from services.coworker.database import session_factory
 from services.coworker.errors import CoworkerError
 from services.coworker.migrate import upgrade
 from services.coworker.models import (
+    Account,
     Connection,
     ConnectorCursor,
     ConnectorEvent,
     ConnectorReadGrant,
     ConnectorSnapshot,
     ConnectorSubscription,
+    Project,
+    SandboxExecution,
+    SandboxSession,
     utcnow,
 )
 from services.coworker.permission_gateway import PermissionGateway
@@ -1214,10 +1219,9 @@ def test_postgres_agent_sandbox_receipt_rechecks_exact_source_and_output_atomica
             invocation = db.get(ToolInvocation, invocation_id)
             invocation.arguments = {"source": original}
 
-        # Worker completion locks SandboxExecution before SandboxSession.
-        # Simulate an in-flight worker claim holding that row: Agent receipt
-        # must fail fast (SKIP LOCKED) instead of deadlocking or fabricating
-        # an observation while retaining the session lock.
+        # Simulate a busy execution, including an older in-flight worker.
+        # Agent receipt must fail fast (SKIP LOCKED) instead of deadlocking
+        # or fabricating an observation while retaining the session lock.
         with service.repository.sessions.begin() as locker:
             held = locker.scalar(select(SandboxExecution).where(
                 SandboxExecution.id == own_claim["id"],
@@ -1780,3 +1784,603 @@ def test_connector_event_sync_commit_serializes_with_reclaimed_claim(repository,
         )
     assert stale.value.code == "connector_event_claim_lost"
     assert reads.cursor(owner_id, grant_id)["cursor"] == "102"
+
+
+@pytest.fixture
+def sandbox_lifecycle(tmp_path):
+    """An owned private repository snapshot using the real PostgreSQL ledger."""
+    import hashlib
+    from test_coworker import account
+    from test_sandbox_control_plane import enable_sandbox
+    from services.coworker.container import Container
+    from services.coworker.fly_workspace import canonical_sha256
+    from services.coworker.models import Document, DocumentVersion, FlyWorkspaceManifest, ProjectResource, Workspace
+
+    url = os.environ["SHUDDHO_TEST_POSTGRES_URL"]
+    upgrade(url)
+    service = Container.create(Settings(
+        database_url=url, auth_issuer="https://identity.example.test/auth/v1",
+        environment="development", storage_backend="local", local_storage_path=tmp_path / "lifecycle",
+    ))
+    settings = replace(enable_sandbox(service), fly_repository_execution_enabled=True)
+    service.settings = service.sandbox.settings = settings
+    identity = account(service, "sandbox-lifecycle-" + str(uuid4()))
+    project_id, document_id, version_id = (str(uuid4()) for _ in range(3))
+    source = "import unittest\nclass Example(unittest.TestCase):\n def test_add(self):\n  self.assertEqual(2 + 2, 4)\n"
+    raw = source.encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    entry = {"path": "test_example.py", "document_id": document_id, "version_id": version_id,
+             "sha256": digest, "byte_size": len(raw), "origin": None}
+    manifest_digest = canonical_sha256({"repository": "owner/repo", "branch": "main",
+                                       "commit_sha": "a" * 40, "files": [entry]})
+    key = f"{identity}/inputs/{document_id}/{version_id}.txt"
+    service.storage.put(key, raw, "text/plain")
+    with service.repository.sessions.begin() as db:
+        workspace_id = db.scalar(select(Workspace.id).where(Workspace.owner_id == identity))
+        db.add(Project(id=project_id, owner_id=identity, name="Lifecycle fixture",
+                       idempotency_key=str(uuid4()), fingerprint="f" * 64))
+        db.add(Document(id=document_id, owner_id=identity, workspace_id=workspace_id, filename="test_example.py"))
+        db.flush()
+        db.add(DocumentVersion(id=version_id, document_id=document_id, owner_id=identity,
+                               version=1, kind="txt", byte_size=len(raw), sha256=digest,
+                               object_key=key, state="uploaded", expires_at=utcnow() + timedelta(hours=1)))
+        db.add(ProjectResource(project_id=project_id, owner_id=identity,
+                               resource_type="document", resource_id=document_id))
+        db.add(FlyWorkspaceManifest(id=str(uuid4()), owner_id=identity, project_id=project_id,
+                                    revision=1, repository="owner/repo", branch="main", commit_sha="a" * 40,
+                                    files=[entry], sha256=manifest_digest))
+    prepared = service.sandbox.prepare_repository_execution(
+        identity, project_id, 1, manifest_digest, None,
+        [{"path": "test_example.py", "content": source}],
+        [{"kind": "python_unittest", "files": ["test_example.py"]}], "lifecycle-" + str(uuid4()),
+    )
+    case = {"service": service, "owner": identity, "project_id": project_id,
+            "session_id": prepared["session_id"], "execution_id": prepared["execution"]["id"],
+            "worker": "lifecycle-" + str(uuid4())}
+    try:
+        yield case
+    finally:
+        try:
+            service.sandbox.cancel_for_cleanup(identity, prepared["session_id"])
+        except CoworkerError as error:
+            assert error.status_code == 404  # The erasure test may have removed the owner.
+        service.repository.sessions.kw["bind"].dispose()
+
+
+def _lifecycle_worker(case, action):
+    from test_fly_repository_worker import CONTRACT, observation
+    sandbox = case["service"].sandbox
+    if action == "claim":
+        return sandbox.claim_executions(case["worker"], 10, ["repository_test"], CONTRACT)
+    if action == "control":
+        return sandbox.worker_control(case["worker"], case["execution_id"], attempt=1)
+    if action == "fail":
+        return sandbox.fail_execution(case["worker"], case["execution_id"], "sandbox_execution_failed", True, attempt=1)
+    return sandbox.complete_execution(case["worker"], case["execution_id"], observation())
+
+
+def _lifecycle_claim(case):
+    assert any(row["id"] == case["execution_id"] for row in _lifecycle_worker(case, "claim"))
+
+
+@pytest.mark.parametrize("maintenance", ["cancel", "expire"])
+@pytest.mark.parametrize("action", ["control", "complete", "fail"])
+def test_postgres_sandbox_terminalization_does_not_deadlock_worker(sandbox_lifecycle, maintenance, action):
+    """Cancellation/expiry owns Session before a real worker asks for it."""
+    case = sandbox_lifecycle
+    service = case["service"]
+    _lifecycle_claim(case)
+    if maintenance == "expire":
+        with service.repository.sessions.begin() as db:
+            db.get(SandboxSession, case["session_id"]).expires_at = utcnow() - timedelta(seconds=1)
+    roles = {}
+    held, release, worker_waiting = Event(), Event(), Event()
+    engine = service.repository.sessions.kw["bind"]
+
+    def before(_connection, _cursor, statement, _parameters, _context, _many):
+        if (roles.get(get_ident()) == "worker" and statement.startswith("SELECT")
+                and "cw_sandbox_sessions" in statement and "FOR UPDATE" in statement.upper()):
+            worker_waiting.set()
+
+    def after(_connection, _cursor, statement, _parameters, _context, _many):
+        if (roles.get(get_ident()) == "maintenance" and statement.startswith("SELECT")
+                and "cw_sandbox_sessions" in statement and "FOR UPDATE" in statement.upper()
+                and not held.is_set()):
+            held.set()
+            assert release.wait(timeout=8), "test did not release maintenance"
+
+    def maintain():
+        roles[get_ident()] = "maintenance"
+        if maintenance == "cancel":
+            return service.sandbox.cancel_for_cleanup(case["owner"], case["session_id"])
+        return service.sandbox.get(case["owner"], case["session_id"])
+
+    def work():
+        roles[get_ident()] = "worker"
+        try:
+            return _lifecycle_worker(case, action)
+        except CoworkerError as error:
+            return error
+
+    event.listen(engine, "before_cursor_execute", before)
+    event.listen(engine, "after_cursor_execute", after)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            maintained = pool.submit(maintain)
+            try:
+                assert held.wait(timeout=5)
+                working = pool.submit(work)
+                assert worker_waiting.wait(timeout=5)
+            finally:
+                release.set()
+            assert maintained.result(timeout=10)["state"] == ("cancelled" if maintenance == "cancel" else "expired")
+            outcome = working.result(timeout=10)
+    finally:
+        release.set()
+        event.remove(engine, "before_cursor_execute", before)
+        event.remove(engine, "after_cursor_execute", after)
+    if action == "control":
+        assert outcome["action"] == "stop"
+    else:
+        assert isinstance(outcome, CoworkerError)
+        assert outcome.code == "sandbox_worker_claim_invalid"
+    with service.repository.sessions() as db:
+        execution = db.get(SandboxExecution, case["execution_id"])
+        assert execution.state == ("cancelled" if maintenance == "cancel" else "failed")
+        assert execution.request_spec == {"source_scrubbed": True}
+        assert execution.lease_until is None and execution.claimed_by is None
+        assert execution.result == {}
+
+
+@pytest.mark.parametrize("action,blocked,deadline", [
+    (action, blocked, deadline)
+    for action in ("control", "complete")
+    for blocked in ("session", "project")
+    for deadline in ("session", "lease")
+] + [("claim", "project", "session"), ("fail", "session", "lease")])
+def test_postgres_sandbox_deadline_rechecked_after_lock_wait(sandbox_lifecycle, monkeypatch, action, blocked, deadline):
+    """Authority must be current after either worker or workspace locks settle."""
+    import services.coworker.sandbox as sandbox_module
+    case = sandbox_lifecycle
+    service = case["service"]
+    if action != "claim":
+        _lifecycle_claim(case)
+    start = utcnow()
+    current = [start]
+    with service.repository.sessions.begin() as db:
+        db.get(SandboxSession, case["session_id"]).expires_at = start + timedelta(seconds=2 if deadline == "session" else 60)
+        if action != "claim":
+            db.get(SandboxExecution, case["execution_id"]).lease_until = start + timedelta(seconds=2 if deadline == "lease" else 60)
+    monkeypatch.setattr(sandbox_module, "utcnow", lambda: current[0])
+    model = SandboxSession if blocked == "session" else Project
+    row_id = case["session_id"] if blocked == "session" else case["project_id"]
+    waiting = Event()
+    worker_thread = []
+    engine = service.repository.sessions.kw["bind"]
+
+    def observe(_connection, _cursor, statement, _parameters, _context, _many):
+        if (worker_thread and get_ident() == worker_thread[0] and statement.startswith("SELECT")
+                and model.__tablename__ in statement and "FOR UPDATE" in statement.upper()):
+            waiting.set()
+
+    def work():
+        worker_thread.append(get_ident())
+        try:
+            return _lifecycle_worker(case, action)
+        except CoworkerError as error:
+            return error
+
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with service.repository.sessions.begin() as locker:
+                assert locker.scalar(select(model).where(model.id == row_id).with_for_update()) is not None
+                working = pool.submit(work)
+                assert waiting.wait(timeout=5)
+                current[0] = start + timedelta(seconds=3)
+            outcome = working.result(timeout=10)
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
+    if action == "claim":
+        assert not any(row["id"] == case["execution_id"] for row in outcome)
+    elif action == "control" and deadline == "session":
+        assert outcome["action"] == "stop"
+    else:
+        assert isinstance(outcome, CoworkerError), "Expired authority must not publish a result or renew a lease"
+        assert outcome.code in {"sandbox_worker_claim_invalid", "sandbox_session_closed"}
+    with service.repository.sessions() as db:
+        execution = db.get(SandboxExecution, case["execution_id"])
+        assert execution.state != "succeeded"
+        assert execution.result == {}
+
+
+@pytest.mark.parametrize("locked_model", [SandboxSession, SandboxExecution])
+def test_postgres_sandbox_account_erasure_rejects_busy_worker_without_waiting(sandbox_lifecycle, locked_model):
+    """Erasure holds Account and must not block on a worker holding its rows."""
+    case = sandbox_lifecycle
+    service = case["service"]
+    _lifecycle_claim(case)
+    with service.repository.sessions.begin() as db:
+        db.get(SandboxSession, case["session_id"]).expires_at = utcnow() - timedelta(seconds=1)
+    row_id = case["session_id"] if locked_model is SandboxSession else case["execution_id"]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with service.repository.sessions.begin() as locker:
+            assert locker.scalar(select(locked_model).where(locked_model.id == row_id).with_for_update()) is not None
+            erasing = pool.submit(service.retention.erase_account, case["owner"])
+            with pytest.raises(CoworkerError) as busy:
+                erasing.result(timeout=2)
+            assert busy.value.code == "account_active"
+            with service.repository.sessions() as db:
+                assert db.get(Account, case["owner"]) is not None
+                assert db.get(Project, case["project_id"]) is not None
+                assert db.get(SandboxExecution, case["execution_id"]) is not None
+    service.sandbox.cancel_for_cleanup(case["owner"], case["session_id"])
+    assert service.retention.erase_account(case["owner"])["database_erased"] is True
+
+
+def _wait_for_postgres_lock(engine, pid):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with engine.connect() as observer:
+            waiting = observer.scalar(text(
+                "SELECT wait_event_type FROM pg_stat_activity WHERE pid=:pid"
+            ), {"pid": pid})
+        if waiting == "Lock":
+            return
+        time.sleep(0.01)
+    pytest.fail("The concurrent operation did not reach a PostgreSQL lock wait")
+
+
+@pytest.mark.parametrize("action", ["control", "complete"])
+def test_postgres_sandbox_cancellation_is_not_a_deadlock_victim(sandbox_lifecycle, action):
+    """Reverse the wait order: baseline aborts cancellation and accepts work."""
+    case = sandbox_lifecycle
+    service = case["service"]
+    _lifecycle_claim(case)
+    roles = {}
+    held, release, cancelling = Event(), Event(), Event()
+    cancel_pid = []
+    engine = service.repository.sessions.kw["bind"]
+
+    def before(connection, _cursor, statement, _parameters, _context, _many):
+        if (roles.get(get_ident()) == "cancel" and statement.startswith("SELECT")
+                and "cw_sandbox_sessions" in statement and "FOR UPDATE" in statement.upper()):
+            cancel_pid.append(connection.connection.driver_connection.info.backend_pid)
+            cancelling.set()
+
+    def after(_connection, _cursor, statement, _parameters, _context, _many):
+        if (roles.get(get_ident()) == "worker" and statement.startswith("SELECT")
+                and "cw_sandbox_executions" in statement and "FOR UPDATE" in statement.upper()
+                and not held.is_set()):
+            held.set()
+            assert release.wait(timeout=8)
+
+    def work():
+        roles[get_ident()] = "worker"
+        return _lifecycle_worker(case, action)
+
+    def cancel():
+        roles[get_ident()] = "cancel"
+        return service.sandbox.cancel_for_cleanup(case["owner"], case["session_id"])
+
+    event.listen(engine, "before_cursor_execute", before)
+    event.listen(engine, "after_cursor_execute", after)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            working = pool.submit(work)
+            try:
+                assert held.wait(timeout=5)
+                cancelled = pool.submit(cancel)
+                assert cancelling.wait(timeout=5)
+                _wait_for_postgres_lock(engine, cancel_pid[0])
+            finally:
+                release.set()
+            result = cancelled.result(timeout=10)
+            outcome = working.result(timeout=10)
+    finally:
+        release.set()
+        event.remove(engine, "before_cursor_execute", before)
+        event.remove(engine, "after_cursor_execute", after)
+    # Completion owning both locks may legitimately win. Neither API may
+    # abort with a database error or claim that cancelled work succeeded.
+    with service.repository.sessions() as db:
+        execution = db.get(SandboxExecution, case["execution_id"])
+        session = db.get(SandboxSession, case["session_id"])
+        if action == "control":
+            assert outcome["action"] == "continue"
+            assert result["state"] == session.state == "cancelled"
+            assert execution.state == "cancelled" and session.cancel_requested
+        else:
+            assert outcome["state"] == execution.state == "succeeded"
+            assert result["state"] == session.state == "completed"
+        assert execution.lease_until is None
+        assert execution.request_spec == {"source_scrubbed": True}
+
+
+def test_postgres_sandbox_completion_and_project_deletion_share_account_order(sandbox_lifecycle):
+    """The worker audit's Account FK must not invert Account -> Project."""
+    case = sandbox_lifecycle
+    service = case["service"]
+    service.projects.settings = replace(service.settings, projects_enabled=True, conversations_enabled=True)
+    _lifecycle_claim(case)
+    roles = {}
+    held, release, deleting = Event(), Event(), Event()
+    deletion_pid = []
+    engine = service.repository.sessions.kw["bind"]
+
+    def before(connection, _cursor, statement, _parameters, _context, _many):
+        if (roles.get(get_ident()) == "delete" and statement.startswith("SELECT")
+                and "cw_accounts" in statement and "FOR UPDATE" in statement.upper()):
+            deletion_pid.append(connection.connection.driver_connection.info.backend_pid)
+            deleting.set()
+
+    def after(_connection, _cursor, statement, _parameters, _context, _many):
+        if (roles.get(get_ident()) == "worker" and statement.startswith("SELECT")
+                and "cw_projects" in statement and "FOR UPDATE" in statement.upper()
+                and not held.is_set()):
+            held.set()
+            assert release.wait(timeout=8)
+
+    def complete():
+        roles[get_ident()] = "worker"
+        return _lifecycle_worker(case, "complete")
+
+    def delete_project():
+        roles[get_ident()] = "delete"
+        return service.projects.delete(case["owner"], case["project_id"], 1)
+
+    event.listen(engine, "before_cursor_execute", before)
+    event.listen(engine, "after_cursor_execute", after)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            completed = pool.submit(complete)
+            try:
+                assert held.wait(timeout=5)
+                deleted = pool.submit(delete_project)
+                assert deleting.wait(timeout=5)
+                _wait_for_postgres_lock(engine, deletion_pid[0])
+            finally:
+                release.set()
+            assert completed.result(timeout=10)["state"] == "succeeded"
+            assert deleted.result(timeout=10)["message"]
+    finally:
+        release.set()
+        event.remove(engine, "before_cursor_execute", before)
+        event.remove(engine, "after_cursor_execute", after)
+    with service.repository.sessions() as db:
+        assert db.get(Project, case["project_id"]).deleted is True
+
+
+@pytest.mark.parametrize("boundary", ["audit_account", "artifact_account", "artifact_storage"])
+def test_postgres_sandbox_legacy_completion_checks_final_authority(sandbox_lifecycle, monkeypatch, boundary):
+    """Both implicit audit locks and private output I/O precede final expiry checks."""
+    import services.coworker.sandbox as sandbox_module
+    from services.coworker.models import Artifact
+    from services.coworker.sandbox_schemas import SandboxExecutionCreate
+    from test_sandbox_control_plane import create_session, create_interactive_session, completion_observation
+    case = sandbox_lifecycle
+    service = case["service"]
+    create = create_session if boundary == "audit_account" else create_interactive_session
+    session = create(service, case["owner"])
+    execution = service.sandbox.prepare_execution(case["owner"], session["id"], SandboxExecutionCreate(source="print(1)"))
+    worker = "legacy-lifecycle-" + str(uuid4())
+    assert any(row["id"] == execution["id"] for row in service.sandbox.claim_executions(worker, 10))
+    start = utcnow()
+    current = [start]
+    with service.repository.sessions.begin() as db:
+        db.get(SandboxExecution, execution["id"]).lease_until = start + timedelta(seconds=2)
+        before_bytes = db.get(Account, case["owner"]).storage_bytes
+    monkeypatch.setattr(sandbox_module, "utcnow", lambda: current[0])
+    html = b"<html><body><p>private</p></body></html>" if boundary != "audit_account" else None
+    observed = completion_observation(html)
+    engine = service.repository.sessions.kw["bind"]
+    worker_pid = []
+    started = Event()
+    worker_thread = []
+    stored = []
+    original_put = service.storage.put
+
+    def put(key, body, content_type):
+        original_put(key, body, content_type)
+        stored.append(key)
+        current[0] = start + timedelta(seconds=3)
+
+    def observe(connection, _cursor, _statement, _parameters, _context, _many):
+        if worker_thread and get_ident() == worker_thread[0] and not started.is_set():
+            worker_pid.append(connection.connection.driver_connection.info.backend_pid)
+            started.set()
+
+    def complete():
+        worker_thread.append(get_ident())
+        return service.sandbox.complete_execution(worker, execution["id"], observed)
+
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        if boundary == "artifact_storage":
+            monkeypatch.setattr(service.storage, "put", put)
+            with pytest.raises(CoworkerError) as denied:
+                complete()
+        else:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with service.repository.sessions.begin() as locker:
+                    locker.scalar(select(Account).where(Account.id == case["owner"]).with_for_update())
+                    working = pool.submit(complete)
+                    assert started.wait(timeout=5)
+                    _wait_for_postgres_lock(engine, worker_pid[0])
+                    current[0] = start + timedelta(seconds=3)
+                with pytest.raises(CoworkerError) as denied:
+                    working.result(timeout=10)
+        assert denied.value.code == "sandbox_worker_claim_invalid"
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
+        service.sandbox.cancel_for_cleanup(case["owner"], session["id"])
+    with service.repository.sessions() as db:
+        assert db.get(SandboxExecution, execution["id"]).state != "succeeded"
+        assert db.scalar(select(Artifact.id).where(Artifact.sandbox_execution_id == execution["id"])) is None
+        assert db.get(Account, case["owner"]).storage_bytes == before_bytes
+    for key in stored:
+        with pytest.raises(FileNotFoundError):
+            service.storage.get(key, 65536)
+
+
+@pytest.mark.parametrize("closed_state", ["expired", "failed", "completed"])
+def test_postgres_sandbox_late_legacy_failure_preserves_terminal_session(sandbox_lifecycle, closed_state):
+    from services.coworker.sandbox_schemas import SandboxExecutionCreate
+    from test_sandbox_control_plane import create_session
+    case = sandbox_lifecycle
+    service = case["service"]
+    session = create_session(service, case["owner"])
+    execution = service.sandbox.prepare_execution(case["owner"], session["id"], SandboxExecutionCreate(source="print(1)"))
+    worker = "late-failure-" + str(uuid4())
+    assert any(row["id"] == execution["id"] for row in service.sandbox.claim_executions(worker, 10))
+    with service.repository.sessions.begin() as db:
+        db.get(SandboxSession, session["id"]).state = closed_state
+    service.sandbox.fail_execution(worker, execution["id"], "sandbox_execution_failed", True)
+    with service.repository.sessions() as db:
+        assert db.get(SandboxSession, session["id"]).state == closed_state
+        assert db.get(SandboxExecution, execution["id"]).state == "failed"
+
+
+def test_postgres_sandbox_batch_rechecks_earlier_source_expiry(sandbox_lifecycle, monkeypatch):
+    import services.coworker.sandbox as sandbox_module
+    import services.coworker.fly_workspace as workspace_module
+    from services.coworker.models import DocumentVersion
+    from services.coworker.sandbox_schemas import SandboxExecutionCreate
+    from test_fly_repository_worker import CONTRACT
+    from test_sandbox_control_plane import create_session
+    case = sandbox_lifecycle
+    service = case["service"]
+    later_session = create_session(service, case["owner"])
+    later = service.sandbox.prepare_execution(case["owner"], later_session["id"], SandboxExecutionCreate(source="print(2)"))
+    start = utcnow()
+    current = [start]
+    with service.repository.sessions.begin() as db:
+        for version in db.scalars(select(DocumentVersion).where(DocumentVersion.owner_id == case["owner"])):
+            version.expires_at = start + timedelta(seconds=2)
+    monkeypatch.setattr(sandbox_module, "utcnow", lambda: current[0])
+    monkeypatch.setattr(workspace_module, "utcnow", lambda: current[0])
+    original = service.sandbox._reviewed_code_claim_denial
+
+    def later_candidate(db, execution, session, now):
+        if execution.id == later["id"]:
+            current[0] = start + timedelta(seconds=3)
+        return original(db, execution, session, now)
+
+    monkeypatch.setattr(service.sandbox, "_reviewed_code_claim_denial", later_candidate)
+    try:
+        claimed = service.sandbox.claim_executions(case["worker"], 10, ["python", "repository_test"], CONTRACT)
+        assert [row["id"] for row in claimed] == [later["id"]]
+        with service.repository.sessions() as db:
+            first = db.get(SandboxExecution, case["execution_id"])
+            assert first.state == "failed" and first.error_code == "fly_workspace_source_expired"
+            assert first.request_spec == {"source_scrubbed": True}
+            assert first.claimed_by is None and first.lease_until is None
+    finally:
+        service.sandbox.cancel_for_cleanup(case["owner"], later_session["id"])
+
+
+def test_postgres_sandbox_batch_expiry_keeps_reclaimed_cleanup_required(sandbox_lifecycle, monkeypatch):
+    import services.coworker.sandbox as sandbox_module
+    from services.coworker.sandbox_schemas import SandboxExecutionCreate
+    from test_sandbox_control_plane import create_session
+    case = sandbox_lifecycle
+    service = case["service"]
+    session = create_session(service, case["owner"])
+    first = service.sandbox.prepare_execution(case["owner"], session["id"], SandboxExecutionCreate(source="print(3)"))
+    assert any(row["id"] == first["id"] for row in service.sandbox.claim_executions("prior-" + str(uuid4()), 10))
+    second = service.sandbox.prepare_execution(case["owner"], session["id"], SandboxExecutionCreate(source="print(4)"))
+    start = utcnow()
+    current = [start]
+    with service.repository.sessions.begin() as db:
+        db.get(SandboxSession, session["id"]).expires_at = start + timedelta(seconds=2)
+        db.get(SandboxExecution, first["id"]).lease_until = start - timedelta(seconds=1)
+    monkeypatch.setattr(sandbox_module, "utcnow", lambda: current[0])
+    original = service.sandbox._reviewed_code_claim_denial
+
+    def later_candidate(db, execution, current_session, now):
+        if execution.id == second["id"]:
+            current[0] = start + timedelta(seconds=3)
+        return original(db, execution, current_session, now)
+
+    monkeypatch.setattr(service.sandbox, "_reviewed_code_claim_denial", later_candidate)
+    assert service.sandbox.claim_executions(case["worker"], 10) == []
+    with service.repository.sessions() as db:
+        parent = db.get(SandboxSession, session["id"])
+        assert parent.state == "expired" and parent.cleanup_state == "required"
+        assert [db.get(SandboxExecution, row["id"]).attempts for row in (first, second)] == [2, 1]
+        assert all(db.get(SandboxExecution, row["id"]).lease_until is None for row in (first, second))
+
+
+def test_postgres_sandbox_mixed_claim_defers_busy_review_without_consuming_attempt(sandbox_lifecycle):
+    from test_agent_code_proposal_persistence import sample_proposal, enable_reviewed_dispatch
+    from test_fly_github_repository import _enabled as enable_fly
+    from test_fly_repository_worker import CONTRACT
+    from services.coworker.agent_schemas import AgentRunCreate
+    from services.coworker.code_proposal_schemas import CodeComputeLimits, CodeProposalHumanDecision
+    case = sandbox_lifecycle
+    service = case["service"]
+    service.settings = replace(service.settings, fly_code_generation_enabled=True,
+                               deepseek_api_key="test-only-no-provider-call", agent_sandbox_tool_enabled=True)
+    enable_fly(service)
+    enable_reviewed_dispatch(service)
+    run, _ = service.agent.create(case["owner"], AgentRunCreate(goal="Review exactly this isolated computation."), str(uuid4()))
+    policy = service.settings
+    proposal = sample_proposal(case["owner"], run["id"]).model_copy(update={"limits": CodeComputeLimits(
+        cpu_seconds=policy.sandbox_cpu_seconds, wall_seconds=policy.sandbox_wall_seconds,
+        memory_mb=policy.sandbox_memory_mb, disk_mb=policy.sandbox_disk_mb,
+        stdout_bytes=policy.sandbox_max_output_bytes,
+    )})
+    saved, _ = service.agent.prepare_code_proposal(case["owner"], run["id"], proposal, str(uuid4()))
+    service.agent.decide_code_proposal(case["owner"], run["id"], saved["id"], CodeProposalHumanDecision(
+        review_sha256=proposal.review_sha256(), decision="approve", expires_at=proposal.expires_at,
+    ))
+    reviewed, _ = service.sandbox.dispatch_reviewed_proposal(case["owner"], run["id"], saved["id"], proposal.review_sha256())
+    roles = {}
+    held, release, planning = Event(), Event(), Event()
+    planner_pid = []
+    engine = service.repository.sessions.kw["bind"]
+
+    def before(connection, _cursor, statement, _parameters, _context, _many):
+        if (roles.get(get_ident()) == "planner" and statement.startswith("SELECT")
+                and "cw_accounts" in statement and "FOR UPDATE" in statement.upper()):
+            planner_pid.append(connection.connection.driver_connection.info.backend_pid)
+            planning.set()
+
+    def after(_connection, _cursor, statement, _parameters, _context, _many):
+        if (roles.get(get_ident()) == "claim" and statement.startswith("SELECT")
+                and "cw_projects" in statement and "FOR UPDATE" in statement.upper() and not held.is_set()):
+            held.set()
+            assert release.wait(timeout=8)
+
+    def claim():
+        roles[get_ident()] = "claim"
+        return service.sandbox.claim_executions(case["worker"], 10, ["python", "repository_test"], CONTRACT)
+
+    def reserve():
+        roles[get_ident()] = "planner"
+        return service.agent.reserve_planner(run["id"], 1)
+
+    event.listen(engine, "before_cursor_execute", before)
+    event.listen(engine, "after_cursor_execute", after)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claiming = pool.submit(claim)
+            try:
+                assert held.wait(timeout=5)
+                planner = pool.submit(reserve)
+                assert planning.wait(timeout=5)
+                _wait_for_postgres_lock(engine, planner_pid[0])
+            finally:
+                release.set()
+            assert [row["id"] for row in claiming.result(timeout=10)] == [case["execution_id"]]
+            planner.result(timeout=10)
+    finally:
+        release.set()
+        event.remove(engine, "before_cursor_execute", before)
+        event.remove(engine, "after_cursor_execute", after)
+    with service.repository.sessions() as db:
+        execution = db.get(SandboxExecution, reviewed["execution"]["id"])
+        assert execution.state == "prepared" and execution.attempts == 0
+        assert execution.claimed_by is None and execution.lease_until is None
+    assert [row["id"] for row in claim()] == [reviewed["execution"]["id"]]
+    service.sandbox.cancel_for_cleanup(case["owner"], reviewed["session_id"])
