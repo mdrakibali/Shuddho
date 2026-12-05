@@ -43,3 +43,7 @@ This task does not prove Bangla content quality, operate a schedule or establish
 
 - **Residual risks:** Human language quality and actual scheduled output need operated evidence. This is a creation-form fix; existing automations keep their stored language.
 - **Next exact action:** Independent diff review, publish this bounded change, read back required CI for the final revision, then collect authorized bilingual schedule evidence with the remaining Package 04A prerequisites.
+
+## PR review and current-main conflict resolution — 6 December 2026
+
+Current-main conflict review on 6 December: merge `ae31abda84f08293773bb78d9dea4cfad8122def` into this PR without rewriting its existing history. The only conflict was the prepended progress log; both the PR record and all incoming WP03 records are retained. Application and regression-test blobs match the pre-merge PR. Fresh merged-tree verification: 269 frontend tests passed with zero skips; TypeScript/Vite production build passed. Hosted checks must run on the new published head; independent maintainer approval remains required.
