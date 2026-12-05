@@ -4,7 +4,7 @@
 - **Dependency:** the existing private Fly workspace source in draft #1040. Base `65386d5af842f076c37e58219264c711a40cc76a`, tree `a83f31c1004b6539b41cf506d64ec752fdb97726`, matches published `e6122b95b4747a38549925a6ff5edab7d62294ca`.
 - **Branch:** `fix/rukh-03-sandbox-lifecycle-20261206`.
 - **Reuse:** existing `SandboxSession`, `SandboxExecution`, worker claims, exact review/source validation, Account erasure and mandatory PostgreSQL tests. No schema, capability, budget or approval change.
-- **Files:** `services/coworker/sandbox.py`, `services/coworker/retention.py`, `services/coworker/agent_repository.py` (lock-order comment only), `tests/test_coworker_postgres.py`, this contract and `PROGRESS.md`.
+- **Files:** `services/coworker/sandbox.py`, `services/coworker/retention.py`, `services/coworker/agent_repository.py` (lock-order comment only), `tests/test_coworker_postgres.py`, `tests/test_fly_repository_worker.py` (regression consolidation), this contract and `PROGRESS.md`.
 
 ## Reproduction and acceptance
 
@@ -46,7 +46,7 @@ Worker/container process code is a separate slice. Repository unittest reports r
 | Level | Status | Evidence |
 | --- | --- | --- |
 | Implemented | Complete for this scope | Existing lifecycle locks, clocks and erasure fence repaired |
-| Repository verification | Focused local checks passed; final-head CI pending | 70 mandatory PostgreSQL cases after the final correction; earlier 279-case and final 140-case focused scopes have zero skips and passed their module gates |
+| Repository verification | Focused local checks passed; final-head CI pending | Current regression consolidation: 85 worker cases and 76 PostgreSQL cases, zero skips, both module gates passed. Earlier 70/279/140-case scopes are historical and overlap. |
 | Staging-verified | No | Not operated |
 | Production-qualified | No | Not operated |
 | Activated | No | No flag or capability change |
@@ -69,3 +69,28 @@ Review of overlapping existing PR #1044 reproduced one remaining persistence cas
 Source fix `79a82577679a5be69312a154f5581adf0793bddf` passed the full **70-case PostgreSQL 18.6 UTC module** and **140 focused control-plane/Fly-worker cases**, each with zero skips; all relevant module gates passed. Independent bounded review found no blocker. Reports: `/tmp/rukh-claim-selection-expiry-postgres.xml`, `/tmp/rukh-claim-selection-expiry-focused.xml`, with the original two-case RED at `/tmp/rukh-claim-selection-expiry-red.xml`. The new regression reads persisted rows directly, without a get/list call that could conceal missing expiry finalization.
 
 Final local integration `f82310cafa4096f9c37c5b9b74771adf8a061acc` preserves current #1040 source at published `5190fc10e8da1832fb4acdaa08125e7d0cd1c1a9`. That prerequisite's actual [container job](https://github.com/rumman52/Shuddho/actions/runs/47565461338/job/145816135206) passed one outer test and eight controlled inner isolation cases with zero skips; artifact `15951403817` was downloaded and inspected. It is independent image-boundary evidence, not a lifecycle staging/recovery claim. Current-head full CI and maintainer approval for this follow-up remain required.
+
+## Existing regression consolidation — 6 December 2026 (Asia/Dhaka)
+
+This test-only continuation starts from published #1051 `1a2ed32a864418807a0d8c8370153822370b0853`, already based on #1040 `5190fc10e8da1832fb4acdaa08125e7d0cd1c1a9`. Local branch: `test/rukh-fly-lifecycle-regressions-20261206`. Preserve this implementation instead of merging competing #1044/#1048 production changes. Only the two existing test modules, this contract and `PROGRESS.md` change; production, worker/container, isolation and CI files are byte-identical to the base.
+
+Worker-test provenance is #1044 `56e57e2624b0f8403c3db60a5e8415ba94613a47`, `tests/test_fly_repository_worker.py` blob `8340ee5e3f6eb874fd336d992fd3cabc8268a83c`: eight existing functions cover 22 parameterized row/source deadline, delayed-valid, final-batch source-expiry/read-budget, later-sibling revocation and live-batch cases. The source, authority, lease, receipt and durable-state assertions are preserved. Only cleanup expectations are adapted to this implementation's existing semantics.
+
+The PostgreSQL race coverage comes from #1048 `8540da083ce6d08f99c41e1c9e9443fe59ccb969`, `tests/test_coworker_postgres.py` blob `4f1d4e61a28b44a63090314d9db48809708c6fbd`. Extend the current matrix to repository tests and legacy Python, cancellation and expiry, and control/completion/failure: twelve cases in one matrix, adding six legacy cases without duplicating the six repository cases. Reassert persisted Session state, cancellation and cleanup alongside the existing execution-state, source-scrub, lease/claim and empty-result checks. Legacy control/failure omit the repository-only attempt argument; legacy completion uses its existing typed observation.
+
+Inherited-case execution distinguished contract changes from authority failures. The original fifteen boundary cases on unchanged #1051 produced **13 passed / 2 failed / zero skips**; both failures expected no cleanup for an undispatched expired claim, whereas the existing contract conservatively requires cleanup. The seven additional unchanged batch cases produced **4 passed / 3 failed / zero skips**, again at cleanup assertions. An initial blanket adaptation then produced **83 passed / 2 failed / zero skips** in the complete worker module: the earlier, fully verified candidate requires cleanup when rejected at final batch publication, while the later candidate rejected during its own first source verification remains `not_required`. The final test asserts that exact ordered `required` / `not_required` pair, preserving every source/state/lease/read-budget assertion. No set of alternative acceptable outcomes or production change was introduced.
+
+Final verification on Python 3.12.16: **85 worker tests passed in 8.46 seconds** and **76 PostgreSQL tests passed in 12.23 seconds**, each with zero failures, errors or skips; both required-module JUnit gates passed. PostgreSQL was an existing local 18.7 binary, a disposable loopback cluster, and verified UTC timezone. Its process stopped and data directory was removed after the run. An earlier 76-case run before the legacy argument fidelity adjustment also passed and is retained separately. Both changed test modules compile, and `git diff --check` passes. Independent automated final review found no blocker after verifying the exact cleanup distinction and legacy argument fidelity; exact published-head CI and independent maintainer approval remain required.
+
+Evidence is retained under `/workspace/scratch/476122c6c31d/verification/pr1051-regression-consolidation/`: `batch-inherited.xml`, `worker-before-expectation-refinement.xml`, `postgres-before-legacy-attempt.xml`, final `worker.xml` / `postgres.xml`, matching logs, `mandatory-gates.json` and the disposable-cluster runner/logs. The independently run fifteen-case packet remains under `/workspace/scratch/476122c6c31d/verification/pr1051-existing-deadline-compatibility/`, including exact source provenance. These overlapping runs are not an aggregate qualification total.
+
+Reproduce the affected checks with the coworker environment and a dedicated local PostgreSQL URL configured as above:
+
+```bash
+python -m pytest tests/test_fly_repository_worker.py -q -rs --junitxml=/tmp/fly-lifecycle-worker.xml
+TZ=UTC python -m pytest tests/test_coworker_postgres.py -q -rs --junitxml=/tmp/fly-lifecycle-postgres.xml
+python -m scripts.mandatory_test_gate /tmp/fly-lifecycle-worker.xml --required-module tests.test_fly_repository_worker
+python -m scripts.mandatory_test_gate /tmp/fly-lifecycle-postgres.xml --required-module tests.test_coworker_postgres
+```
+
+This continuation does not execute or qualify the worker container, hosted recovery, a trusted test profile or staging. Existing selected-candidate, matching API/persistent-worker/schema and operator-scope prerequisites remain; no deployment, provider call, runtime flag or activation changes.

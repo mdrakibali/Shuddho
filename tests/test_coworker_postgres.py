@@ -1787,14 +1787,15 @@ def test_connector_event_sync_commit_serializes_with_reclaimed_claim(repository,
 
 
 @pytest.fixture
-def sandbox_lifecycle(tmp_path):
-    """An owned private repository snapshot using the real PostgreSQL ledger."""
+def sandbox_lifecycle(tmp_path, request):
+    """An owned sandbox execution using the real PostgreSQL ledger."""
     import hashlib
     from test_coworker import account
-    from test_sandbox_control_plane import enable_sandbox
+    from test_sandbox_control_plane import create_session, enable_sandbox
     from services.coworker.container import Container
     from services.coworker.fly_workspace import canonical_sha256
     from services.coworker.models import Document, DocumentVersion, FlyWorkspaceManifest, ProjectResource, Workspace
+    from services.coworker.sandbox_schemas import SandboxExecutionCreate
 
     url = os.environ["SHUDDHO_TEST_POSTGRES_URL"]
     upgrade(url)
@@ -1829,14 +1830,22 @@ def sandbox_lifecycle(tmp_path):
         db.add(FlyWorkspaceManifest(id=str(uuid4()), owner_id=identity, project_id=project_id,
                                     revision=1, repository="owner/repo", branch="main", commit_sha="a" * 40,
                                     files=[entry], sha256=manifest_digest))
-    prepared = service.sandbox.prepare_repository_execution(
-        identity, project_id, 1, manifest_digest, None,
-        [{"path": "test_example.py", "content": source}],
-        [{"kind": "python_unittest", "files": ["test_example.py"]}], "lifecycle-" + str(uuid4()),
-    )
+    execution_kind = getattr(request, "param", "repository_test")
+    if execution_kind == "python":
+        legacy_session = create_session(service, identity)
+        legacy_execution = service.sandbox.prepare_execution(
+            identity, legacy_session["id"], SandboxExecutionCreate(source="print('legacy lifecycle')"),
+        )
+        prepared = {"session_id": legacy_session["id"], "execution": legacy_execution}
+    else:
+        prepared = service.sandbox.prepare_repository_execution(
+            identity, project_id, 1, manifest_digest, None,
+            [{"path": "test_example.py", "content": source}],
+            [{"kind": "python_unittest", "files": ["test_example.py"]}], "lifecycle-" + str(uuid4()),
+        )
     case = {"service": service, "owner": identity, "project_id": project_id,
             "session_id": prepared["session_id"], "execution_id": prepared["execution"]["id"],
-            "worker": "lifecycle-" + str(uuid4())}
+            "worker": "lifecycle-" + str(uuid4()), "execution_kind": execution_kind}
     try:
         yield case
     finally:
@@ -1849,14 +1858,17 @@ def sandbox_lifecycle(tmp_path):
 
 def _lifecycle_worker(case, action):
     from test_fly_repository_worker import CONTRACT, observation
+    from test_sandbox_control_plane import completion_observation
     sandbox = case["service"].sandbox
+    attempt_kwargs = {"attempt": 1} if case["execution_kind"] == "repository_test" else {}
     if action == "claim":
-        return sandbox.claim_executions(case["worker"], 10, ["repository_test"], CONTRACT)
+        return sandbox.claim_executions(case["worker"], 10, [case["execution_kind"]], CONTRACT)
     if action == "control":
-        return sandbox.worker_control(case["worker"], case["execution_id"], attempt=1)
+        return sandbox.worker_control(case["worker"], case["execution_id"], **attempt_kwargs)
     if action == "fail":
-        return sandbox.fail_execution(case["worker"], case["execution_id"], "sandbox_execution_failed", True, attempt=1)
-    return sandbox.complete_execution(case["worker"], case["execution_id"], observation())
+        return sandbox.fail_execution(case["worker"], case["execution_id"], "sandbox_execution_failed", True, **attempt_kwargs)
+    observed = observation() if case["execution_kind"] == "repository_test" else completion_observation()
+    return sandbox.complete_execution(case["worker"], case["execution_id"], observed)
 
 
 def _lifecycle_claim(case):
@@ -1865,6 +1877,7 @@ def _lifecycle_claim(case):
 
 @pytest.mark.parametrize("maintenance", ["cancel", "expire"])
 @pytest.mark.parametrize("action", ["control", "complete", "fail"])
+@pytest.mark.parametrize("sandbox_lifecycle", ["repository_test", "python"], indirect=True)
 def test_postgres_sandbox_terminalization_does_not_deadlock_worker(sandbox_lifecycle, maintenance, action):
     """Cancellation/expiry owns Session before a real worker asks for it."""
     case = sandbox_lifecycle
@@ -1925,6 +1938,9 @@ def test_postgres_sandbox_terminalization_does_not_deadlock_worker(sandbox_lifec
         assert isinstance(outcome, CoworkerError)
         assert outcome.code == "sandbox_worker_claim_invalid"
     with service.repository.sessions() as db:
+        session = db.get(SandboxSession, case["session_id"])
+        assert session.state == ("cancelled" if maintenance == "cancel" else "expired")
+        assert session.cancel_requested is True and session.cleanup_state == "required"
         execution = db.get(SandboxExecution, case["execution_id"])
         assert execution.state == ("cancelled" if maintenance == "cancel" else "failed")
         assert execution.request_spec == {"source_scrubbed": True}
