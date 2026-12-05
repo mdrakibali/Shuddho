@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +21,7 @@ else:
 STATE_SCHEMA_VERSION = 1
 LEGACY_PROFILE_EVIDENCE_SCHEMA_VERSION = 1
 BRIEFING_EVIDENCE_SCHEMA_VERSION = 2
+DAILY_BRIEFING_EVIDENCE_SCHEMA_VERSION = 3
 PRODUCTION_NAMES = {"prod", "production"}
 SCENARIOS = {
     "daily_coworker": {"profile": "briefing", "schedule": {"daily"}},
@@ -158,21 +160,60 @@ def json_object(response: httpx.Response, label: str) -> dict:
     return value
 
 
+def read_daily_runtime(client: httpx.Client, token: str) -> tuple[dict, dict]:
+    from scripts.staging_release_freeze import StagingReleaseFreezeError, json_object as read_manifest
+    from scripts.staging_restored_api_access import (
+        RestoredAPIReadbackFailure, _validate_expected_runtime, _verify_v3_runtime,
+    )
+    from services.coworker.runtime_identity import WORKER_IDENTITY_KEYS
+
+    approved_digest = env("SHUDDHO_STAGING_RUNTIME_MANIFEST_SHA256")
+    if re.fullmatch(r"[0-9a-f]{64}", approved_digest) is None:
+        raise ScheduledProfileProbeFailure(
+            "SHUDDHO_STAGING_RUNTIME_MANIFEST_SHA256 must be the approved lowercase SHA-256."
+        )
+    try:
+        with client.stream(
+            "GET", "/api/v1/runtime-manifest/v3",
+            headers={**auth(token), "Accept-Encoding": "identity"},
+        ) as response:
+            manifest = read_manifest(response, "daily briefing v3 runtime manifest")
+        expected = {key: manifest.get(key) for key in WORKER_IDENTITY_KEYS}
+        # The operator-reviewed digest binds all observed fields to the approved
+        # candidate. Reuse the WP02 verifier for canonical identity and fleet parity.
+        expected["runtime_manifest_sha256"] = approved_digest
+        _validate_expected_runtime(expected, manifest.get("source_revision"))
+        readback = _verify_v3_runtime(manifest, expected)
+    except (StagingReleaseFreezeError, RestoredAPIReadbackFailure) as error:
+        raise ScheduledProfileProbeFailure(f"Daily briefing v3 runtime readback rejected: {error}") from None
+    return manifest, {
+        **readback["runtime_identity"],
+        "runtime_manifest_sha256": readback["runtime_manifest_sha256"],
+        "worker_inventory_sha256": readback["worker_inventory_sha256"],
+    }
+
+
 def release_identity(
     client: httpx.Client,
     token: str,
     rollout_path: Path,
     provider_policy_path: Path,
+    *,
+    require_v3: bool = False,
 ) -> dict:
     rollout = load_json(rollout_path, "rollout manifest")
     load_json(provider_policy_path, "provider-policy plan")
     release_id = rollout.get("release_id")
     if not isinstance(release_id, str) or not release_id.strip():
         raise ScheduledProfileProbeFailure("Rollout manifest release_id is required.")
-    manifest = json_object(
-        client.get("/api/v1/runtime-manifest", headers=auth(token)),
-        "runtime manifest",
-    )
+    runtime_identity = {}
+    if require_v3:
+        manifest, runtime_identity = read_daily_runtime(client, token)
+    else:
+        manifest = json_object(
+            client.get("/api/v1/runtime-manifest", headers=auth(token)),
+            "runtime manifest",
+        )
     environment = env("SHUDDHO_STAGING_EXPECTED_ENVIRONMENT").strip()
     if environment.lower() in PRODUCTION_NAMES:
         raise ScheduledProfileProbeFailure(
@@ -213,6 +254,7 @@ def release_identity(
         "deployment_reference": deployment_reference,
         "rollout_manifest_sha256": sha256_file(rollout_path),
         "provider_policy_sha256": sha256_file(provider_policy_path),
+        **runtime_identity,
     }
 
 
@@ -412,7 +454,8 @@ def prepare(args: argparse.Namespace) -> dict:
     token = env("SHUDDHO_STAGING_TOKEN_A")
     with httpx.Client(base_url=base_url, timeout=20, follow_redirects=False) as client:
         release = release_identity(
-            client, token, args.rollout, args.provider_policy_plan
+            client, token, args.rollout, args.provider_policy_plan,
+            require_v3=args.scenario == "daily_coworker",
         )
         current = load_owned(client, token, args.automation_id, args.scenario)
     revision = current["automation"].get("revision")
@@ -494,7 +537,8 @@ def verify(args: argparse.Namespace) -> dict:
         while time.monotonic() < deadline:
             try:
                 release = release_identity(
-                    client, token, args.rollout, args.provider_policy_plan
+                    client, token, args.rollout, args.provider_policy_plan,
+                    require_v3=scenario == "daily_coworker",
                 )
                 if release != state.get("release"):
                     raise ScheduledProfileProbeFailure(
@@ -586,7 +630,10 @@ def verify(args: argparse.Namespace) -> dict:
                 notification_evidence = {}
                 if state.get("run_profile") == "briefing":
                     completion_notice = require_one_completion_notification(notices)
-                    evidence_schema_version = BRIEFING_EVIDENCE_SCHEMA_VERSION
+                    evidence_schema_version = (
+                        DAILY_BRIEFING_EVIDENCE_SCHEMA_VERSION if scenario == "daily_coworker"
+                        else BRIEFING_EVIDENCE_SCHEMA_VERSION
+                    )
                     notification_evidence = {
                         "completion_notification_id": str(completion_notice["id"]),
                         "new_notification_count": len(notices),
@@ -742,7 +789,7 @@ def pause_two_day(args: argparse.Namespace) -> dict:
     base_url = clean_origin(env("SHUDDHO_STAGING_API_BASE_URL"))
     token = env("SHUDDHO_STAGING_TOKEN_A")
     with httpx.Client(base_url=base_url, timeout=20, follow_redirects=False) as client:
-        release = release_identity(client, token, args.rollout, args.provider_policy_plan)
+        release = release_identity(client, token, args.rollout, args.provider_policy_plan, require_v3=True)
         if release != state.get("release"):
             raise ScheduledProfileProbeFailure("Release changed before two-day pause.")
         current = load_owned(client, token, str(state["automation_id"]), "daily_coworker")

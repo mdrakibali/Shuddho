@@ -15,19 +15,49 @@ This does **not** turn one happy-path run into complete qualification. Repeat wi
 
 Required guards are `SHUDDHO_STAGING_ALLOW_SCHEDULED_PROFILES=true`, `SHUDDHO_STAGING_SYNTHETIC_ACCOUNT=true`, the standard staging API/token/account label, exact expected environment and deployment reference.
 
+For `daily_coworker`, load `SHUDDHO_STAGING_RUNTIME_MANIFEST_SHA256` from the
+independently reviewed JSON readback of `/api/v1/runtime-manifest/v3` on the
+approved Day 7 candidate. The approved candidate must include the owner-scoped
+projects required by the briefing. Calculate the canonical digest from that
+saved readback using the existing `canonical_sha256` helper. Keep the JSON in the
+protected evidence directory.
+
+```bash
+# Set APPROVED_DAY7_RUNTIME_MANIFEST to the reviewed v3 JSON file.
+SHUDDHO_STAGING_RUNTIME_MANIFEST_SHA256="$(
+  uv run --locked --extra coworker python -c '
+import json
+import sys
+from pathlib import Path
+from services.coworker.runtime_identity import canonical_sha256
+
+print(canonical_sha256(json.loads(Path(sys.argv[1]).read_bytes())))
+' "${APPROVED_DAY7_RUNTIME_MANIFEST:?Set the reviewed Day 7 v3 readback path}"
+)"
+export SHUDDHO_STAGING_RUNTIME_MANIFEST_SHA256
+```
+
+Use that same approved digest for both days, the pause, and the post-pause
+observation. Each command reads the live v3 manifest and checks the complete API
+and healthy worker identity against the approved digest. The daily receipts use
+schema v3 and record the source SHA, build digest, schema revision, model,
+task queue, and runtime and worker inventory hashes. If the candidate or digest
+changes, obtain fresh approval and start again with a new baseline. Older daily
+receipts require fresh collection on the approved candidate.
+
 **Credentialed API-origin boundary:** `SHUDDHO_STAGING_API_BASE_URL` must be a single public HTTPS origin (one optional trailing slash, optional valid port). The scheduled-profile probe rejects local/IP destinations, whitespace or control characters, path suffixes, query/fragment markers and malformed ports before using the synthetic bearer token. This is only a static URL-shape gate; it does **not** prove DNS control, TLS identity, ownership or permission to send a token. Keep the token in approved secret storage and the staging execution guards disabled until the owner authorizes the exercise.
 
 Example:
 
 ```bash
-uv run --extra coworker python scripts/staging_pa10_scheduled_profile.py prepare \
+uv run --locked --extra coworker python -m scripts.staging_pa10_scheduled_profile prepare \
   --scenario daily_coworker \
   --automation-id "<dedicated synthetic automation>" \
   --rollout "<reviewed rollout>" \
   --provider-policy-plan "<reviewed provider policy>" \
   --state /tmp/pa10-daily-state.json
 
-uv run --extra coworker python scripts/staging_pa10_scheduled_profile.py verify \
+uv run --locked --extra coworker python -m scripts.staging_pa10_scheduled_profile verify \
   --rollout "<same reviewed rollout>" \
   --provider-policy-plan "<same reviewed provider policy>" \
   --state /tmp/pa10-daily-state.json \
@@ -67,7 +97,7 @@ of the **same** approved document does not change that scope. The offline gate
 checks evidence consistency, but the operator must still authenticate the live
 API observations and independent Temporal schedule logs.
 
-1. Confirm the staging runtime manifest and reviewed rollout/provider-policy plan,
+1. Confirm the approved staging v3 runtime digest and reviewed rollout/provider-policy plan,
    then use the synthetic workspace UI to create a project, upload source version 1,
    approve a persistent goal with exactly that document read scope, and separately
    approve a **daily** briefing schedule in a named IANA timezone. Choose a local
@@ -98,7 +128,7 @@ API observations and independent Temporal schedule logs.
    and captures the owner's exact occurrence/run/notification baseline. **This
    immediate pause receipt is preliminary and cannot pass the final two-day gate.**
 5. Leave that synthetic schedule paused through its *next* approved local daily
-   opportunity, including the full configured catch-up window (60–86,400 seconds).
+   opportunity, including the full 3,600-second catch-up window.
    The approved expiry must be later than the opportunity. Only then run the
    **read-only**, owner-authenticated `staging_day7_paused_opportunity` observer;
    it rejects release/owner/goal drift, resumed state, missing baseline rows and
@@ -112,33 +142,34 @@ API observations and independent Temporal schedule logs.
    cases separately; no JSON file substitutes for those operational receipts.
 
 ```bash
-# The SHUDDHO_STAGING_* gates described above must be set in a reviewed synthetic
-# staging environment. Do not run these commands against production.
-uv run --extra coworker python scripts/staging_pa10_scheduled_profile.py prepare \
+# Use the authorized synthetic staging environment and the approved v3 digest.
+uv run --locked --extra coworker python -m scripts.staging_pa10_scheduled_profile prepare \
   --scenario daily_coworker --automation-id "$SYNTHETIC_AUTOMATION_ID" \
   --rollout "$ROLLOUT" --provider-policy-plan "$PROVIDER_POLICY" \
   --state /tmp/day7-state.json
 
 # After the first *natural* daily occurrence and its Agent run completes:
-uv run --extra coworker python scripts/staging_pa10_scheduled_profile.py verify \
+uv run --locked --extra coworker python -m scripts.staging_pa10_scheduled_profile verify \
   --rollout "$ROLLOUT" --provider-policy-plan "$PROVIDER_POLICY" \
   --state /tmp/day7-state.json --operator-case-reference "$CASE_ID" \
   --output /tmp/day7-evidence.json
 
 # Upload version 2 of the SAME authorized source document. Before Day 8's time:
-uv run --extra coworker python scripts/staging_pa10_scheduled_profile.py prepare \
+uv run --locked --extra coworker python -m scripts.staging_pa10_scheduled_profile prepare \
   --scenario daily_coworker --automation-id "$SYNTHETIC_AUTOMATION_ID" \
   --rollout "$ROLLOUT" --provider-policy-plan "$PROVIDER_POLICY" \
   --state /tmp/day8-state.json
 
 # After the second *natural* daily occurrence and run completion:
-uv run --extra coworker python scripts/staging_pa10_scheduled_profile.py verify \
+uv run --locked --extra coworker python -m scripts.staging_pa10_scheduled_profile verify \
   --rollout "$ROLLOUT" --provider-policy-plan "$PROVIDER_POLICY" \
   --state /tmp/day8-state.json --operator-case-reference "$CASE_ID" \
-  --prior-evidence /tmp/day7-evidence.json --output /tmp/day8-evidence.json
+  --prior-evidence /tmp/day7-evidence.json \
+  --source-edit-receipt "$APPROVED_SOURCE_EDIT_RECEIPT" \
+  --output /tmp/day8-evidence.json
 
 # Only after two passed day records, pause and read back the synthetic schedule:
-uv run --extra coworker python scripts/staging_pa10_scheduled_profile.py pause-two-day \
+uv run --locked --extra coworker python -m scripts.staging_pa10_scheduled_profile pause-two-day \
   --rollout "$ROLLOUT" --provider-policy-plan "$PROVIDER_POLICY" \
   --state /tmp/day8-state.json \
   --first-evidence /tmp/day7-evidence.json \

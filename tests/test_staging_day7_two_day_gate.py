@@ -10,13 +10,17 @@ from scripts.staging_day7_two_day_gate import GateFailure, verify_two_day
 
 RELEASE = {"release_id": "test-release", "source_revision": "a" * 40,
            "environment": "staging", "deployment_reference": "deploy-123",
-           "rollout_manifest_sha256": "b" * 64, "provider_policy_sha256": "c" * 64}
+           "rollout_manifest_sha256": "b" * 64, "provider_policy_sha256": "c" * 64,
+           "build_digest": "1" * 64, "schema_revision": "0073_worker_runtime_identity",
+           "model_provider": "deepseek", "model_id": "deepseek-flash",
+           "task_queue": "shuddho-documents-v1", "runtime_identity_sha256": "2" * 64,
+           "runtime_manifest_sha256": "3" * 64, "worker_inventory_sha256": "4" * 64}
 
 
 def evidence(day: int, version: str) -> dict:
     due = f"2026-11-{day:02d}T02:00:00+00:00"
     return {
-        "schema_version": 2, "evidence_kind": "pa10_scheduled_profile",
+        "schema_version": 3, "evidence_kind": "pa10_scheduled_profile",
         "scenario": "daily_coworker", "status": "passed", "release": deepcopy(RELEASE),
         "synthetic_account_label": "stage-day7-synthetic", "owner_id": "owner-1",
         "automation_id": "automation-1", "automation_revision": 1,
@@ -164,8 +168,23 @@ def test_two_day_gate_accepts_unchanged_scope_fresh_pins_and_pause():
     assert report["first_input_version_ids"] == ["v1"]
     assert report["second_input_version_ids"] == ["v2"]
     assert report["authorized_source_edit"]["evidence_sha256"] == "d" * 64
+    assert report["release"] == RELEASE
     assert report["owner_local_receipts"]["source_edited_at"] == "2026-11-12T16:00:00+06:00"
     assert report["scheduled_local_dates"] == ["2026-11-12", "2026-11-13"]
+
+
+@pytest.mark.parametrize("field", [
+    "build_digest", "schema_revision", "model_provider", "model_id", "task_queue",
+    "runtime_identity_sha256", "runtime_manifest_sha256", "worker_inventory_sha256",
+])
+def test_day7_gate_rejects_matching_receipts_without_exact_v3_identity(field):
+    first, second, paused = valid_pair()
+    for receipt in (first, second, paused, paused["post_pause_observation"]):
+        receipt["release"].pop(field, None)
+    with pytest.raises(GateFailure, match=field):
+        verify_two_day(first, second, paused, require_paused_opportunity=False)
+    with pytest.raises(GateFailure, match=field):
+        verify_two_day(first, second, paused)
 
 
 @pytest.mark.parametrize("mutation", [
@@ -389,7 +408,7 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
     monkeypatch.setenv("SHUDDHO_STAGING_API_BASE_URL", "https://staging.example.test")
     monkeypatch.setenv("SHUDDHO_STAGING_TOKEN_A", "test-fake-token")
     monkeypatch.setattr(probe, "utcnow_iso", lambda: "2026-11-13T02:10:00+00:00")
-    monkeypatch.setattr(probe, "release_identity", lambda *_args: deepcopy(RELEASE))
+    monkeypatch.setattr(probe, "release_identity", lambda *_args, **_kwargs: deepcopy(RELEASE))
     monkeypatch.setattr(probe, "load_owned", lambda *_args: {
         "owner_id": "owner-1", "automation": {
             **live_profile,
@@ -681,7 +700,7 @@ def test_read_only_paused_opportunity_collector_proves_zero_or_rejects_new_activ
     monkeypatch.setenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT_LABEL", "stage-day7-synthetic")
     monkeypatch.setenv("SHUDDHO_STAGING_API_BASE_URL", "https://staging.example.test")
     monkeypatch.setenv("SHUDDHO_STAGING_TOKEN_A", "not-a-real-token")
-    monkeypatch.setattr(check, "release_identity", lambda *_args: deepcopy(RELEASE))
+    monkeypatch.setattr(check, "release_identity", lambda *_args, **_kwargs: deepcopy(RELEASE))
 
     history = [
         {"occurrence_id": "occ-12", "run_id": "run-12"},
@@ -1031,8 +1050,8 @@ def test_two_day_gate_rejects_numeric_type_drift_in_second_receipt(field):
 
 
 @pytest.mark.parametrize(("receipt", "field", "value"), [
-    ("first", "schema_version", 2.0),
-    ("second", "schema_version", 2.0),
+    ("first", "schema_version", 3.0),
+    ("second", "schema_version", 3.0),
     ("first", "schedule_applied_revision", True),
     ("first", "schedule_applied_revision", 1.0),
     ("second", "schedule_applied_revision", True),
