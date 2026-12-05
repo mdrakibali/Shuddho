@@ -1,0 +1,492 @@
+"""Fly repository execution: immutable admission and real local runner supervision.
+
+Local subprocess tests replace namespace launch only; they do not claim hosted
+isolation. The exact bubblewrap/container boundary is qualified separately.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
+import shutil
+import sys
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import event, select
+from sqlalchemy.orm import Session
+
+from test_coworker import account, ISSUER
+from test_sandbox_control_plane import enable_sandbox, completion_observation
+from services.coworker.errors import CoworkerError
+from services.coworker.config import Settings
+from services.coworker.container import Container
+from services.coworker.migrate import upgrade
+from services.coworker.fly_workspace import canonical_sha256
+from services.coworker.models import (
+    Document, DocumentVersion, FlyWorkspaceManifest, Project, ProjectResource,
+    SandboxExecution, SandboxSession, Workspace, utcnow,
+)
+from services.coworker.sandbox import _build_repository_test_source
+from services.coworker.sandbox_schemas import SandboxWorkerClaim, SandboxWorkerCompletion
+from scripts import sandbox_worker as worker
+
+
+CONTRACT = "bwrap-python311-unittest-v2"
+PASSING = "import unittest\nfrom app import add\nclass Addition(unittest.TestCase):\n    def test_sum(self):\n        self.assertEqual(add(2, 3), 5)\n"
+
+
+@pytest.fixture(scope="module")
+def migrated_template(tmp_path_factory):
+    path = tmp_path_factory.mktemp("fly-worker-schema") / "template.sqlite3"
+    upgrade(f"sqlite:///{path}")
+    return path
+
+
+@pytest.fixture
+def container(tmp_path, migrated_template):
+    database = tmp_path / "workspace.sqlite3"
+    shutil.copy2(migrated_template, database)
+    result = Container.create(Settings(database_url=f"sqlite:///{database}", auth_issuer=ISSUER,
+        environment="development", storage_backend="local", local_storage_path=tmp_path / "objects"))
+    yield result
+    result.repository.sessions.kw["bind"].dispose()
+
+
+@pytest.fixture
+def repository(container):
+    settings = replace(enable_sandbox(container), fly_repository_execution_enabled=True)
+    container.settings = container.sandbox.settings = settings
+    owner = account(container)
+    project_id = str(uuid4())
+    contents = {"app.py": "def add(a, b):\n    return a + b\n", "test_app.py": PASSING}
+    entries = []
+    with container.repository.sessions.begin() as db:
+        workspace_id = db.scalar(select(Workspace.id).where(Workspace.owner_id == owner))
+        db.add(Project(id=project_id, owner_id=owner, idempotency_key=str(uuid4()),
+                       fingerprint="f" * 64, name="Private Python tests"))
+        db.flush()
+        for path, content in sorted(contents.items()):
+            document_id, version_id = str(uuid4()), str(uuid4())
+            raw = content.encode()
+            digest = hashlib.sha256(raw).hexdigest()
+            object_key = f"{owner}/inputs/{document_id}/{version_id}.txt"
+            container.storage.put(object_key, raw, "text/plain")
+            db.add(Document(id=document_id, owner_id=owner, workspace_id=workspace_id, filename=path))
+            db.flush()
+            db.add(DocumentVersion(id=version_id, document_id=document_id, owner_id=owner,
+                version=1, kind="txt", byte_size=len(raw), sha256=digest,
+                object_key=object_key, state="uploaded", expires_at=utcnow() + timedelta(hours=1)))
+            db.add(ProjectResource(project_id=project_id, owner_id=owner,
+                resource_type="document", resource_id=document_id))
+            entries.append({"path": path, "document_id": document_id, "version_id": version_id,
+                "sha256": digest, "byte_size": len(raw), "origin": None})
+        digest = canonical_sha256({"repository": "owner/repo", "branch": "main",
+            "commit_sha": "a" * 40, "files": entries})
+        db.add(FlyWorkspaceManifest(id=str(uuid4()), owner_id=owner, project_id=project_id,
+            revision=1, repository="owner/repo", branch="main", commit_sha="a" * 40,
+            files=entries, sha256=digest))
+    return {"container": container, "owner": owner, "project_id": project_id,
+            "digest": digest, "entries": entries,
+            "files": [{"path": path, "content": value} for path, value in contents.items()],
+            "runners": [{"kind": "python_unittest", "files": ["test_app.py"]}]}
+
+
+def prepare(repository, *, files=None, runners=None, key="fly-tests-once"):
+    r = repository
+    return r["container"].sandbox.prepare_repository_execution(r["owner"], r["project_id"],
+        1, r["digest"], None, files or r["files"], runners or r["runners"], key)
+
+
+def claim(repository):
+    return repository["container"].sandbox.claim_executions("qualified-worker", 1,
+        ["python", "repository_test"], CONTRACT)
+
+
+def receipt(**changes):
+    return {"version": 1, "profile": "python_unittest", "tests_run": 1,
+        "failures": 0, "errors": 0, "skipped": 0, "outcome": "passed", **changes}
+
+
+def observation(**changes):
+    return {**completion_observation(), "executor_contract": CONTRACT,
+        "repository_test": receipt(), "attempt": 1, **changes}
+
+
+def test_positive_repository_report_never_becomes_verified_test_evidence(repository):
+    prepared = prepare(repository)
+    assert len(claim(repository)) == 1
+    result = repository["container"].sandbox.complete_execution(
+        "qualified-worker", prepared["execution"]["id"], observation())
+    assert result["state"] == "succeeded"  # The process completed with exit zero.
+    assert result["result"]["test_result_verified"] is False
+    assert result["result"]["test_evidence_trust"] == "untrusted_framework_report"
+
+
+def mutate_source(repository, mutation):
+    r = repository
+    with r["container"].repository.sessions.begin() as db:
+        version = db.get(DocumentVersion, r["entries"][0]["version_id"])
+        if mutation == "expired":
+            version.expires_at = utcnow() - timedelta(seconds=1)
+        elif mutation == "deleted":
+            db.get(Document, version.document_id).deleted = True
+        elif mutation == "unlinked":
+            db.delete(db.get(ProjectResource, (r["project_id"], "document", version.document_id)))
+        elif mutation == "bytes":
+            r["container"].storage.put(version.object_key, b"tampered", "text/plain")
+        elif mutation == "manifest":
+            manifest = db.scalar(select(FlyWorkspaceManifest).where(FlyWorkspaceManifest.project_id == r["project_id"]))
+            manifest.revision += 1
+
+
+def test_repository_admission_matches_supplied_bytes_to_live_manifest(repository):
+    files = [dict(item) for item in repository["files"]]
+    files[0]["content"] = "print('different snapshot')\n"
+    with pytest.raises(CoworkerError) as denied:
+        prepare(repository, files=files)
+    assert denied.value.code == "fly_repository_source_mismatch"
+    with repository["container"].repository.sessions() as db:
+        assert db.scalar(select(SandboxExecution)) is None
+
+
+def test_repository_replay_does_not_wait_on_worker_session_under_workspace_lock(repository):
+    """A replay must not request the inverse of the worker's row-lock order.
+
+    SQLite ignores FOR UPDATE, so enforce this conflicting lock request at the
+    ORM boundary. This is a deterministic lock-intent regression, not a claim
+    that SQLite reproduces PostgreSQL deadlocks.
+    """
+    prepared = prepare(repository)
+    claimed = claim(repository)[0]
+    workspace_locked = False
+
+    def reject_inverted_wait(state):
+        nonlocal workspace_locked
+        statement = state.statement
+        if not state.is_select or getattr(statement, "_for_update_arg", None) is None:
+            return
+        entities = {item.get("entity") for item in statement.column_descriptions}
+        if Project in entities or FlyWorkspaceManifest in entities:
+            workspace_locked = True
+        if workspace_locked and (SandboxSession in entities or SandboxExecution in entities):
+            raise RuntimeError("Admission waits on a worker row while holding the workspace row")
+
+    event.listen(Session, "do_orm_execute", reject_inverted_wait)
+    try:
+        replay = prepare(repository)
+    finally:
+        event.remove(Session, "do_orm_execute", reject_inverted_wait)
+
+    assert workspace_locked
+    assert replay["idempotent"] is True
+    assert replay["session_id"] == prepared["session_id"]
+    assert replay["execution"]["id"] == claimed["id"]
+    assert replay["execution"]["state"] == "running"
+    assert repository["container"].sandbox.worker_control(
+        "qualified-worker", claimed["id"], attempt=claimed["attempt"],
+    )["action"] == "continue"
+    with repository["container"].repository.sessions() as db:
+        assert len(db.scalars(select(SandboxExecution)).all()) == 1
+
+
+@pytest.mark.parametrize("mutation", ["expired", "deleted", "unlinked", "bytes"])
+def test_repository_admission_revalidates_source_versions(repository, mutation):
+    mutate_source(repository, mutation)
+    with pytest.raises(CoworkerError):
+        prepare(repository)
+
+
+@pytest.mark.parametrize("profile", ["node_test", "node_ts_test"])
+def test_repository_rejects_unqualified_node_profiles(repository, profile):
+    with pytest.raises(CoworkerError) as denied:
+        prepare(repository, runners=[{"kind": profile, "files": ["test_app.py"]}])
+    assert denied.value.code == "fly_test_runner_invalid"
+
+
+def test_repository_claim_requires_versioned_contract_and_preserves_python_workers(repository):
+    prepared = prepare(repository)
+    sandbox = repository["container"].sandbox
+    assert sandbox.claim_executions("legacy") == []
+    assert sandbox.claim_executions("old-repository", 1, ["python", "repository_test"]) == []
+    result = claim(repository)
+    assert len(result) == 1 and result[0]["id"] == prepared["execution"]["id"]
+    assert result[0]["policy"]["executor"]["contract"] == CONTRACT
+    assert SandboxWorkerClaim(worker_id="legacy").repository_executor_contract is None
+
+
+@pytest.mark.parametrize("mutation", ["expired", "deleted", "unlinked", "bytes", "manifest"])
+@pytest.mark.parametrize("boundary", ["claim", "control", "complete"])
+def test_repository_rechecks_live_sources_at_every_boundary(repository, mutation, boundary):
+    prepared = prepare(repository)
+    execution_id = prepared["execution"]["id"]
+    if boundary != "claim":
+        assert claim(repository)
+    mutate_source(repository, mutation)
+    sandbox = repository["container"].sandbox
+    if boundary == "claim":
+        assert claim(repository) == []
+    elif boundary == "control":
+        assert sandbox.worker_control("qualified-worker", execution_id, attempt=1)["action"] == "stop"
+    else:
+        with pytest.raises(CoworkerError):
+            sandbox.complete_execution("qualified-worker", execution_id, observation())
+    with repository["container"].repository.sessions() as db:
+        execution = db.get(SandboxExecution, execution_id)
+        assert execution.state == "failed"
+        assert execution.request_spec == {"source_scrubbed": True}
+        assert execution.lease_until is None
+        assert db.get(SandboxSession, prepared["session_id"]).state == "failed"
+
+
+def test_repository_results_preserve_exact_workspace_and_runner_evidence(repository):
+    prepared = prepare(repository)
+    assert prepare(repository)["idempotent"] is True
+    assert claim(repository)
+    result = repository["container"].sandbox.complete_execution("qualified-worker",
+        prepared["execution"]["id"], observation(stdout="ran one test\n"))
+    assert result["state"] == "succeeded"
+    assert result["fly_manifest_sha256"] == repository["digest"]
+    assert result["fly_workspace_revision"] == 1
+    assert result["result"]["repository_test"]["tests_run"] == 1
+    assert result["result"]["test_runners"] == repository["runners"]
+    assert result["result"]["stdout_sha256"] == hashlib.sha256(b"ran one test\n").hexdigest()
+    assert prepare(repository)["execution"]["id"] == result["id"]
+
+
+@pytest.mark.parametrize("invalid", [None, receipt(tests_run=0), receipt(tests_run=True),
+    receipt(failures=1), receipt(skipped=1), receipt(outcome="failed")])
+def test_repository_zero_exit_requires_valid_positive_test_evidence(repository, invalid):
+    prepared = prepare(repository)
+    assert claim(repository)
+    with pytest.raises(CoworkerError) as denied:
+        repository["container"].sandbox.complete_execution("qualified-worker",
+            prepared["execution"]["id"], observation(repository_test=invalid))
+    assert denied.value.code == "sandbox_repository_result_invalid"
+
+
+def test_repository_cancellation_and_lost_lease_reject_late_success(repository):
+    prepared = prepare(repository)
+    assert claim(repository)
+    repository["container"].sandbox.cancel(repository["owner"], prepared["session_id"])
+    with pytest.raises(CoworkerError):
+        repository["container"].sandbox.complete_execution("qualified-worker",
+            prepared["execution"]["id"], observation())
+    with repository["container"].repository.sessions() as db:
+        assert db.get(SandboxExecution, prepared["execution"]["id"]).state == "cancelled"
+
+
+@pytest.mark.parametrize("boundary", ["control", "complete", "fail"])
+def test_repository_reclaimed_same_worker_rejects_old_attempt(repository, boundary):
+    prepared = prepare(repository)
+    execution_id = prepared["execution"]["id"]
+    assert claim(repository)[0]["attempt"] == 1
+    with repository["container"].repository.sessions.begin() as db:
+        db.get(SandboxExecution, execution_id).lease_until = utcnow() - timedelta(seconds=1)
+    assert claim(repository)[0]["attempt"] == 2
+    sandbox = repository["container"].sandbox
+    with pytest.raises(CoworkerError) as denied:
+        if boundary == "complete":
+            sandbox.complete_execution("qualified-worker", execution_id, observation(attempt=1))
+        elif boundary == "control":
+            sandbox.worker_control("qualified-worker", execution_id, attempt=1)
+        else:
+            sandbox.fail_execution("qualified-worker", execution_id, "sandbox_timeout", True, attempt=1)
+    assert denied.value.code == "sandbox_worker_claim_invalid"
+    with repository["container"].repository.sessions() as db:
+        assert db.get(SandboxExecution, execution_id).state == "running"
+
+
+def local_repository_launch(monkeypatch):
+    observed = {}
+    def build(source_path, scratch_path, policy, **kwargs):
+        repository_path = kwargs["repository_path"]
+        observed.update(source=source_path, scratch=scratch_path, repository=repository_path)
+        launcher = [str(kwargs["launcher_path"])] if kwargs.get("launcher_path") else []
+        return [sys.executable, "-I", "-S", "-B", *launcher, str(source_path),
+            str(repository_path), str(scratch_path / "shuddho-repository-result.json")]
+    monkeypatch.setattr(worker, "build_bwrap_command", build)
+    return observed
+
+
+def test_worker_allows_namespace_setup_then_lowers_hard_process_limit_before_project_code(repository, monkeypatch):
+    source = ("import os, resource, unittest\n"
+              "class Limits(unittest.TestCase):\n"
+              " def test_processes_are_blocked(self):\n"
+              "  self.assertEqual(resource.getrlimit(resource.RLIMIT_NPROC), (1, 1))\n"
+              "  with self.assertRaises(OSError): os.fork()\n")
+    payload = _build_repository_test_source([{"path": "test_app.py", "content": source}], repository["runners"], 5)
+    observed = {}
+    # This replaces namespace launch, then checks the outer setup allowance in a
+    # real subprocess before running the exact application-owned inner launcher.
+    wrapper = ("import resource, runpy, sys; "
+               "assert resource.getrlimit(resource.RLIMIT_NPROC) == (8, 8); "
+               "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+    def build(source_path, scratch_path, policy, **kwargs):
+        observed.update(source=source_path, scratch=scratch_path)
+        launcher = kwargs.get("launcher_path", source_path)
+        return [sys.executable, "-I", "-S", "-B", "-c", wrapper, str(launcher),
+                str(source_path), str(kwargs["repository_path"]), str(scratch_path / "shuddho-repository-result.json")]
+    monkeypatch.setattr(worker, "build_bwrap_command", build)
+    completions = []
+    class Client:
+        def post(self, path, value):
+            if path.endswith("/control"):
+                return {"action": "continue"}
+            completions.append(value)
+            return {}
+    worker.execute_claim(Client(), "qualified-worker", {
+        "id": "setup-then-inner-limit", "kind": "repository_test", "runtime": "python311", "attempt": 1,
+        "purpose": "code_task", "source": payload, "source_bytes": len(payload.encode()),
+        "source_sha256": hashlib.sha256(payload.encode()).hexdigest(),
+        "policy": repository["container"].sandbox._repository_policy(),
+    }, "/usr/bin/bwrap")
+    assert completions[0]["exit_code"] == 0
+    assert completions[0]["repository_test"]["tests_run"] == 1
+    assert not observed["source"].parent.exists() and not observed["scratch"].exists()
+
+
+@pytest.mark.parametrize("source, expected, count", [
+    (PASSING, "passed", 1),
+    (PASSING.replace(", 5)", ", 99)"), "failed", 1),
+    ("# no cases\n", "failed", 0),
+    ("raise SystemExit(0)\n", "failed", 0),
+])
+def test_real_python_profile_reports_cases_and_never_passes_zero_tests(repository, monkeypatch, source, expected, count):
+    files = [{"path": "app.py", "content": "def add(a, b):\n    return a + b\n"},
+        {"path": "test_app.py", "content": source}]
+    payload = _build_repository_test_source(files, repository["runners"], 5)
+    policy = repository["container"].sandbox._repository_policy()
+    claim_data = {"id": "local-test", "kind": "repository_test", "runtime": "python311", "attempt": 1,
+        "purpose": "code_task", "source": payload, "source_bytes": len(payload.encode()),
+        "source_sha256": hashlib.sha256(payload.encode()).hexdigest(), "policy": policy}
+    observed = local_repository_launch(monkeypatch)
+    completions = []
+    class Client:
+        def post(self, path, value):
+            if path.endswith("/control"):
+                return {"action": "continue"}
+            assert path.endswith("/complete")
+            assert not observed["source"].parent.exists()
+            assert not observed["scratch"].exists()
+            completions.append(value)
+            return {}
+    worker.execute_claim(Client(), "qualified-worker", claim_data, "/usr/bin/bwrap")
+    result = completions[0]["repository_test"]
+    assert result["tests_run"] == count
+    assert result["outcome"] == expected
+    assert (completions[0]["exit_code"] == 0) is (expected == "passed")
+    SandboxWorkerCompletion.model_validate(completions[0])
+
+
+def test_printed_success_without_dedicated_runner_receipt_cannot_pass(repository, monkeypatch):
+    files = [{"path": "test_app.py", "content": "import os\nprint('FLY_TESTS_RESULT=passed', flush=True)\nos._exit(0)\n"}]
+    source = _build_repository_test_source(files, repository["runners"], 5)
+    local_repository_launch(monkeypatch)
+    claim_data = {"id": "forged-log", "kind": "repository_test", "runtime": "python311", "attempt": 1,
+        "purpose": "code_task", "source": source, "source_bytes": len(source.encode()),
+        "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
+        "policy": repository["container"].sandbox._repository_policy()}
+    class Client:
+        def post(self, path, value):
+            assert path.endswith("/control"), "A forged log must not publish completion"
+            return {"action": "continue"}
+    with pytest.raises(worker.WorkerError, match="sandbox_repository_result_invalid"):
+        worker.execute_claim(Client(), "qualified-worker", claim_data, "/usr/bin/bwrap")
+
+
+def test_no_test_module_forgery_remains_an_unverified_framework_report(repository, monkeypatch):
+    # There are deliberately no tests. Arbitrary Python in the framework's
+    # interpreter can forge this report. The API must never authenticate it.
+    forged = ("import json, os, pathlib, sys\n"
+              "pathlib.Path(sys.argv[2]).write_text(json.dumps(" + repr(receipt()) + "))\n"
+              "os._exit(0)\n")
+    raw = forged.encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    container = repository["container"]
+    with container.repository.sessions.begin() as db:
+        manifest = db.scalar(select(FlyWorkspaceManifest).where(FlyWorkspaceManifest.project_id == repository["project_id"]))
+        entries = [dict(item) for item in manifest.files]
+        entry = next(item for item in entries if item["path"] == "test_app.py")
+        version = db.get(DocumentVersion, entry["version_id"])
+        container.storage.put(version.object_key, raw, "text/plain")
+        version.sha256, version.byte_size = digest, len(raw)
+        entry.update(sha256=digest, byte_size=len(raw))
+        manifest.files = entries
+        manifest.sha256 = canonical_sha256({"repository": manifest.repository, "branch": manifest.branch,
+            "commit_sha": manifest.commit_sha, "files": entries})
+        repository["digest"] = manifest.sha256
+    repository["files"] = [{"path": item["path"], "content": forged if item["path"] == "test_app.py" else item["content"]}
+                            for item in repository["files"]]
+    prepared = prepare(repository)
+    execution_id = prepared["execution"]["id"]
+    claim_data = claim(repository)[0]
+    local_repository_launch(monkeypatch)
+    class Client:
+        def post(self, path, payload):
+            if path.endswith("/control"):
+                return container.sandbox.worker_control("qualified-worker", execution_id, attempt=payload["attempt"])
+            return container.sandbox.complete_execution("qualified-worker", execution_id, payload)
+    worker.execute_claim(Client(), "qualified-worker", claim_data, "/usr/bin/bwrap")
+    with container.repository.sessions() as db:
+        execution = db.get(SandboxExecution, execution_id)
+        assert execution.state == "succeeded"  # Process completion, not test verification.
+        assert execution.result["repository_test"]["tests_run"] == 1  # A forged self-report.
+        assert execution.result["test_result_verified"] is False
+        assert execution.result["test_evidence_trust"] == "untrusted_framework_report"
+
+
+def test_repository_namespace_mounts_snapshot_readonly_without_node(repository, tmp_path):
+    source, scratch, files = tmp_path / "main.py", tmp_path / "scratch", tmp_path / "repository"
+    source.write_text("pass\n")
+    scratch.mkdir(); files.mkdir()
+    command = worker.build_bwrap_command(source, scratch, repository["container"].sandbox._repository_policy(),
+        repository_path=files)
+    mounts = [tuple(command[i:i + 3]) for i, part in enumerate(command) if part in {"--bind", "--ro-bind", "--ro-bind-try"}]
+    assert ("--ro-bind", str(files.resolve()), "/repo") in mounts
+    assert not any(mount[1] == "/usr/local" for mount in mounts)
+    assert "--unshare-net" in command and "--clearenv" in command
+
+
+@pytest.mark.parametrize("source, expected_error, control", [
+    ("import time\ntime.sleep(3)\n", "sandbox_timeout", {"action": "continue"}),
+    ("print('x' * 1000000)\n", "sandbox_output_limit", {"action": "continue"}),
+    ("import time\ntime.sleep(3)\n", "worker_interrupted", {"action": "stop", "reason": "session_cancelled"}),
+])
+def test_real_repository_supervisor_enforces_bounds_and_removes_private_files(repository, monkeypatch, source, expected_error, control):
+    payload = _build_repository_test_source([{"path": "test_app.py", "content": source}], repository["runners"], 1)
+    policy = repository["container"].sandbox._repository_policy()
+    policy["resource_limits"] = {**policy["resource_limits"], "wall_seconds": 1, "cpu_seconds": 1}
+    observed = local_repository_launch(monkeypatch)
+    claim_data = {"id": "bounded", "kind": "repository_test", "runtime": "python311", "attempt": 1,
+        "purpose": "code_task", "source": payload, "source_bytes": len(payload.encode()),
+        "source_sha256": hashlib.sha256(payload.encode()).hexdigest(), "policy": policy}
+    class Client:
+        def post(self, path, value):
+            assert path.endswith("/control"), "An interrupted/over-limit job cannot publish completion"
+            return control
+    with pytest.raises(worker.WorkerError, match=expected_error):
+        worker.execute_claim(Client(), "qualified-worker", claim_data, "/usr/bin/bwrap")
+    assert not observed["source"].parent.exists()
+    assert not observed["scratch"].exists()
+
+
+@pytest.mark.parametrize("operation", ["unknown_proposal", "foreign_owner", "duplicate_path", "unsafe_path"])
+def test_repository_admission_denies_forged_scope_and_file_bindings(repository, operation):
+    r = repository
+    args = [r["owner"], r["project_id"], 1, r["digest"], None,
+            r["files"], r["runners"], "scope-denied-once"]
+    if operation == "unknown_proposal":
+        args[4] = str(uuid4())
+    elif operation == "foreign_owner":
+        args[0] = account(r["container"], "foreign-worker-test-owner")
+    elif operation == "duplicate_path":
+        args[5] = r["files"] + [r["files"][0]]
+    else:
+        args[5] = [{"path": "../outside.py", "content": "pass\n"}]
+    with pytest.raises(CoworkerError):
+        r["container"].sandbox.prepare_repository_execution(*args)
+    with r["container"].repository.sessions() as db:
+        assert db.scalar(select(SandboxExecution)) is None

@@ -410,6 +410,48 @@ export type GitHubRepositoryFile = {
   repository: string; branch: string; commit_sha: string; path: string;
   content: string; blob_sha: string; sha256: string; byte_size: number;
 };
+export type FlyCodeStatus = {
+  generation_enabled: boolean; repository_execution_enabled: boolean; automated_repair_enabled: boolean;
+  github_write_enabled: false; max_workspace_files: number; max_workspace_bytes: number; max_patch_files: number;
+  supported_test_profiles: string[]; qualified_test_profiles?: string[]; max_repair_attempts?: number;
+};
+export type FlyFileOrigin = { repository: string; branch: string; commit_sha: string; blob_sha: string; source_sha256: string };
+export type FlyWorkspaceFile = {
+  path: string; document_id: string; version_id: string; sha256: string; byte_size: number;
+  origin: FlyFileOrigin | null; content: string;
+};
+export type FlyWorkspaceManifest = {
+  project_id: string; revision: number; sha256: string; repository: string; branch: string; commit_sha: string;
+  files: FlyWorkspaceFile[];
+  application?: { proposal_id: string; review_sha256: string; applied_revision: number; applied_manifest_sha256: string };
+};
+export type FlyWorkspaceSync = {
+  expected_revision: number; repository: string; branch: string; commit_sha: string;
+  files: Array<Omit<FlyWorkspaceFile, "content">>;
+};
+export type FlyPatchChange = {
+  path: string; operation: "create" | "update" | "delete"; rationale: string;
+  before_sha256: string | null; after_sha256: string | null; diff: string;
+};
+export type FlyPatchProposal = {
+  id: string; state: "generating" | "unreviewed" | "applied" | "failed" | "rejected" | "expired";
+  summary: string; base_revision: number; base_manifest_sha256: string; review_sha256: string;
+  file_summaries: Array<Omit<FlyPatchChange, "diff"> & { after_byte_size: number }>;
+  changes?: FlyPatchChange[]; repair_of_execution_id: string | null; repair_attempt: number;
+  review: { decision: "approve" | "reject"; review_sha256: string; expires_at: string; revoked_at: string | null } | null;
+  created_at: string; expires_at: string; applied_revision: number | null; applied_manifest_sha256?: string | null;
+};
+export type FlyRepositoryTest = Omit<SandboxExecution, "kind" | "state" | "result"> & {
+  kind: "repository_test"; state: SandboxExecution["state"] | "expired";
+  session_id: string; fly_project_id: string; fly_workspace_revision: number; fly_manifest_sha256: string; fly_patch_proposal_id: string | null;
+  result: SandboxExecution["result"] & {
+    stdout_sha256?: string; stderr_sha256?: string; executor_contract?: string;
+    test_result_verified?: false; test_evidence_trust?: "untrusted_framework_report";
+    test_runners?: Array<{ kind: string; files: string[] }>;
+    repository_test?: { version: number; profile: string; tests_run: number; failures: number; errors: number; skipped: number; outcome: string };
+  };
+};
+export type FlyTestAdmission = { session_id: string; session: SandboxSession; execution: FlyRepositoryTest; idempotent: boolean };
 export type Workspace = {
   account_id: string; workspace_name: string; preferences: { language?: string; writing_goal?: string; tone_goal?: string; personal_dictionary?: string[] };
   usage: { tasks_today: number }; limits: { daily_tasks: number; upload_bytes: number };
@@ -678,6 +720,58 @@ export class CoworkerClient {
   }
   projects(signal?: AbortSignal) { return this.json<{ items: ProjectRecord[] }>("/api/v1/projects", { signal }); }
   project(id: string, signal?: AbortSignal) { return this.json<ProjectDetail>(`/api/v1/projects/${identifier(id)}`, { signal }); }
+  flyCodeStatus(signal?: AbortSignal) { return this.json<FlyCodeStatus>("/api/v1/fly/code/status", { signal }); }
+  flyWorkspace(projectId: string, signal?: AbortSignal) {
+    return this.json<FlyWorkspaceManifest>(`/api/v1/projects/${identifier(projectId)}/fly/workspace`, { signal });
+  }
+  syncFlyWorkspace(projectId: string, payload: FlyWorkspaceSync) {
+    return this.json<Omit<FlyWorkspaceManifest, "files"> & { files: Array<Pick<FlyWorkspaceFile, "path" | "sha256" | "byte_size" | "origin">> }>(
+      `/api/v1/projects/${identifier(projectId)}/fly/workspace`,
+      { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) },
+    );
+  }
+  flyPatchProposals(projectId: string, signal?: AbortSignal) {
+    return this.json<FlyPatchProposal[]>(`/api/v1/projects/${identifier(projectId)}/fly/patch-proposals`, { signal });
+  }
+  generateFlyPatch(projectId: string, revision: number, instruction: string, key: string) {
+    return this.response(`/api/v1/projects/${identifier(projectId)}/fly/patch-proposals/generate`, {
+      method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": codeReviewRequestKey(key) },
+      body: JSON.stringify({ expected_revision: revision, instruction }),
+    }, 75000).then(response => response.json() as Promise<FlyPatchProposal>);
+  }
+  flyPatchProposal(projectId: string, proposalId: string, signal?: AbortSignal) {
+    return this.json<FlyPatchProposal>(`/api/v1/projects/${identifier(projectId)}/fly/patch-proposals/${identifier(proposalId)}`, { signal });
+  }
+  reviewFlyPatch(projectId: string, proposalId: string, digest: string, decision: "approve" | "reject") {
+    return this.json<FlyPatchProposal>(`/api/v1/projects/${identifier(projectId)}/fly/patch-proposals/${identifier(proposalId)}/review`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ review_sha256: digestIdentifier(digest), decision }),
+    });
+  }
+  applyFlyPatch(projectId: string, proposalId: string, digest: string) {
+    return this.json<FlyWorkspaceManifest>(`/api/v1/projects/${identifier(projectId)}/fly/patch-proposals/${identifier(proposalId)}/apply`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ review_sha256: digestIdentifier(digest) }),
+    });
+  }
+  flyRepositoryTests(projectId: string, signal?: AbortSignal) {
+    return this.json<{ items: FlyRepositoryTest[] }>(`/api/v1/projects/${identifier(projectId)}/fly/tests`, { signal });
+  }
+  flyRepositoryTest(projectId: string, executionId: string, signal?: AbortSignal) {
+    return this.json<FlyRepositoryTest>(`/api/v1/projects/${identifier(projectId)}/fly/tests/${identifier(executionId)}`, { signal });
+  }
+  runFlyRepositoryTests(projectId: string, revision: number, key: string, proposalId?: string) {
+    return this.json<FlyTestAdmission>(`/api/v1/projects/${identifier(projectId)}/fly/tests`, {
+      method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": codeReviewRequestKey(key) },
+      body: JSON.stringify({ expected_revision: revision, ...(proposalId ? { patch_proposal_id: identifier(proposalId) } : {}) }),
+    });
+  }
+  cancelFlyRepositoryTest(projectId: string, executionId: string) {
+    return this.json<FlyRepositoryTest>(`/api/v1/projects/${identifier(projectId)}/fly/tests/${identifier(executionId)}`, { method: "DELETE" });
+  }
+  generateFlyRepair(projectId: string, executionId: string, key: string) {
+    return this.response(`/api/v1/projects/${identifier(projectId)}/fly/tests/${identifier(executionId)}/repair`, {
+      method: "POST", headers: { "Idempotency-Key": codeReviewRequestKey(key) },
+    }, 75000).then(response => response.json() as Promise<FlyPatchProposal>);
+  }
   githubStatus(signal?: AbortSignal) {
     return this.json<GitHubStatus>("/api/v1/github/status", { signal });
   }

@@ -4,6 +4,47 @@ import { createHash } from "node:crypto";
 import { CoworkerClient, WorkspaceError, parseProgress, sourceLink, trustedBase } from "./client";
 import { publicAuthConfig } from "./authConfig";
 
+test("Fly client binds review, application and test admissions to explicit owned identities", async () => {
+  const original = globalThis.fetch;
+  const seen: Array<{ url: string; options?: RequestInit }> = [];
+  const project = "00000000-0000-4000-8000-000000000001";
+  const proposal = "00000000-0000-4000-8000-000000000002";
+  const execution = "00000000-0000-4000-8000-000000000003";
+  const digest = "a".repeat(64);
+  globalThis.fetch = (async (url, options) => {
+    seen.push({ url: String(url), options });
+    return new Response(JSON.stringify({ revision: 2, sha256: digest }), { headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "fly-owner-token");
+    await client.flyCodeStatus();
+    await client.flyWorkspace(project);
+    await client.syncFlyWorkspace(project, { expected_revision: 1, repository: "acme/demo", branch: "main", commit_sha: "b".repeat(40), files: [] });
+    await client.generateFlyPatch(project, 2, "Fix the বাংলা test", "fly-patch-once");
+    await client.reviewFlyPatch(project, proposal, digest, "approve");
+    assert.equal(seen.filter(item => item.url.endsWith("/apply")).length, 0, "approval sends no application");
+    await client.applyFlyPatch(project, proposal, digest);
+    await client.runFlyRepositoryTests(project, 2, "fly-tests-once", proposal);
+    await client.cancelFlyRepositoryTest(project, execution);
+    await client.generateFlyRepair(project, execution, "fly-repair-once");
+    assert.deepEqual(JSON.parse(String(seen[2].options?.body)), { expected_revision: 1, repository: "acme/demo", branch: "main", commit_sha: "b".repeat(40), files: [] });
+    assert.deepEqual(JSON.parse(String(seen[3].options?.body)), { expected_revision: 2, instruction: "Fix the বাংলা test" });
+    assert.equal(new Headers(seen[3].options?.headers).get("Idempotency-Key"), "fly-patch-once");
+    assert.deepEqual(JSON.parse(String(seen[4].options?.body)), { review_sha256: digest, decision: "approve" });
+    assert.deepEqual(JSON.parse(String(seen[5].options?.body)), { review_sha256: digest });
+    assert.deepEqual(JSON.parse(String(seen[6].options?.body)), { expected_revision: 2, patch_proposal_id: proposal });
+    assert.equal(new Headers(seen[6].options?.headers).get("Idempotency-Key"), "fly-tests-once");
+    assert.equal(seen[7].options?.method, "DELETE");
+    assert.equal(seen[8].url, `/backend/api/v1/projects/${project}/fly/tests/${execution}/repair`);
+    assert.equal(new Headers(seen[8].options?.headers).get("Idempotency-Key"), "fly-repair-once");
+    assert.ok(seen.every(item => new Headers(item.options?.headers).get("Authorization") === "Bearer fly-owner-token"));
+    assert.ok(seen.every(item => item.options?.redirect === "error" && item.options?.cache === "no-store"));
+    assert.throws(() => client.applyFlyPatch(project, proposal, "changed-digest"));
+    assert.throws(() => client.flyWorkspace("../foreign-project"));
+    assert.equal(seen.length, 9);
+  } finally { globalThis.fetch = original; }
+});
+
 test("notification digest client uses authenticated bounded inbox routes and exact members", async () => {
   const original = globalThis.fetch;
   const seen: { url: string; options?: RequestInit }[] = [];

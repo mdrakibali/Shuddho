@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent } from "react";
-import type { ConversationActivityRecord, ConversationMessageRecord, ConversationRecord, CoworkerClient, GitHubRepositoryBinding, GitHubRepositoryFile, SandboxExecution, SandboxSession } from "./client";
+import type { ConversationActivityRecord, ConversationMessageRecord, ConversationRecord, CoworkerClient, FlyWorkspaceManifest, FlyWorkspaceSync, GitHubRepositoryBinding, GitHubRepositoryFile, SandboxExecution, SandboxSession } from "./client";
 import ConversationRunStatus from "./ConversationRunStatus";
 import FlyRepositoryPanel from "./FlyRepositoryPanel";
+import FlyCodePanel from "./FlyCodePanel";
 import "./fly-workspace.css";
 
 type FlyLanguage = "python" | "javascript" | "typescript" | "html" | "css" | "json" | "markdown" | "text" | "sql" | "shell";
 type SavedSource = { documentId: string; versionId: string; sha256: string; filename: string };
-type RepositoryOrigin = { repository: string; path: string; branch: string; commitSha: string; repositorySha: string };
-type FlyFile = { id: string; name: string; language: FlyLanguage; content: string; saved?: SavedSource; origin?: RepositoryOrigin };
-type FlyDraft = { files: FlyFile[]; activeId: string };
+type RepositoryOrigin = { repository: string; path: string; branch: string; commitSha: string; repositorySha: string; sourceSha256?: string };
+type FlyFile = { id: string; name: string; path?: string; language: FlyLanguage; content: string; saved?: SavedSource; origin?: RepositoryOrigin };
+type FlyDraft = { files: FlyFile[]; activeId: string; workspace?: { projectId: string; revision: number; sha256: string; files: Array<{ path: string; sha256: string }> } };
 type ReviewAttempt = { fingerprint: string; createKey: string; messageKey: string; conversationId?: string; messageId?: string; sequence?: number };
 
 const MAX_FILES = 12;
@@ -24,7 +25,7 @@ const languageOptions: Array<{ value: FlyLanguage; label: string }> = [
   { value: "shell", label: "Shell script (editing only)" }, { value: "text", label: "Plain text" },
 ];
 const sourceExtensions = /\.(py|js|jsx|mjs|cjs|ts|tsx|html|htm|css|scss|json|md|markdown|txt|yaml|yml|toml|xml|sql|sh|bash|go|rs|java|kt|dart|swift|c|h|cpp|hpp|cs|php|rb|vue|svelte|astro|graphql)$/i;
-const storageKey = (accountId: string) => "rukh-fly-workspace:v1:" + accountId;
+const storageKey = (accountId: string, projectId = "") => "rukh-fly-workspace:v1:" + accountId + (projectId ? ":project:" + projectId : "");
 const errorMessage = (value: unknown) => value instanceof Error ? value.message : "Fly could not complete this action.";
 const encodedBytes = (value: string) => new TextEncoder().encode(value).byteLength;
 const activeExecution = (value: SandboxExecution) => value.state === "prepared" || value.state === "running";
@@ -34,6 +35,11 @@ function safeFilename(value: string) {
   const leaf = value.split(/[\\/]/).pop() ?? "untitled.txt";
   return leaf.replace(/[^\w.-]/g, "-").replace(/^\.+/, "").slice(0, 96) || "untitled.txt";
 }
+function safeWorkspacePath(path: string) {
+  return path.length > 0 && path.length <= 512 && !/[\\\x00-\x1f\x7f]/.test(path) && !path.startsWith("/") &&
+    path.split("/").every(part => part.length > 0 && part !== "." && part !== "..");
+}
+const workspacePath = (file: FlyFile) => file.path ?? file.origin?.path ?? file.name;
 function languageForFilename(name: string): FlyLanguage {
   const ext = name.split(".").pop()?.toLowerCase() ?? "";
   if (ext === "py") return "python";
@@ -50,7 +56,7 @@ function languageForFilename(name: string): FlyLanguage {
 export function normalizeStoredDraft(value: unknown): FlyDraft {
   const fallback: FlyDraft = { files: [DEFAULT_FILE], activeId: DEFAULT_FILE.id };
   if (!value || typeof value !== "object") return fallback;
-  const parsed = value as { files?: unknown; activeId?: unknown };
+  const parsed = value as { files?: unknown; activeId?: unknown; workspace?: FlyDraft["workspace"] };
   if (!Array.isArray(parsed.files)) return fallback;
 
   const files = parsed.files.filter((item: unknown): item is FlyFile => {
@@ -86,21 +92,26 @@ export function normalizeStoredDraft(value: unknown): FlyDraft {
       "repositorySha" in originValue && typeof originValue.repositorySha === "string" && /^[a-f0-9]{40}$/i.test(originValue.repositorySha)
       ? originValue as RepositoryOrigin
       : undefined;
-    return { ...file, name: safeFilename(file.name), saved, origin };
+    return { ...file, name: safeFilename(file.name), path: typeof file.path === "string" && safeWorkspacePath(file.path) ? file.path : undefined, saved, origin };
   });
 
   if (!files.length) return fallback;
   const activeId = typeof parsed.activeId === "string" && files.some(file => file.id === parsed.activeId)
     ? parsed.activeId
     : files[0].id;
-  return { files, activeId };
+  const candidate = parsed.workspace;
+  const workspace = candidate && typeof candidate.projectId === "string" && /^[a-f0-9-]{36}$/i.test(candidate.projectId) &&
+    Number.isSafeInteger(candidate.revision) && candidate.revision > 0 && typeof candidate.sha256 === "string" && /^[a-f0-9]{64}$/.test(candidate.sha256) &&
+    Array.isArray(candidate.files) && candidate.files.length <= MAX_FILES && candidate.files.every(item => item && typeof item.path === "string" &&
+      safeWorkspacePath(item.path) && typeof item.sha256 === "string" && /^[a-f0-9]{64}$/.test(item.sha256)) ? candidate : undefined;
+  return { files, activeId, workspace };
 }
 
-function readDraft(accountId: string): FlyDraft {
+function readDraft(accountId: string, projectId = ""): FlyDraft {
   const fallback: FlyDraft = { files: [DEFAULT_FILE], activeId: DEFAULT_FILE.id };
   if (typeof window === "undefined") return fallback;
   try {
-    return normalizeStoredDraft(JSON.parse(window.sessionStorage.getItem(storageKey(accountId)) ?? "null"));
+    return normalizeStoredDraft(JSON.parse(window.sessionStorage.getItem(storageKey(accountId, projectId)) ?? "null"));
   } catch { return fallback; }
 }
 async function sha256(value: string) {
@@ -195,7 +206,9 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   const [repositoryName, setRepositoryName] = useState("");
   const [session, setSession] = useState<SandboxSession | null>(null);
   const [executions, setExecutions] = useState<SandboxExecution[]>([]);
-  const [busy, setBusy] = useState("");
+  const [parentBusy, setBusy] = useState("");
+  const [flyBusy, setFlyBusy] = useState(false);
+  const busy = parentBusy || (flyBusy ? "fly-code" : "");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [storageWarning, setStorageWarning] = useState(false);
@@ -214,6 +227,8 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   const lineGutter = useRef<HTMLPreElement>(null);
   const highlightLayer = useRef<HTMLPreElement>(null);
   const reviewAttempt = useRef<ReviewAttempt | null>(null);
+  const currentScope = useRef({ accountId, projectId: selectedProject, draft, busy });
+  currentScope.current = { accountId, projectId: selectedProject, draft, busy };
   const files = draft.files;
   const active = files.find(file => file.id === draft.activeId) ?? files[0];
   const latestExecution = executions[0] ?? null;
@@ -222,6 +237,19 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   const highlightedSource = useMemo(() => highlightSource(active?.content ?? "", active?.language ?? "text"), [active?.content, active?.language]);
   const previewDocument = useMemo(() => active?.language === "html" ? htmlPreviewDocument(active.content) : "", [active?.content, active?.language]);
   const runtimeLabel = runtimeLoading ? "Checking Python runtime" : runtimeEnabled ? "Python 3.11 available" : "Python runtime disabled";
+  const changeProject = useCallback((projectId: string) => {
+    const current = currentScope.current;
+    if (current.busy || current.projectId === projectId) return;
+    try { window.sessionStorage.setItem(storageKey(current.accountId, current.projectId), JSON.stringify(current.draft)); }
+    catch { setStorageWarning(true); return; }
+    const next = readDraft(current.accountId, projectId);
+    setDraft(next); setSelectedProject(projectId); setRepositoryName("");
+    setSavedSnapshots(Object.fromEntries(next.files.filter(file => file.saved).map(file => [file.id, file.content])));
+    reviewAttempt.current = null;
+  }, []);
+  const onFlyBusyChange = useCallback((value: boolean) => {
+    setFlyBusy(value);
+  }, []);
   useEffect(() => {
     if (draftOwner === accountId) return;
     reviewAttempt.current = null;
@@ -252,17 +280,20 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
 
   const importRepositoryFiles = useCallback(async (items: GitHubRepositoryFile[]) => {
     if (!items.length) return;
+    const scope = currentScope.current;
+    const replaceStarter = files.length === 1 && files[0].id === DEFAULT_FILE.id && files[0].content === DEFAULT_FILE.content && !files[0].saved && !files[0].origin;
+    const retainedFiles = replaceStarter ? [] : files;
     const expectedCommit = items[0].commit_sha;
     const expectedBranch = items[0].branch;
     if (items.some(item => item.repository !== repositoryName || item.commit_sha !== expectedCommit || item.branch !== expectedBranch)) {
       throw new Error("The selected files do not share one repository, branch and commit snapshot. Refresh the tree and retry.");
     }
-    const existing = new Set(files.filter(file => file.origin).map(file =>
+    const existing = new Set(retainedFiles.filter(file => file.origin).map(file =>
       [file.origin!.repository, file.origin!.path, file.origin!.commitSha].join("|"),
     ));
     const fresh = items.filter(item => !existing.has([item.repository, item.path, item.commit_sha].join("|")));
     if (!fresh.length) throw new Error("Those repository files are already present at this commit.");
-    if (files.length + fresh.length > MAX_FILES) throw new Error("Fly can hold up to " + MAX_FILES + " files. Remove a local file before importing more repository context.");
+    if (retainedFiles.length + fresh.length > MAX_FILES) throw new Error("Fly can hold up to " + MAX_FILES + " files. Remove a local file before importing more repository context.");
     const imported: FlyFile[] = [];
     for (const item of fresh) {
       if (item.repository !== repositoryName) throw new Error("The repository changed while these files were being imported. Refresh the repository panel.");
@@ -284,10 +315,14 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
           branch: item.branch,
           commitSha: item.commit_sha,
           repositorySha: item.blob_sha,
+          sourceSha256: item.sha256,
         },
       });
     }
-    setDraft(current => ({ files: [...current.files, ...imported], activeId: imported[0].id }));
+    if (currentScope.current.accountId !== scope.accountId || currentScope.current.projectId !== scope.projectId || currentScope.current.draft !== scope.draft) {
+      throw new Error("The editor changed while repository files were importing. Your local files were kept; import again.");
+    }
+    setDraft({ files: [...retainedFiles, ...imported], activeId: imported[0].id });
     setSavedSnapshots(current => ({
       ...current,
       ...Object.fromEntries(imported.map(file => [file.id, file.content])),
@@ -298,9 +333,9 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
 
   useEffect(() => {
     if (draftOwner !== accountId) return;
-    try { window.sessionStorage.setItem(storageKey(accountId), JSON.stringify(draft)); setStorageWarning(false); }
+    try { window.sessionStorage.setItem(storageKey(accountId, selectedProject), JSON.stringify(draft)); setStorageWarning(false); }
     catch { setStorageWarning(true); }
-  }, [accountId, draft, draftOwner]);
+  }, [accountId, draft, draftOwner, selectedProject]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -423,12 +458,140 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
     finally { setBusy(""); }
   }
 
+  async function installServerWorkspace(value: FlyWorkspaceManifest, expected = currentScope.current) {
+    if (value.project_id !== expected.projectId || !expected.projectId) throw new Error("The saved workspace belongs to a different project.");
+    const before = expected.draft;
+    const activePath = before.files.find(file => file.id === before.activeId);
+    const seen = new Set<string>();
+    const editorIds = new Set<string>();
+    const next: FlyFile[] = [];
+    let total = 0;
+    for (const file of value.files) {
+      if (!safeWorkspacePath(file.path) || seen.has(file.path)) throw new Error("The server workspace contains an invalid or repeated path.");
+      seen.add(file.path);
+      const size = encodedBytes(file.content);
+      total += size;
+      if (size !== file.byte_size || size > MAX_REPOSITORY_FILE_BYTES || total > 1024 * 1024 || await sha256(file.content) !== file.sha256) {
+        throw new Error(file.path + " failed workspace integrity verification. Your local files were kept.");
+      }
+      const previous = before.files.find(item => workspacePath(item) === file.path);
+      let id = previous?.id ?? "fly-path-" + encodeURIComponent(file.path);
+      while (editorIds.has(id)) id = "fly-path-" + encodeURIComponent(file.path) + "-" + crypto.randomUUID();
+      editorIds.add(id);
+      next.push({ id, name: file.path, path: file.path,
+        language: languageForFilename(file.path), content: file.content,
+        saved: { documentId: file.document_id, versionId: file.version_id, sha256: file.sha256, filename: file.path },
+        origin: file.origin ? { repository: file.origin.repository, path: file.path, branch: file.origin.branch,
+          commitSha: file.origin.commit_sha, repositorySha: file.origin.blob_sha, sourceSha256: file.origin.source_sha256 } : undefined });
+    }
+    const current = currentScope.current;
+    if (current.accountId !== expected.accountId || current.projectId !== expected.projectId || current.draft !== before) {
+      throw new Error("The editor changed while this workspace was loading. Your local files were kept.");
+    }
+    const activeId = next.find(file => workspacePath(file) === (activePath && workspacePath(activePath)))?.id ?? next[0]?.id ?? "";
+    setDraft({ files: next, activeId, workspace: { projectId: value.project_id, revision: value.revision, sha256: value.sha256,
+      files: next.map(file => ({ path: workspacePath(file), sha256: file.saved!.sha256 })) } });
+    setSavedSnapshots(Object.fromEntries(next.map(file => [file.id, file.content])));
+    setNotice("Loaded verified private workspace revision " + value.revision + ".");
+  }
+
+  async function syncCodeWorkspace(current: FlyWorkspaceManifest): Promise<FlyWorkspaceManifest> {
+    const scope = currentScope.current;
+    if (!scope.projectId || scope.projectId !== current.project_id) throw new Error("Choose the workspace project before syncing.");
+    const snapshot = scope.draft.files;
+    if (snapshot.length > MAX_FILES) throw new Error("Fly supports up to 12 workspace files.");
+    const origins = snapshot.flatMap(file => file.origin ? [file.origin] : []);
+    const pinned = origins[0] ? { repository: origins[0].repository, branch: origins[0].branch, commit_sha: origins[0].commitSha }
+      : { repository: current.repository, branch: current.branch, commit_sha: current.commit_sha };
+    if (!pinned.repository || !pinned.branch || !/^[a-f0-9]{40}$/i.test(pinned.commit_sha)) throw new Error("Import repository files pinned to a commit before syncing.");
+    if (origins.some(origin => origin.repository !== pinned.repository || origin.branch !== pinned.branch || origin.commitSha !== pinned.commit_sha)) {
+      throw new Error("Workspace files must share one repository, branch and commit snapshot.");
+    }
+    const paths = snapshot.map(workspacePath);
+    if (paths.some(path => !safeWorkspacePath(path)) || new Set(paths).size !== paths.length) throw new Error("Choose unique, safe paths for every workspace file.");
+    let total = 0;
+    const entries: FlyWorkspaceSync["files"] = [];
+    for (const file of snapshot) {
+      const path = workspacePath(file);
+      const size = encodedBytes(file.content);
+      total += size;
+      if (!size || size > MAX_REPOSITORY_FILE_BYTES || total > 512 * 1024 || file.content.includes("\x00")) throw new Error(path + " is empty, binary, or exceeds the workspace limit.");
+      const digest = await sha256(file.content);
+      const catalog = await client.workspaceManifest();
+      const uploadName = safeFilename(path.replace(/\//g, "__")) + "-" + digest.slice(0, 8) + ".txt";
+      let source = catalog.documents.find(item => item.available && item.sha256 === digest && (
+        (item.document_id === file.saved?.documentId && item.version_id === file.saved.versionId) || item.name === uploadName));
+      if (!source) {
+        const uploaded = await client.upload(new File([file.content], uploadName, { type: "text/plain" }));
+        const refreshed = await client.workspaceManifest();
+        source = refreshed.documents.find(item => item.document_id === uploaded.id && item.available && item.sha256 === digest);
+      }
+      if (!source) throw new Error(path + " has no verified private source version. Your editor contents were kept.");
+      const project = await client.project(scope.projectId);
+      if (!project.resources.some(item => item.resource_type === "document" && item.resource_id === source!.document_id)) {
+        await client.linkProjectResource(scope.projectId, "document", source.document_id, project.revision);
+      }
+      let originalDigest = file.origin?.sourceSha256;
+      if (file.origin && !originalDigest) {
+        const original = await client.githubRepositoryFile(scope.projectId, path, file.origin.commitSha);
+        if (original.blob_sha !== file.origin.repositorySha) throw new Error(path + " no longer matches the pinned GitHub source.");
+        originalDigest = original.sha256;
+      }
+      entries.push({ path, document_id: source.document_id, version_id: source.version_id, sha256: digest, byte_size: size,
+        origin: file.origin ? { repository: file.origin.repository, branch: file.origin.branch, commit_sha: file.origin.commitSha,
+          blob_sha: file.origin.repositorySha, source_sha256: originalDigest! } : null });
+    }
+    if (currentScope.current.accountId !== scope.accountId || currentScope.current.projectId !== scope.projectId || currentScope.current.draft !== scope.draft) {
+      throw new Error("The editor changed during preparation. Your local files were kept; sync again.");
+    }
+    const payload: FlyWorkspaceSync = { expected_revision: current.revision, ...pinned, files: entries };
+    const matches = (saved: FlyWorkspaceManifest) => saved.project_id === scope.projectId && saved.repository === pinned.repository &&
+      saved.branch === pinned.branch && saved.commit_sha === pinned.commit_sha && saved.files.length === entries.length &&
+      entries.every(file => saved.files.some(item => item.path === file.path && item.document_id === file.document_id && item.version_id === file.version_id &&
+        item.sha256 === file.sha256 && item.byte_size === file.byte_size));
+    let saved: FlyWorkspaceManifest;
+    try {
+      const synced = await client.syncFlyWorkspace(scope.projectId, payload);
+      saved = await client.flyWorkspace(scope.projectId);
+      if (saved.revision !== synced.revision || saved.sha256 !== synced.sha256 || !matches(saved)) throw new Error("The workspace changed after sync. Your local files were kept; refresh status.");
+    } catch (failure) {
+      // A committed sync can lose its response. Reconcile the exact file/version
+      // identity with a read; never overwrite a different revision on retry.
+      const observed = await client.flyWorkspace(scope.projectId).catch(() => null);
+      if (!observed || !matches(observed)) throw failure;
+      saved = observed;
+    }
+    await installServerWorkspace(saved, scope);
+    return saved;
+  }
+
+  function sameSourceSnapshot(scope: { accountId: string; projectId: string }, file: FlyFile, current = currentScope.current.draft) {
+    return currentScope.current.accountId === scope.accountId && currentScope.current.projectId === scope.projectId &&
+      current.files.some(item => item.id === file.id && item.content === file.content && workspacePath(item) === workspacePath(file));
+  }
+
+  function assertSourceSnapshot(scope: { accountId: string; projectId: string }, file: FlyFile) {
+    if (!sameSourceSnapshot(scope, file)) throw new Error("The editor changed while this source was saving. Your local files were kept; save the current version again.");
+  }
+
+  function attachSavedSource(scope: { accountId: string; projectId: string }, file: FlyFile, saved: SavedSource) {
+    assertSourceSnapshot(scope, file);
+    // Recheck the state passed to React's updater, including edits queued before this save resolved.
+    setDraft(current => sameSourceSnapshot(scope, file, current)
+      ? { ...current, files: current.files.map(item => item.id === file.id ? { ...item, saved } : item) }
+      : current);
+    setSavedSnapshots(current => sameSourceSnapshot(scope, file) ? { ...current, [file.id]: file.content } : current);
+  }
+
   async function saveActive() {
     if (!active || !active.content.trim()) throw new Error("Add source code before saving.");
     if (encodedBytes(active.content) > MAX_FILE_BYTES) throw new Error("This source file exceeds Fly's 512 KB limit.");
+    const scope = { accountId, projectId: selectedProject };
+    assertSourceSnapshot(scope, active);
     const digest = await sha256(active.content);
     const uploadName = safeFilename(active.name) + ".txt";
     const manifest = await client.workspaceManifest();
+    assertSourceSnapshot(scope, active);
     let source = manifest.documents.find(item => item.name === uploadName && item.sha256 === digest && item.available);
     if (!source) {
       const uploaded = await client.upload(new File([active.content], uploadName, { type: "text/plain" }));
@@ -436,22 +599,26 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
       source = refreshed.documents.find(item => item.document_id === uploaded.id && item.sha256 === digest && item.available);
     }
     if (!source) throw new Error("The upload completed, but a verified source version is not available in Rukh Files yet. Refresh Files and retry.");
-    if (selectedProject) {
-      const project = await client.project(selectedProject);
+    assertSourceSnapshot(scope, active);
+    if (scope.projectId) {
+      const project = await client.project(scope.projectId);
+      assertSourceSnapshot(scope, active);
       const alreadyLinked = project.resources.some(item => item.resource_type === "document" && item.resource_id === source!.document_id);
       if (!alreadyLinked) await client.linkProjectResource(project.id, "document", source.document_id, project.revision);
     }
     const saved: SavedSource = { documentId: source.document_id, versionId: source.version_id, sha256: digest, filename: source.name };
-    setDraft(current => ({ ...current, files: current.files.map(file => file.id === active.id ? { ...file, saved } : file) }));
-    setSavedSnapshots(current => ({ ...current, [active.id]: active.content }));
+    attachSavedSource(scope, active, saved);
     return source;
   }
 
   async function saveRepositoryContextFile(file: FlyFile): Promise<{ versionId: string; digest: string }> {
     if (!file.origin || !file.content.trim()) throw new Error("A repository context file is missing its source metadata or content.");
     if (encodedBytes(file.content) > MAX_REPOSITORY_FILE_BYTES) throw new Error(file.origin.path + " exceeds Fly's 256 KB repository source limit.");
+    const scope = { accountId, projectId: selectedProject };
+    assertSourceSnapshot(scope, file);
     const digest = await sha256(file.content);
     const manifest = await client.workspaceManifest();
+    assertSourceSnapshot(scope, file);
     const existingSnapshot = file.saved?.sha256 === digest
       ? manifest.documents.find(item =>
           item.document_id === file.saved?.documentId &&
@@ -471,24 +638,27 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
       source = refreshed.documents.find(item => item.document_id === uploaded.id && item.sha256 === digest && item.available);
     }
     if (!source) throw new Error("The repository file snapshot could not be verified in Rukh Files. Refresh Files and retry.");
-    if (selectedProject) {
-      const project = await client.project(selectedProject);
+    assertSourceSnapshot(scope, file);
+    if (scope.projectId) {
+      const project = await client.project(scope.projectId);
+      assertSourceSnapshot(scope, file);
       const alreadyLinked = project.resources.some(item => item.resource_type === "document" && item.resource_id === source!.document_id);
       if (!alreadyLinked) await client.linkProjectResource(project.id, "document", source.document_id, project.revision);
     }
     const saved: SavedSource = { documentId: source.document_id, versionId: source.version_id, sha256: digest, filename: source.name };
-    setDraft(current => ({ ...current, files: current.files.map(item => item.id === file.id ? { ...item, saved } : item) }));
-    setSavedSnapshots(current => ({ ...current, [file.id]: file.content }));
+    attachSavedSource(scope, file, saved);
     return { versionId: source.version_id, digest };
   }
 
   async function saveFile() {
     if (busy || !active) return;
+    const scope = { accountId, projectId: selectedProject };
+    const current = () => currentScope.current.accountId === scope.accountId && currentScope.current.projectId === scope.projectId;
     setBusy("save"); setError(""); setNotice("");
     try {
       await saveActive();
-      setNotice("Saved " + active.name + " as a verified private source snapshot in Rukh Files." + (selectedProject ? " Linked to the selected project." : ""));
-    } catch (failure) { setError(errorMessage(failure)); }
+      if (current()) setNotice("Saved " + active.name + " as a verified private source snapshot in Rukh Files." + (selectedProject ? " Linked to the selected project." : ""));
+    } catch (failure) { if (current()) setError(errorMessage(failure)); }
     finally { setBusy(""); }
   }
 
@@ -693,6 +863,12 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
     const baseline = savedSnapshots[file.id];
     return baseline === undefined ? !file.saved : baseline !== file.content;
   });
+  const baseWorkspace = draft.workspace?.projectId === selectedProject ? draft.workspace : undefined;
+  const localMatches = Boolean(baseWorkspace && baseWorkspace.files.length === files.length && files.every(file =>
+    file.saved && baseWorkspace.files.some(item => item.path === workspacePath(file) && item.sha256 === file.saved!.sha256)));
+  const pristineStarter = files.length === 1 && files[0].id === DEFAULT_FILE.id && files[0].content === DEFAULT_FILE.content && !files[0].saved && !files[0].origin;
+  const localCodeChanges = !localMatches && !pristineStarter;
+  if (draftOwner !== accountId) return <section aria-label="Fly code workspace"><p>Loading your workspace…</p></section>;
   return <section className="rukh-fly-workspace" aria-label="Fly code workspace">
     <header className="rukh-fly-v2-topbar">
       <div className="rukh-fly-v2-brand">
@@ -707,7 +883,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
         </span>
         <button type="button" onClick={createFile} disabled={Boolean(busy) || files.length >= MAX_FILES}>New file</button>
         <button type="button" onClick={() => fileInput.current?.click()} disabled={Boolean(busy) || files.length >= MAX_FILES}>Upload</button>
-        <button type="button" onClick={() => void saveFile()} disabled={Boolean(busy) || !active?.content.trim()}>{busy === "save" ? "Saving…" : "Save"}</button>
+        <button type="button" onClick={saveFile} disabled={Boolean(busy) || !active?.content.trim()}>{busy === "save" ? "Saving…" : "Save"}</button>
         <button type="button" className="is-primary" onClick={() => void runPython()} disabled={Boolean(busy) || Boolean(runningExecutionId) || runtimeLoading || runtimeEnabled !== true || active?.language !== "python" || !active?.content.trim()}>{busy === "run" ? "Running…" : "Run Python 3.11"}</button>
         <input ref={fileInput} className="rukh-fly-file-input" type="file" aria-label="Upload source file" accept=".py,.js,.jsx,.mjs,.cjs,.ts,.tsx,.html,.htm,.css,.scss,.json,.md,.markdown,.txt,.yaml,.yml,.toml,.xml,.sql,.sh,.bash,.go,.rs,.java,.kt,.dart,.swift,.c,.h,.cpp,.hpp,.cs,.php,.rb,.vue,.svelte,.astro,.graphql" onChange={event => void uploadFile(event)} />
       </div>
@@ -730,7 +906,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
         </div>
 
         <label className="rukh-fly-v2-project-label">Project
-          <select aria-label="Attach saved files to project" value={selectedProject} onChange={event => setSelectedProject(event.target.value)} disabled={Boolean(busy)}>
+          <select aria-label="Attach saved files to project" value={selectedProject} onChange={event => changeProject(event.target.value)} disabled={Boolean(busy)}>
             <option value="">Personal workspace</option>
             {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
           </select>
@@ -739,7 +915,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
         <FlyRepositoryPanel
           client={client}
           projectId={selectedProject}
-          onProjectChange={setSelectedProject}
+          onProjectChange={changeProject}
           onBindingChange={onRepositoryBindingChange}
           onImportFiles={importRepositoryFiles}
         />
@@ -774,7 +950,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
             <strong>{runtimeLabel}</strong>
             <small>Isolated Python 3.11 execution</small>
           </div>
-          <p>GitHub repository browsing and multi-file source context are available when connected. Repository patch approval/application and isolated multi-language tests are not connected yet.</p>
+          <p>GitHub repository browsing and multi-file source context are available when connected. Open Tests to review private repository changes and run supported tests.</p>
           <a href="/coworker?view=projects">Manage projects ↗</a>
         </footer>
       </aside>
@@ -907,11 +1083,16 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
         {bottomPanel === "terminal" ? <>
           <pre>{terminalOutput}</pre>
           {latestArtifact && <div className="rukh-fly-terminal-artifact"><span>{latestArtifact.filename} · {latestArtifact.byte_size} bytes</span><button type="button" onClick={() => void openArtifactPreview(latestArtifact.id)} disabled={Boolean(busy)}>{busy === "preview" ? "Opening…" : "Open isolated artifact preview"}</button></div>}
-        </> : bottomPanel === "tests" ? <div className="rukh-fly-v2-console-empty"><strong>Test runner not connected</strong><p>The current backend provides isolated Python 3.11 execution only. Project test commands, package installation and multi-language test runners are not available yet.</p></div> :
+        </> : bottomPanel === "tests" ? null :
           <div className="rukh-fly-v2-log-list">{executions.length ? executions.map(item => <article key={item.id}>
             <strong>Run {item.sequence} · {item.state}</strong><small>{new Date(item.created_at).toLocaleString()} · {item.result.elapsed_ms ?? "—"} ms</small>
             <pre>{[item.result.stdout, item.result.stderr].filter(Boolean).join("\\n") || "No output."}</pre>
           </article>) : <p>No execution logs yet.</p>}</div>}
+        <div hidden={bottomPanel !== "tests"}>
+          <FlyCodePanel key={accountId + ":" + selectedProject} client={client} projectId={selectedProject} localChanges={localCodeChanges} parentBusy={Boolean(parentBusy)}
+            editorManifestSha256={localMatches ? baseWorkspace!.sha256 : null} syncWorkspace={syncCodeWorkspace}
+            onWorkspaceApplied={installServerWorkspace} onWorkspaceLoaded={installServerWorkspace} onBusyChange={onFlyBusyChange} />
+        </div>
       </section>
     </div>
   </section>;

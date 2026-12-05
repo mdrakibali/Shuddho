@@ -477,6 +477,22 @@ jobs:
           uv run python -m scripts.mandatory_test_gate /tmp/sandbox-lifecycle.xml --required-module tests.test_sandbox_worker_lifecycle
       - name: Build isolated sandbox worker image
         run: docker build -f Dockerfile.sandbox-worker -t shuddho-sandbox-worker:ci .
+      - name: Qualify isolated Fly Python repository runner without skips
+        env:
+          SHUDDHO_FLY_WORKER_IMAGE: shuddho-sandbox-worker:ci
+          SHUDDHO_REQUIRE_FLY_WORKER_ISOLATION: "true"
+          SHUDDHO_FLY_WORKER_EVIDENCE: /tmp/fly-repository-container-evidence.json
+        run: |
+          uv run --locked --extra coworker pytest tests/test_fly_repository_container.py -q -rs --junitxml=/tmp/fly-repository-container.xml
+          uv run --locked python -m scripts.mandatory_test_gate /tmp/fly-repository-container.xml --required-module tests.test_fly_repository_container
+      - name: Keep Fly isolated runner evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fly-repository-container-evidence
+          path: |
+            /tmp/fly-repository-container.xml
+            /tmp/fly-repository-container-evidence.json
       - name: Run mandatory transaction safety regressions without skips
         run: |
           uv run --extra coworker pytest tests/test_transaction_chaos_qualification.py tests/test_transaction_chaos_matrix.py tests/test_transaction_execution_boundary_contract.py tests/test_transaction_reconciliation_boundary.py tests/test_transaction_mutation_guard.py -q -rs --junitxml=/tmp/transaction-safety.xml
@@ -550,10 +566,16 @@ jobs:
             tests/test_coworker.py::test_provider_capacity_settings_fail_closed \
             tests/test_sandbox_control_plane.py::test_sandbox_worker_command_is_networkless_minimal_and_fail_closed \
             tests/test_fly_repository_coding.py \
+            tests/test_fly_repository_execution.py \
+            tests/test_fly_repository_worker.py \
+            tests/test_sandbox_admission_locking.py \
             -q -rs --junitxml=/tmp/fly-repository-coding.xml
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_coworker
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_sandbox_control_plane
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_coding
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_execution
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_worker
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_sandbox_admission_locking
       - name: Keep Fly repository coding test evidence
         if: always()
         uses: actions/upload-artifact@v4

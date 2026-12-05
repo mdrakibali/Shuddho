@@ -33,6 +33,8 @@ class SandboxExecutionCreate(SandboxModel):
 
 class SandboxWorkerIdentity(SandboxModel):
     worker_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$")
+    # Required by v2 repository jobs; omitted by legacy Python workers.
+    attempt: int | None = Field(default=None, ge=1, le=1000000, strict=True)
 
 
 class SandboxWorkerClaim(SandboxWorkerIdentity):
@@ -41,6 +43,8 @@ class SandboxWorkerClaim(SandboxWorkerIdentity):
     supported_kinds: list[Literal["python", "repository_test"]] = Field(
         default_factory=lambda: ["python"], min_length=1, max_length=2,
     )
+    # An old worker's generic repository capability is not a v2 receipt grant.
+    repository_executor_contract: Literal["bwrap-python311-unittest-v2"] | None = None
 
 
 class SandboxWorkerArtifact(SandboxModel):
@@ -50,9 +54,19 @@ class SandboxWorkerArtifact(SandboxModel):
     byte_size: int = Field(ge=1, le=65536, strict=True)
 
 
+class SandboxRepositoryTestResult(SandboxModel):
+    version: Literal[1]
+    profile: Literal["python_unittest"]
+    tests_run: int = Field(ge=0, le=100000, strict=True)
+    failures: int = Field(ge=0, le=100000, strict=True)
+    errors: int = Field(ge=0, le=100000, strict=True)
+    skipped: int = Field(ge=0, le=100000, strict=True)
+    outcome: Literal["passed", "failed"]
+
+
 class SandboxWorkerCompletion(SandboxWorkerIdentity):
     policy_version: Literal["sandbox-control-v1"]
-    executor_contract: Literal["bwrap-python311-v1", "bwrap-python311-node22-v1"]
+    executor_contract: Literal["bwrap-python311-v1", "bwrap-python311-node22-v1", "bwrap-python311-unittest-v2"]
     exit_code: int = Field(ge=-255, le=255, strict=True)
     stdout: str = Field(max_length=65536)
     stderr: str = Field(max_length=65536)
@@ -62,6 +76,7 @@ class SandboxWorkerCompletion(SandboxWorkerIdentity):
     filesystem_isolated: VerifiedTrue
     environment_sanitized: VerifiedTrue
     artifact: SandboxWorkerArtifact | None = None
+    repository_test: SandboxRepositoryTestResult | None = None
 
 
 class SandboxWorkerFailure(SandboxWorkerIdentity):
@@ -72,6 +87,7 @@ class SandboxWorkerFailure(SandboxWorkerIdentity):
         "sandbox_runner_unavailable",
         "sandbox_policy_invalid",
         "sandbox_source_integrity_failed",
+        "sandbox_repository_result_invalid",
         "sandbox_execution_failed",
         "sandbox_artifact_missing",
         "sandbox_artifact_invalid",

@@ -10,7 +10,7 @@ from .models import Conversation, ConversationMessage, Project, ProjectResource,
 from .models import (
     Account, ActionProposal, ActionRecipient, AgentCodeProposal, AgentCodeReview, AgentCheckpoint, AgentDecision, AgentEvent, AgentOutbox, AgentRun, AgentStep, Artifact, AuditEvent, BrowserCommand, BrowserPushDelivery, BrowserPushSubscription, BrowserSession, SandboxExecution, SandboxSession,
     Automation, AutomationOccurrence, AutomationRevision, AutomationScheduleOutbox,
-    Connection, ConnectorCursor, ConnectorEvent, ConnectorReadGrant, ConnectorSnapshot, ConnectorSubscription, DailyUsage, Document, DocumentVersion, ExecutionGrant, ExternalAction, MemoryFact, MemoryProposal,
+    Connection, ConnectorCursor, ConnectorEvent, ConnectorReadGrant, ConnectorSnapshot, ConnectorSubscription, DailyUsage, Document, DocumentVersion, ExecutionGrant, ExternalAction, FlyPatchProposal, FlyPatchReview, FlyWorkspaceManifest, MemoryFact, MemoryProposal,
     ModelAttempt, NegotiationCase, NegotiationCaseRevision, NegotiationOffer, NegotiationProposal,
     RestaurantReservationIntent, ShoppingCartIntent, ShoppingCartVerificationEvidence, ShoppingCheckoutBinding, TravelBookingBinding, TravelQuoteIntent, TravelQuoteVerificationEvidence, Transaction, TransactionEvent, TransactionExecutionLink, TransactionReconciliationEvidence, TransactionRevision, TransactionTermsSnapshot,
     Notification, NotificationOutbox, OAuthAttempt, Outbox, PersonalGoal,
@@ -48,6 +48,7 @@ class RetentionService:
         with self.sessions() as db:
             keys = set(db.scalars(select(DocumentVersion.object_key)))
             keys.update(db.scalars(select(Artifact.object_key)))
+            keys.update(db.scalars(select(FlyPatchProposal.patch_object_key)))
             keys.update(self._step_object_keys(list(db.scalars(select(Step)).all())))
             return {key for key in keys if isinstance(key, str) and key}
 
@@ -216,6 +217,8 @@ class RetentionService:
             object_keys = {item.object_key for item in documents}
             object_keys.update(item.object_key for item in artifacts)
             object_keys.update(self._step_object_keys(steps))
+            fly_patches = list(db.scalars(select(FlyPatchProposal).where(FlyPatchProposal.owner_id == owner)).all())
+            object_keys.update(item.patch_object_key for item in fly_patches if item.patch_object_key)
 
             run_ids = list(db.scalars(select(AgentRun.id).where(AgentRun.owner_id == owner)).all())
             step_ids = list(db.scalars(select(AgentStep.id).where(AgentStep.owner_id == owner)).all())
@@ -226,6 +229,9 @@ class RetentionService:
             db.execute(delete(GitHubRepositoryBinding).where(GitHubRepositoryBinding.owner_id == owner))
             db.execute(delete(GitHubConnectAttempt).where(GitHubConnectAttempt.owner_id == owner))
             db.execute(delete(GitHubInstallation).where(GitHubInstallation.owner_id == owner))
+            db.execute(delete(FlyPatchReview).where(FlyPatchReview.owner_id == owner))
+            db.execute(delete(FlyPatchProposal).where(FlyPatchProposal.owner_id == owner))
+            db.execute(delete(FlyWorkspaceManifest).where(FlyWorkspaceManifest.owner_id == owner))
             db.execute(delete(ProjectResource).where(ProjectResource.owner_id == owner))
             db.execute(delete(Project).where(Project.owner_id == owner))
             db.execute(delete(ConversationMessage).where(ConversationMessage.owner_id == owner))
@@ -322,6 +328,7 @@ class RetentionService:
         """
         if not 1 <= limit <= 1000:
             raise ValueError("The code-proposal expiry batch must contain 1-1000 rows")
+        object_keys: set[str] = set()
         with self.sessions.begin() as db:
             due = list(db.scalars(select(AgentCodeProposal).where(
                 AgentCodeProposal.state == "unreviewed",
@@ -338,7 +345,24 @@ class RetentionService:
                     id=str(uuid4()), owner_id=row.owner_id,
                     resource_id=row.id, action="agent.code_proposal.expired",
                 ))
-            return {"expired": len(due)}
+            fly_due = list(db.scalars(select(FlyPatchProposal).where(
+                FlyPatchProposal.expires_at <= utcnow(),
+                (FlyPatchProposal.state.in_({"generating", "unreviewed"}))
+                | (FlyPatchProposal.patch_object_key != ""),
+            ).order_by(FlyPatchProposal.expires_at, FlyPatchProposal.id)
+                .limit(limit).with_for_update(skip_locked=True)).all())
+            for row in fly_due:
+                if row.patch_object_key:
+                    object_keys.add(row.patch_object_key)
+                row.patch_object_key = ""
+                if row.state in {"generating", "unreviewed"}:
+                    row.state = "expired"
+                review = db.get(FlyPatchReview, row.id)
+                if review is not None and review.revoked_at is None:
+                    review.revoked_at = utcnow()
+            expired = len(due) + len(fly_due)
+        self._delete_objects(object_keys)
+        return {"expired": expired}
 
     def cleanup_expired_sandbox_artifacts(self, limit: int = 100) -> dict:
         now = utcnow()

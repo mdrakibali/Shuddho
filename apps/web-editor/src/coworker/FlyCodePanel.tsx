@@ -1,0 +1,296 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { CoworkerClient, FlyCodeStatus, FlyPatchProposal, FlyRepositoryTest, FlyWorkspaceManifest } from "./client";
+import "./fly-code-panel.css";
+
+export type FlyCodePanelProps = {
+  client: CoworkerClient;
+  projectId: string;
+  localChanges: boolean;
+  parentBusy: boolean;
+  editorManifestSha256: string | null;
+  syncWorkspace: (current: FlyWorkspaceManifest) => Promise<FlyWorkspaceManifest>;
+  onWorkspaceApplied: (workspace: FlyWorkspaceManifest) => void | Promise<void>;
+  onWorkspaceLoaded: (workspace: FlyWorkspaceManifest) => void | Promise<void>;
+  onBusyChange: (busy: boolean) => void;
+};
+
+const message = (error: unknown) => error instanceof Error ? error.message : "Fly could not complete this request.";
+const activeTest = (test: FlyRepositoryTest) => test.state === "prepared" || test.state === "running";
+const unexpired = (value: string) => Number.isFinite(Date.parse(value)) && Date.parse(value) > Date.now();
+
+export function flyTestState(test: FlyRepositoryTest): string {
+  if (test.state === "prepared") return "Queued";
+  if (test.state === "running") return "Running";
+  if (test.state === "cancelled") return "Cancelled";
+  if (test.state === "failed") return "Failed";
+  if (test.state !== "succeeded") return "Unavailable";
+  const proof = test.result.repository_test;
+  return test.result.exit_code === 0 && proof?.version === 1 && proof.profile === "python_unittest" &&
+    Number.isSafeInteger(proof.tests_run) && proof.tests_run > 0 && Number.isSafeInteger(proof.skipped) &&
+    proof.skipped >= 0 && proof.tests_run > proof.skipped && proof.failures === 0 && proof.errors === 0 && proof.outcome === "passed"
+    ? "Completed — unverified" : "Unavailable";
+}
+
+function reconcileTests(current: FlyRepositoryTest[], incoming: FlyRepositoryTest[]) {
+  const previous = new Map(current.map(item => [item.id, item]));
+  return incoming.map(item => {
+    const old = previous.get(item.id);
+    return old && !activeTest(old) && activeTest(item) ? old : item;
+  });
+}
+
+export default function FlyCodePanel({ client, projectId, localChanges, parentBusy, editorManifestSha256, syncWorkspace, onWorkspaceApplied, onWorkspaceLoaded, onBusyChange }: FlyCodePanelProps) {
+  const [status, setStatus] = useState<FlyCodeStatus | null>(null);
+  const [workspace, setWorkspace] = useState<FlyWorkspaceManifest | null>(null);
+  const [proposals, setProposals] = useState<FlyPatchProposal[]>([]);
+  const [selected, setSelected] = useState<FlyPatchProposal | null>(null);
+  const [tests, setTests] = useState<FlyRepositoryTest[]>([]);
+  const [instruction, setInstruction] = useState("");
+  const [reviewed, setReviewed] = useState(false);
+  const [replaceLocal, setReplaceLocal] = useState(false);
+  const [panelBusy, setBusy] = useState("");
+  const busy = parentBusy || Boolean(panelBusy);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const scope = useRef(0);
+  const readSequence = useRef(0);
+  const operation = useRef(false);
+  const generationAttempt = useRef<{ fingerprint: string; key: string } | null>(null);
+  const testAttempt = useRef<{ fingerprint: string; key: string } | null>(null);
+  const repairAttempts = useRef(new Map<string, string>());
+  const busyCallback = useRef(onBusyChange);
+  busyCallback.current = onBusyChange;
+
+  const refresh = useCallback(async (signal?: AbortSignal) => {
+    const epoch = scope.current;
+    const sequence = ++readSequence.current;
+    const flags = await client.flyCodeStatus(signal);
+    if (signal?.aborted || epoch !== scope.current || sequence !== readSequence.current) return;
+    setStatus(flags);
+    if (!projectId) return;
+    const [saved, patches, runs] = await Promise.all([
+      client.flyWorkspace(projectId, signal), client.flyPatchProposals(projectId, signal), client.flyRepositoryTests(projectId, signal),
+    ]);
+    if (signal?.aborted || epoch !== scope.current || sequence !== readSequence.current) return;
+    setWorkspace(saved);
+    setProposals(patches);
+    setTests(current => reconcileTests(current, runs.items));
+    setSelected(current => {
+      const latest = current && patches.find(item => item.id === current.id);
+      if (!current || !latest) return null;
+      return { ...current, ...latest, changes: latest.review_sha256 === current.review_sha256 &&
+        latest.base_manifest_sha256 === current.base_manifest_sha256 ? current.changes : undefined };
+    });
+    setReviewed(false);
+  }, [client, projectId]);
+
+  useEffect(() => {
+    scope.current += 1;
+    const controller = new AbortController();
+    setStatus(null); setWorkspace(null); setProposals([]); setSelected(null); setTests([]); setReviewed(false); setReplaceLocal(false);
+    setError(""); setNotice(""); setInstruction(""); setBusy(""); operation.current = false;
+    generationAttempt.current = null; testAttempt.current = null; repairAttempts.current.clear();
+    void refresh(controller.signal).catch(failure => { if (!controller.signal.aborted) setError(message(failure)); });
+    return () => { scope.current += 1; readSequence.current += 1; controller.abort(); busyCallback.current(false); };
+  }, [refresh]);
+
+  const pending = tests.some(activeTest);
+  useEffect(() => {
+    if (!projectId || !pending) return;
+    const controller = new AbortController();
+    const epoch = scope.current;
+    let reading = false;
+    const timer = globalThis.setInterval(() => {
+      if (reading || operation.current) return;
+      reading = true;
+      const sequence = ++readSequence.current;
+      void client.flyRepositoryTests(projectId, controller.signal).then(value => {
+        if (!controller.signal.aborted && epoch === scope.current && sequence === readSequence.current) {
+          setTests(current => reconcileTests(current, value.items));
+        }
+      }).catch(failure => { if (!controller.signal.aborted) setError(message(failure)); }).finally(() => { reading = false; });
+    }, 1500);
+    return () => { controller.abort(); globalThis.clearInterval(timer); };
+  }, [client, projectId, pending]);
+
+  async function perform(label: string, action: (current: () => boolean) => Promise<void>) {
+    if (parentBusy || operation.current) return;
+    operation.current = true;
+    const epoch = scope.current;
+    readSequence.current += 1;
+    setBusy(label); setError(""); setNotice(""); busyCallback.current(true);
+    const current = () => scope.current === epoch;
+    try { await action(current); }
+    catch (failure) { if (current()) setError(message(failure)); }
+    finally {
+      if (current()) { operation.current = false; setBusy(""); busyCallback.current(false); }
+    }
+  }
+
+  function rememberProposal(proposal: FlyPatchProposal) {
+    setSelected(proposal); setReviewed(false);
+    setProposals(current => [proposal, ...current.filter(item => item.id !== proposal.id)]);
+  }
+
+  function generate() {
+    if (!workspace || !status?.generation_enabled || localChanges || editorManifestSha256 !== workspace.sha256 || instruction.trim().length < 5) return;
+    const fingerprint = [projectId, workspace.revision, workspace.sha256, instruction.trim()].join("|");
+    if (generationAttempt.current?.fingerprint !== fingerprint) generationAttempt.current = { fingerprint, key: "fly-patch-" + crypto.randomUUID() };
+    const attempt = generationAttempt.current;
+    return perform("generate", async current => {
+      const proposal = await client.generateFlyPatch(projectId, workspace.revision, instruction.trim(), attempt.key);
+      if (current()) { rememberProposal(proposal); setNotice("Proposal ready. Review every file before approving."); }
+    });
+  }
+
+  const matching = selected && workspace && selected.base_revision === workspace.revision && selected.base_manifest_sha256 === workspace.sha256;
+  const exactDiffs = Boolean(selected?.changes?.length && selected.changes.length === selected.file_summaries.length &&
+    selected.file_summaries.every(file => selected.changes!.filter(change => change.path === file.path && change.operation === file.operation &&
+      change.before_sha256 === file.before_sha256 && change.after_sha256 === file.after_sha256).length === 1));
+  const reviewable = Boolean(status?.generation_enabled && selected?.state === "unreviewed" && matching && exactDiffs && unexpired(selected.expires_at));
+  const approved = Boolean(reviewable && selected?.review?.decision === "approve" && !selected.review.revoked_at &&
+    selected.review.review_sha256 === selected.review_sha256 && unexpired(selected.review.expires_at));
+  const mutable = Boolean(projectId && workspace && status?.generation_enabled && !busy);
+  const sameEditorSnapshot = Boolean(workspace?.revision && editorManifestSha256 === workspace.sha256 && !localChanges);
+  const testEnabled = Boolean(status?.repository_execution_enabled && status.supported_test_profiles?.includes("python_unittest"));
+
+  function review(decision: "approve" | "reject") {
+    if (!selected || !reviewable || !sameEditorSnapshot || (decision === "approve" && !reviewed)) return;
+    return perform("review", async current => {
+      const updated = await client.reviewFlyPatch(projectId, selected.id, selected.review_sha256, decision);
+      if (current()) { rememberProposal({ ...selected, ...updated }); setNotice(decision === "approve" ? "Approved. Apply separately to update your private workspace." : "Proposal rejected."); }
+    });
+  }
+
+  function apply() {
+    if (!selected || !approved || !sameEditorSnapshot) return;
+    return perform("apply", async current => {
+      const saved = await client.applyFlyPatch(projectId, selected.id, selected.review_sha256);
+      if (!current()) return;
+      if (saved.application && (saved.application.proposal_id !== selected.id || saved.application.review_sha256 !== selected.review_sha256)) {
+        throw new Error("The application receipt does not match the reviewed proposal. Local files were kept.");
+      }
+      await onWorkspaceApplied(saved);
+      if (!current()) return;
+      setWorkspace(saved);
+      const appliedRevision = saved.application?.applied_revision ?? saved.revision;
+      rememberProposal({ ...selected, state: "applied", applied_revision: appliedRevision,
+        applied_manifest_sha256: saved.application?.applied_manifest_sha256 ?? saved.sha256 });
+      setNotice("Applied at private Fly revision " + appliedRevision + "." + (saved.revision !== appliedRevision ? " Loaded current revision " + saved.revision + "." : "") + " GitHub source is unchanged.");
+    });
+  }
+
+  function runTests() {
+    if (!workspace || !testEnabled || !sameEditorSnapshot || pending) return;
+    const patch = proposals.find(item => item.state === "applied" && item.applied_revision === workspace.revision && item.applied_manifest_sha256 === workspace.sha256);
+    const fingerprint = [projectId, workspace.revision, workspace.sha256, patch?.id ?? ""].join("|");
+    if (testAttempt.current?.fingerprint !== fingerprint) testAttempt.current = { fingerprint, key: "fly-test-" + crypto.randomUUID() };
+    const attempt = testAttempt.current;
+    return perform("tests", async current => {
+      const response = await client.runFlyRepositoryTests(projectId, workspace.revision, attempt.key, patch?.id);
+      if (!current()) return;
+      setTests(items => [response.execution, ...items.filter(item => item.id !== response.execution.id)]);
+      testAttempt.current = null;
+      setNotice("Repository tests queued for the exact saved workspace.");
+    });
+  }
+
+  function repair(test: FlyRepositoryTest) {
+    if (!status?.automated_repair_enabled || !sameEditorSnapshot || test.state !== "failed" || !workspace ||
+      test.fly_workspace_revision !== workspace.revision || test.fly_manifest_sha256 !== workspace.sha256) return;
+    if (!repairAttempts.current.has(test.id)) repairAttempts.current.set(test.id, "fly-repair-" + crypto.randomUUID());
+    const key = repairAttempts.current.get(test.id)!;
+    return perform("repair", async current => {
+      const proposal = await client.generateFlyRepair(projectId, test.id, key);
+      if (current()) { rememberProposal(proposal); setNotice("Repair proposal ready. It requires a fresh review and separate application."); }
+    });
+  }
+
+  return <section className="rukh-fly-code-panel" aria-label="Fly repository workflow">
+    <header><div><h3>Repository changes &amp; tests</h3><p>Review a proposed change, apply it privately, then test the saved snapshot.</p></div>
+      <button type="button" disabled={Boolean(busy)} onClick={() => perform("refresh", async current => { await refresh(); if (current()) setNotice("Status refreshed. Local files were kept."); })}>Refresh status</button>
+    </header>
+    {error && <p role="alert">{error}</p>}
+    {notice && <p role="status">{notice}</p>}
+    {!projectId ? <p>Choose a project with a connected repository to use this workflow.</p> : <>
+      {!status?.generation_enabled && <p>Repository changes are unavailable in this environment.</p>}
+      {localChanges && <p role="status">Your local changes are kept. Sync them before generating, applying, or testing a proposal.</p>}
+      {workspace?.revision && !localChanges && !sameEditorSnapshot && <p role="status">The saved workspace differs from the editor. Load the saved workspace or sync your intended files first.</p>}
+      {localChanges && <label><input type="checkbox" aria-label="Replace local files with saved workspace" checked={replaceLocal} disabled={Boolean(busy)}
+        onChange={event => setReplaceLocal(event.target.checked)} /> Replace local editor files when I choose Load saved workspace.</label>}
+      <div className="rukh-fly-code-actions">
+        <button type="button" disabled={!mutable} onClick={() => perform("sync", async current => {
+          if (!workspace) return;
+          const saved = await syncWorkspace(workspace);
+          if (current()) { setWorkspace(saved); setReviewed(false); setNotice("Saved the exact workspace snapshot."); }
+        })}>Sync workspace</button>
+        <button type="button" disabled={Boolean(busy) || !workspace?.revision || (localChanges && !replaceLocal)} onClick={() => perform("load", async current => {
+          const saved = await client.flyWorkspace(projectId);
+          if (current()) {
+            await onWorkspaceLoaded(saved);
+            if (current()) { setWorkspace(saved); setReplaceLocal(false); setNotice("Loaded the saved workspace."); }
+          }
+        })}>Load saved workspace</button>
+      </div>
+      {workspace?.revision ? <details className="rukh-fly-code-digests"><summary>Saved revision {workspace.revision} · {workspace.files.length} files</summary>
+        <p>{workspace.repository} · {workspace.branch}</p><p>GitHub commit <code>{workspace.commit_sha}</code></p><p>Workspace SHA-256 <code>{workspace.sha256}</code></p>
+      </details> : <p>Import repository files and sync a workspace snapshot to begin.</p>}
+      <label className="rukh-fly-code-instruction">Describe repository changes
+        <textarea aria-label="Describe repository changes" dir="auto" rows={3} maxLength={12000} value={instruction} disabled={Boolean(busy)} onChange={event => setInstruction(event.target.value)} />
+      </label>
+      <button type="button" disabled={!mutable || !sameEditorSnapshot || instruction.trim().length < 5} onClick={generate}>Generate proposal</button>
+      {proposals.length > 0 && <ul className="rukh-fly-code-proposals" aria-label="Repository proposals">{proposals.map(item => <li key={item.id}>
+        <span dir="auto">{item.summary || "Proposal"} · {item.state}{item.repair_attempt ? ` · Repair ${item.repair_attempt}` : ""}</span>
+        <button type="button" disabled={Boolean(busy)} onClick={() => perform("proposal", async current => {
+          const detail = await client.flyPatchProposal(projectId, item.id);
+          if (current()) rememberProposal(detail);
+        })}>Review proposal</button>
+      </li>)}</ul>}
+      {selected && <section className="rukh-fly-code-review" aria-label="Exact patch review">
+        <h4 dir="auto">{selected.summary}</h4>
+        <p>Review SHA-256 <code>{selected.review_sha256}</code></p>
+        <p>Base workspace <code>{selected.base_manifest_sha256}</code> · revision {selected.base_revision}</p>
+        {selected.state === "applied" && <p>Applied revision {selected.applied_revision} · <code>{selected.applied_manifest_sha256}</code></p>}
+        {selected.changes?.map(change => <article key={change.path}>
+          <h5>{change.operation} · {change.path}</h5><p dir="auto">{change.rationale}</p>
+          <pre aria-label={`Exact diff for ${change.path}`}>{change.diff}</pre>
+        </article>)}
+        {selected.state === "unreviewed" && !matching && <p role="alert">This proposal is stale. Refresh status and generate a proposal for the current workspace.</p>}
+        {selected.state === "unreviewed" && !selected.changes?.length && <p>The exact patch is unavailable. It cannot be approved.</p>}
+        <label><input type="checkbox" aria-label="I reviewed every file diff" checked={reviewed} disabled={!reviewable || Boolean(busy) || !sameEditorSnapshot}
+          onChange={event => setReviewed(event.target.checked)} /> I reviewed every file diff and this exact digest.</label>
+        <div className="rukh-fly-code-actions">
+          <button type="button" disabled={!reviewable || !reviewed || approved || Boolean(busy) || !sameEditorSnapshot} onClick={() => review("approve")}>Approve exact diff</button>
+          <button type="button" disabled={!reviewable || approved || Boolean(busy) || !sameEditorSnapshot} onClick={() => review("reject")}>Reject proposal</button>
+          <button type="button" disabled={!approved || Boolean(busy) || !sameEditorSnapshot} onClick={apply}>Apply to Fly workspace</button>
+        </div>
+        <p>Apply updates this private Fly workspace. It does not push changes to GitHub.</p>
+      </section>}
+      <section className="rukh-fly-code-tests" aria-label="Repository tests">
+        <h4>Python unittest</h4>
+        <p>Runs the saved Python test files with the standard library. Project dependencies are not installed.</p>
+        <p>Results are unverified reports from the repository's test process.</p>
+        {!testEnabled && <p>Repository tests are unavailable in this environment.</p>}
+        <button type="button" disabled={!testEnabled || !sameEditorSnapshot || Boolean(busy) || pending} onClick={runTests}>Run repository tests</button>
+        {tests.map(item => <article key={item.id} className="rukh-fly-code-test-result">
+          <header><strong>{flyTestState(item)}</strong><span>{item.result.repository_test?.profile ?? "python_unittest"}</span></header>
+          <p>Tested revision {item.fly_workspace_revision} · <code>{item.fly_manifest_sha256}</code></p>
+          {item.result.repository_test && <p>Reported counts: {item.result.repository_test.tests_run} tests · {item.result.repository_test.failures} failures · {item.result.repository_test.errors} errors · {item.result.repository_test.skipped} skipped</p>}
+          {item.result.exit_code !== undefined && <p>Exit status: {item.result.exit_code}</p>}
+          {item.error_code && <p role="status">{item.error_code}</p>}
+          {activeTest(item) && <button type="button" disabled={Boolean(busy)} onClick={() => perform("cancel", async current => {
+            const cancelled = await client.cancelFlyRepositoryTest(projectId, item.id);
+            if (current()) setTests(items => items.map(value => value.id === item.id ? cancelled : value));
+          })}>Cancel tests</button>}
+          {item.state === "failed" && <button type="button" disabled={!status?.automated_repair_enabled || Boolean(busy) || !sameEditorSnapshot ||
+            item.fly_workspace_revision !== workspace?.revision || item.fly_manifest_sha256 !== workspace.sha256}
+            onClick={() => repair(item)}>Generate repair proposal</button>}
+          {(item.result.stdout || item.result.stderr) && <details><summary>Test diagnostics · untrusted output</summary><pre>{[item.result.stdout, item.result.stderr].filter(Boolean).join("\n")}</pre></details>}
+          {(item.result.stdout_sha256 || item.result.stderr_sha256) && <details className="rukh-fly-code-digests"><summary>Diagnostic hashes</summary>
+            <p>stdout <code>{item.result.stdout_sha256}</code></p><p>stderr <code>{item.result.stderr_sha256}</code></p>
+          </details>}
+        </article>)}
+      </section>
+    </>}
+  </section>;
+}

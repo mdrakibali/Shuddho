@@ -22,12 +22,22 @@ from urllib.parse import urlsplit
 
 POLICY_VERSION = "sandbox-control-v1"
 PYTHON_EXECUTOR_CONTRACT = "bwrap-python311-v1"
-REPOSITORY_EXECUTOR_CONTRACT = "bwrap-python311-node22-v1"
+REPOSITORY_EXECUTOR_CONTRACT = "bwrap-python311-unittest-v2"
 MAX_PYTHON_SOURCE_BYTES = 262144
 MAX_REPOSITORY_SOURCE_BYTES = 2097152
 POLL_SECONDS = 1.0
 CONTROL_SECONDS = 1.0
 WORKER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+# Bubblewrap needs a bounded setup fork before the payload exists. The immutable
+# launcher lowers the hard limit inside the namespace before loading user code.
+ISOLATED_PYTHON_LAUNCHER = """import resource
+import runpy
+import sys
+resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 
 
 class WorkerError(RuntimeError):
@@ -134,10 +144,15 @@ def build_bwrap_command(
     bwrap_path: str = "/usr/bin/bwrap",
     python_executable: str = sys.executable,
     include_node: bool = False,
+    repository_path: Path | None = None,
+    launcher_path: Path | None = None,
 ) -> list[str]:
+    if include_node:
+        # Node's runtime and result policy require independent qualification.
+        raise WorkerError("sandbox_policy_invalid")
     validate_claim_policy({
         "policy": policy,
-        "kind": "repository_test" if include_node else "python",
+        "kind": "repository_test" if repository_path is not None else "python",
     })
     source = source_path.resolve()
     scratch = scratch_path.resolve()
@@ -194,7 +209,7 @@ def build_bwrap_command(
         "/tmp",
         "--setenv",
         "PATH",
-        "/usr/local/bin:/usr/bin" if include_node else "/usr/bin",
+        "/usr/bin",
         "--setenv",
         "TMPDIR",
         "/tmp",
@@ -208,26 +223,145 @@ def build_bwrap_command(
         "LANG",
         "C.UTF-8",
     ]
-    if include_node:
+    if repository_path is not None:
+        repository = repository_path.resolve()
+        if not repository.is_dir():
+            raise WorkerError("sandbox_source_integrity_failed")
         command.extend([
             "--dir",
-            "/usr/local",
+            "/repo",
             "--ro-bind",
-            "/usr/local",
-            "/usr/local",
+            str(repository),
+            "/repo",
         ])
+    if launcher_path is not None:
+        launcher = launcher_path.resolve()
+        if not launcher.is_file():
+            raise WorkerError("sandbox_source_missing")
+        command.extend(["--ro-bind", str(launcher), "/work/launcher.py"])
     command.extend([
         "--",
         "/usr/bin/python3.11",
         "-I",
         "-S",
         "-B",
-        "/work/main.py",
     ])
+    if launcher_path is not None:
+        command.append("/work/launcher.py")
+    command.append("/work/main.py")
+    if repository_path is not None:
+        command.extend(["/repo", "/tmp/shuddho-repository-result.json"])
     return command
 
 
-def resource_limiter(policy: dict, *, allow_child_processes: bool = False):
+def decode_repository_snapshot(source: str) -> dict:
+    """Validate inert input bytes before mounting a private immutable snapshot."""
+    try:
+        payload = json.loads(source)
+        if (not isinstance(payload, dict) or set(payload) != {"version", "files", "runners", "wall_seconds"}
+                or type(payload["version"]) is not int or payload["version"] != 2
+                or type(payload["wall_seconds"]) is not int or not 1 <= payload["wall_seconds"] <= 120
+                or not isinstance(payload["files"], list) or not 1 <= len(payload["files"]) <= 12
+                or not isinstance(payload["runners"], list) or len(payload["runners"]) != 1):
+            raise ValueError("invalid snapshot")
+        seen, total = set(), 0
+        for item in payload["files"]:
+            if not isinstance(item, dict) or set(item) != {"path", "content_b64", "sha256", "byte_size"}:
+                raise ValueError("invalid file")
+            path = item["path"]
+            if (not isinstance(path, str) or not 1 <= len(path) <= 512 or path.startswith("/")
+                    or "\\" in path or any(ord(char) < 32 for char in path)
+                    or any(part in {"", ".", ".."} for part in path.split("/")) or path in seen):
+                raise ValueError("unsafe path")
+            seen.add(path)
+            raw = base64.b64decode(item["content_b64"], validate=True)
+            if (type(item["byte_size"]) is not int or not 1 <= len(raw) <= 262144
+                    or len(raw) != item["byte_size"] or b"\x00" in raw
+                    or hashlib.sha256(raw).hexdigest() != item["sha256"]):
+                raise ValueError("invalid content")
+            raw.decode("utf-8")
+            total += len(raw)
+            if total > 524288:
+                raise ValueError("snapshot too large")
+        runner = payload["runners"][0]
+        if (not isinstance(runner, dict) or set(runner) != {"kind", "files"}
+                or runner["kind"] != "python_unittest" or not isinstance(runner["files"], list)
+                or not 1 <= len(runner["files"]) <= 12
+                or any(not isinstance(path, str) or path not in seen or not path.endswith(".py") for path in runner["files"])
+                or len(set(runner["files"])) != len(runner["files"])):
+            raise ValueError("unqualified runner")
+        return payload
+    except (ValueError, TypeError, KeyError, UnicodeError):
+        raise WorkerError("sandbox_source_integrity_failed") from None
+
+
+def repository_harness(runners: list[dict]) -> str:
+    # A dedicated receipt separates a bounded report from ordinary diagnostics.
+    # Project Python shares this interpreter and can forge that report. Neither
+    # its count nor outcome authenticates test execution; the API and UI must
+    # retain the explicit unverified boundary even after process exit zero.
+    return "TEST_FILES = " + repr(runners[0]["files"]) + "\n" + r'''
+import hashlib
+import importlib.util
+import json
+import pathlib
+import sys
+import unittest
+
+root = pathlib.Path(sys.argv[1])
+receipt_path = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(root))
+receipt = {"version": 1, "profile": "python_unittest", "tests_run": 0,
+           "failures": 0, "errors": 0, "skipped": 0, "outcome": "failed"}
+try:
+    loader = unittest.TestLoader()
+    suite = unittest.TestSuite()
+    for relative in TEST_FILES:
+        module_name = "_fly_test_" + hashlib.sha256(relative.encode("utf-8")).hexdigest()[:16]
+        spec = importlib.util.spec_from_file_location(module_name, root.joinpath(*relative.split("/")))
+        if spec is None or spec.loader is None:
+            raise RuntimeError("Unable to load a selected test file")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        suite.addTests(loader.loadTestsFromModule(module))
+    result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2).run(suite)
+    receipt.update(tests_run=result.testsRun, failures=len(result.failures) + len(result.unexpectedSuccesses),
+                   errors=len(result.errors), skipped=len(result.skipped))
+    if result.testsRun > len(result.skipped) and result.wasSuccessful():
+        receipt["outcome"] = "passed"
+    elif result.testsRun == 0:
+        print("No unittest cases were discovered.", file=sys.stderr)
+except BaseException as error:
+    receipt["errors"] += 1
+    print("Unittest discovery/execution failed: " + type(error).__name__, file=sys.stderr)
+with receipt_path.open("x", encoding="utf-8") as handle:
+    json.dump(receipt, handle, sort_keys=True, separators=(",", ":"))
+raise SystemExit(0 if receipt["outcome"] == "passed" else 1)
+'''
+
+
+def validate_repository_result(raw: bytes, return_code: int) -> dict:
+    try:
+        result = json.loads(raw.decode("utf-8"))
+        if (not isinstance(result, dict)
+                or set(result) != {"version", "profile", "tests_run", "failures", "errors", "skipped", "outcome"}
+                or type(result["version"]) is not int or result["version"] != 1
+                or result["profile"] != "python_unittest"
+                or result["outcome"] not in {"passed", "failed"}
+                or any(type(result[key]) is not int or not 0 <= result[key] <= 100000
+                       for key in ("tests_run", "failures", "errors", "skipped"))):
+            raise ValueError("invalid receipt")
+        passed = result["outcome"] == "passed"
+        if (passed != (return_code == 0) or (passed and (
+                result["tests_run"] <= result["skipped"] or result["failures"] or result["errors"]))):
+            raise ValueError("invalid completion")
+        return result
+    except (ValueError, TypeError, KeyError, UnicodeError):
+        raise WorkerError("sandbox_repository_result_invalid") from None
+
+
+def resource_limiter(policy: dict, *, allow_child_processes: bool = False, namespace_setup: bool = False):
     limits = policy["resource_limits"]
     cpu_seconds = int(limits["cpu_seconds"])
     memory_bytes = int(limits["memory_mb"]) * 1024 * 1024
@@ -240,7 +374,7 @@ def resource_limiter(policy: dict, *, allow_child_processes: bool = False):
         resource.setrlimit(resource.RLIMIT_FSIZE, (file_bytes, file_bytes))
         resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
         if hasattr(resource, "RLIMIT_NPROC"):
-            process_limit = 8 if allow_child_processes else 1
+            process_limit = 8 if allow_child_processes or namespace_setup else 1
             resource.setrlimit(resource.RLIMIT_NPROC, (process_limit, process_limit))
         if hasattr(resource, "RLIMIT_CORE"):
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -372,6 +506,8 @@ def execute_claim(client: ApiClient, worker_id: str, claim: dict, bwrap_path: st
         or not isinstance(expected_bytes, int)
         or runtime != "python311"
         or kind not in {"python", "repository_test"}
+        or (kind == "repository_test" and (
+            type(claim.get("attempt")) is not int or claim["attempt"] < 1))
         or purpose not in {"data_analysis", "code_task", "interactive_artifact"}
     ):
         raise WorkerError("sandbox_claim_invalid")
@@ -392,18 +528,38 @@ def execute_claim(client: ApiClient, worker_id: str, claim: dict, bwrap_path: st
         tempfile.TemporaryDirectory(prefix="shuddho-sandbox-scratch-") as scratch_folder,
     ):
         source_path = Path(folder) / "main.py"
+        launcher_path = Path(folder) / "launcher.py"
+        launcher_path.write_text(ISOLATED_PYTHON_LAUNCHER, encoding="utf-8")
+        launcher_path.chmod(0o400)
         scratch_path = Path(scratch_folder)
-        source_path.write_bytes(source_bytes)
+        is_repository = kind == "repository_test"
+        repository_path = None
+        if is_repository:
+            snapshot = decode_repository_snapshot(source)
+            repository_path = Path(folder) / "repository"
+            repository_path.mkdir(mode=0o700)
+            try:
+                for item in snapshot["files"]:
+                    target = repository_path.joinpath(*item["path"].split("/"))
+                    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    with target.open("xb") as handle:
+                        handle.write(base64.b64decode(item["content_b64"], validate=True))
+                    target.chmod(0o400)
+            except (OSError, ValueError):
+                raise WorkerError("sandbox_source_integrity_failed") from None
+            source_path.write_text(repository_harness(snapshot["runners"]), encoding="utf-8")
+        else:
+            source_path.write_bytes(source_bytes)
         source_path.chmod(0o400)
-        include_node = kind == "repository_test"
-        executor_contract = REPOSITORY_EXECUTOR_CONTRACT if include_node else PYTHON_EXECUTOR_CONTRACT
+        executor_contract = REPOSITORY_EXECUTOR_CONTRACT if is_repository else PYTHON_EXECUTOR_CONTRACT
         command = build_bwrap_command(
             source_path,
             scratch_path,
             policy,
             bwrap_path=bwrap_path,
             python_executable=sys.executable,
-            include_node=include_node,
+            launcher_path=launcher_path,
+            **({"repository_path": repository_path} if is_repository else {}),
         )
         with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
             started = time.monotonic()
@@ -414,7 +570,7 @@ def execute_claim(client: ApiClient, worker_id: str, claim: dict, bwrap_path: st
                     stdout=stdout_file,
                     stderr=stderr_file,
                     env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-                    preexec_fn=resource_limiter(policy, allow_child_processes=include_node),
+                    preexec_fn=resource_limiter(policy, namespace_setup=True),
                     start_new_session=True,
                     close_fds=True,
                 )
@@ -429,6 +585,9 @@ def execute_claim(client: ApiClient, worker_id: str, claim: dict, bwrap_path: st
                     try:
                         code = (
                             "sandbox_timeout" if time.monotonic() - started >= wall_seconds
+                            else "sandbox_output_limit"
+                            if is_repository and any(os.fstat(handle.fileno()).st_size >= output_limit
+                                for handle in (stdout_file, stderr_file))
                             else "sandbox_resource_limit"
                             if directory_size(scratch_path, disk_limit) > disk_limit
                             else None
@@ -463,7 +622,8 @@ def execute_claim(client: ApiClient, worker_id: str, claim: dict, bwrap_path: st
                         try:
                             control = client.post(
                                 f"/api/v1/internal/sandbox-worker/executions/{execution_id}/control",
-                                {"worker_id": worker_id},
+                                {"worker_id": worker_id,
+                                 **({"attempt": claim["attempt"]} if is_repository else {})},
                             )
                         except WorkerError as error:
                             # A failed heartbeat cannot renew the worker's lease.
@@ -515,6 +675,15 @@ def execute_claim(client: ApiClient, worker_id: str, claim: dict, bwrap_path: st
 
                 stdout = stdout_raw.decode("utf-8", errors="replace")
                 stderr = stderr_raw.decode("utf-8", errors="replace")
+                repository_test = None
+                if is_repository:
+                    if len(stdout_raw) >= output_limit or len(stderr_raw) >= output_limit:
+                        raise WorkerError("sandbox_output_limit")
+                    try:
+                        raw_result = read_artifact_file(scratch_path / "shuddho-repository-result.json", 4096)
+                    except WorkerError:
+                        raise WorkerError("sandbox_repository_result_invalid") from None
+                    repository_test = validate_repository_result(raw_result, return_code)
                 artifact = None
                 if return_code == 0 and purpose == "interactive_artifact":
                     artifact_limit = int(policy["artifacts"]["interactive_html"]["max_bytes"])
@@ -542,6 +711,9 @@ def execute_claim(client: ApiClient, worker_id: str, claim: dict, bwrap_path: st
                     "environment_sanitized": True,
                     "artifact": artifact,
                 }
+                if repository_test is not None:
+                    completion["repository_test"] = repository_test
+                    completion["attempt"] = claim["attempt"]
             finally:
                 # Every exit, including an unexpected transport/filesystem
                 # exception, must reap the process before removing its files.
@@ -582,7 +754,8 @@ def main() -> int:
         try:
             value = client.post(
                 "/api/v1/internal/sandbox-worker/claim",
-                {"worker_id": worker_id, "limit": 1, "supported_kinds": ["python", "repository_test"]},
+                {"worker_id": worker_id, "limit": 1, "supported_kinds": ["python", "repository_test"],
+                 "repository_executor_contract": REPOSITORY_EXECUTOR_CONTRACT},
             )
             execution = (value.get("executions") or [None])[0]
             if execution:
@@ -594,6 +767,8 @@ def main() -> int:
                             f"/api/v1/internal/sandbox-worker/executions/{execution['id']}/fail",
                             {
                                 "worker_id": worker_id,
+                                **({"attempt": execution["attempt"]}
+                                   if execution.get("kind") == "repository_test" else {}),
                                 "error_code": error.code
                                 if error.code
                                 in {
@@ -603,6 +778,7 @@ def main() -> int:
                                     "sandbox_runner_unavailable",
                                     "sandbox_policy_invalid",
                                     "sandbox_source_integrity_failed",
+                                    "sandbox_repository_result_invalid",
                                     "sandbox_artifact_missing",
                                     "sandbox_artifact_invalid",
                                     "sandbox_artifact_unsafe",

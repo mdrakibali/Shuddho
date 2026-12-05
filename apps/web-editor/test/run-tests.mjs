@@ -15,6 +15,7 @@ const tests = [
   "test/rukh-responsive-ui.test.tsx",
   "test/rukh-responsive-css.test.mjs",
   "src/coworker/client.test.ts",
+  "src/coworker/FlyCodePanel.test.tsx",
   "src/coworker/CoworkerGate.test.tsx",
   "src/coworker/CoworkerWorkspace.test.tsx",
   "src/coworker/refreshOrder.test.ts",
