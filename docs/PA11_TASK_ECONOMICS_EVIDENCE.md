@@ -71,13 +71,21 @@ cp docs/task-economics-samples.template.json /secure/release/task-economics-samp
 Compile:
 
 ```bash
-uv run python scripts/task_economics_evidence.py \
+uv run --locked --extra coworker python -m scripts.task_economics_evidence \
   --rollout /secure/release/cohort-rollout.json \
   --provider-policy-plan /secure/release/provider-policy-plan.json \
   --pricing-plan /secure/release/task-economics-pricing.json \
   --samples /secure/release/task-economics-samples.json \
   --output /secure/release/task-economics-evidence.json
 ```
+
+Use a trusted, existing output directory. The compiler publishes one complete
+private file (mode `0600`) without replacing any existing path. An input path,
+previous report, or symlink/hardlink alias is refused, and no success report is
+printed if publication fails. Give each rerun a new output filename and retain
+the original inputs and reports. If a directory-sync failure occurs after the
+complete file was published, preserve and reconcile that file before retrying
+with a different name.
 
 The compiler fails closed when:
 

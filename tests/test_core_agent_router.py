@@ -61,6 +61,27 @@ def test_report_route_uses_public_capability_not_legacy_task_skill():
     assert route.consequential is False
 
 
+@pytest.mark.parametrize("goal", [
+    "সংযুক্ত তথ্যের ভিত্তিতে প্রকল্পের একটি বিস্তারিত প্রতিবেদন তৈরি করুন।",
+    "প্রকল্পের অগ্রগতি নিয়ে একটি রিপোর্ট লিখুন।",
+    "সংযুক্ত নথির একটি সারসংক্ষেপ তৈরি করুন।",
+])
+def test_bangla_report_requests_use_existing_private_report_tool(goal):
+    route = qualify_agent_goal(goal, settings())
+    assert route.execution == "agent_run"
+    assert route.capability == "report"
+    assert route.tools == ["report.create"]
+    assert route.consequential is False
+
+
+@pytest.mark.parametrize("question", ["প্রতিবেদন কী?", "রিপোর্ট কেন লেখা হয়?", "সারসংক্ষেপ কী?"])
+def test_bangla_report_questions_remain_tool_free(question):
+    route = qualify_agent_goal(question, settings())
+    assert route.execution == "direct_answer"
+    assert route.tools == []
+    assert route.consequential is False
+
+
 def test_current_sources_do_not_force_web_research_for_meeting_pack():
     route = qualify_agent_goal(
         "Prepare an investor meeting pack from my current sources.",

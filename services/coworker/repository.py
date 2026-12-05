@@ -12,7 +12,8 @@ from .auth import Principal
 from .config import Settings
 from .errors import CoworkerError
 from .models import (
-    Account, AgentOutbox, AgentRun, AgentStep, Artifact, AuditEvent, DailyUsage, Document,
+    Account, AgentOutbox, AgentRun, AgentStep, Artifact, AuditEvent, Conversation,
+    ConversationMessage, DailyUsage, Document, Project, ProjectResource,
     DocumentVersion, ModelAttempt, Outbox, ReviewedSkillPublication,
     ReviewedSkillRegistryEvent, ReviewedSkillSelection, Step, Task, TaskEvent,
     ToolInvocation, ToolReceipt, WorkerClaim, WorkerInstance, Workspace, utcnow,
@@ -1205,17 +1206,52 @@ class Repository:
             self._audit(db, owner, owner, "preferences_updated")
         return preferences
 
-    def create_upload(self, owner: str, request: UploadRequest) -> dict:
+    def create_upload(self, owner: str, request: UploadRequest, idempotency_key: str | None = None) -> dict:
+        try:
+            return self._create_upload_once(owner, request, idempotency_key)
+        except IntegrityError:
+            # SQLite ignores the PostgreSQL owner-row lock. If a concurrent
+            # request won this exact deterministic identity, the failed
+            # transaction has rolled back; re-read and compare the full binding
+            # once. Unrelated integrity failures and unkeyed calls still fail.
+            if not idempotency_key:
+                raise
+            document_id = str(uuid5(NAMESPACE_URL, f"shuddho:upload:{owner}:{idempotency_key}"))
+            with self.sessions() as db:
+                if db.get(Document, document_id) is None:
+                    raise
+            return self._create_upload_once(owner, request, idempotency_key)
+
+    def _create_upload_once(self, owner: str, request: UploadRequest, idempotency_key: str | None) -> dict:
         with self.sessions.begin() as db:
             account = self._account(db, owner)
             if request.filename.rsplit(".", 1)[1].lower() in {"csv", "xlsx", "pptx"} and not self.settings.artifact_services_enabled:
                 raise CoworkerError("service_unavailable", "Spreadsheet and presentation uploads are not available yet.", 409)
+            # Reuse the existing owner lock and immutable document/version rows.
+            # A lost initialization or content response must not allocate another
+            # copy or charge storage again. Unkeyed callers retain their behavior.
+            document_id = str(uuid5(NAMESPACE_URL, f"shuddho:upload:{owner}:{idempotency_key}")) if idempotency_key else str(uuid4())
+            if idempotency_key:
+                document = db.get(Document, document_id)
+                if document is not None:
+                    versions = list(db.scalars(select(DocumentVersion).where(DocumentVersion.document_id == document_id)))
+                    version = versions[0] if len(versions) == 1 else None
+                    if (
+                        document.owner_id != owner or document.deleted
+                        or document.filename != request.filename
+                        or version is None or version.owner_id != owner
+                        or version.sha256 != request.sha256 or version.byte_size != request.byte_size
+                        or version.state not in {"awaiting_upload", "uploaded"}
+                        or aware(version.expires_at) <= utcnow()
+                    ):
+                        raise CoworkerError("idempotency_conflict", "This upload request belongs to a different or unavailable document. Start a new copy after reviewing it.", 409)
+                    return self._document_dto(document, version)
             count = db.scalar(select(func.count()).select_from(Document).where(Document.owner_id == owner, Document.deleted.is_(False)))
             if count >= 100:
                 raise CoworkerError("document_limit", "Your workspace has 100 source files. Remove an unused upload before adding another.", 429)
             if request.byte_size > self.settings.max_upload_bytes or account.storage_bytes + request.byte_size > self.settings.max_account_bytes:
                 raise CoworkerError("storage_limit", "Your workspace has reached its file storage limit.", 429)
-            document_id, version_id = str(uuid4()), str(uuid4())
+            version_id = str(uuid4())
             document = Document(id=document_id, owner_id=owner, workspace_id=self._workspace(db, owner), filename=request.filename)
             db.add(document)
             db.flush()
@@ -1691,11 +1727,72 @@ class Repository:
     def artifact(self, owner, artifact_id):
         with self.sessions.begin() as db:
             item = db.scalar(select(Artifact).where(Artifact.id == artifact_id, Artifact.owner_id == owner))
-            if item is None:
+            if item is None or item.expires_at is not None and aware(item.expires_at) <= utcnow():
                 raise not_found()
             self._audit(db, owner, artifact_id, "artifact_downloaded")
             return {"filename": item.filename, "content_type": item.content_type, "object_key": item.object_key,
                     "byte_size": item.byte_size, "sha256": item.sha256, "artifact_class": item.artifact_class}
+
+    def artifact_metadata(self, owner: str, artifact_id: str) -> dict:
+        """Resolve a Writing link without a recent-list limit or caller provenance.
+
+        The run's idempotency identity selects the original message; the live
+        message/run and project/conversation links must still agree. No inferred
+        'most recent conversation' or URL-supplied origin is used.
+        """
+        with self.sessions() as db:
+            item = db.scalar(select(Artifact).where(
+                Artifact.id == artifact_id, Artifact.owner_id == owner,
+                Artifact.artifact_class == "task_output", Artifact.task_id.is_not(None),
+            ))
+            if item is None or item.expires_at is not None and aware(item.expires_at) <= utcnow():
+                raise not_found()
+            task = db.scalar(select(Task).where(Task.id == item.task_id, Task.owner_id == owner))
+            if task is None:
+                raise not_found()
+            origin = {"conversation_id": None, "project_id": None}
+            if task.agent_run_id:
+                run = db.scalar(select(AgentRun).where(AgentRun.id == task.agent_run_id, AgentRun.owner_id == owner))
+                if run is None:
+                    raise not_found()
+                if run.idempotency_key.startswith("conversation:"):
+                    if not self.settings.conversations_enabled:
+                        raise CoworkerError("conversations_unavailable", "Conversation continuity is not enabled in this workspace.", 409)
+                    message_id = run.idempotency_key[len("conversation:"):]
+                    message = db.scalar(select(ConversationMessage).join(
+                        Conversation, Conversation.id == ConversationMessage.conversation_id,
+                    ).where(
+                        ConversationMessage.id == message_id, ConversationMessage.owner_id == owner,
+                        Conversation.owner_id == owner, Conversation.deleted.is_(False),
+                    ))
+                    if message is None or not any(
+                        isinstance(link, dict) and link.get("resource_type") == "agent_run"
+                        and link.get("resource_id") == run.id for link in (message.resource_links or [])
+                    ):
+                        raise CoworkerError("artifact_origin_changed", "The artifact's originating conversation is no longer available. Open a different source.", 409)
+                    origin["conversation_id"] = message.conversation_id
+                    project_context = run.project_context if isinstance(run.project_context, dict) else {}
+                    project_id = project_context.get("project_id")
+                    if project_id is not None:
+                        if not self.settings.projects_enabled:
+                            raise CoworkerError("projects_unavailable", "Project continuity is not enabled in this workspace.", 409)
+                        if not isinstance(project_id, str):
+                            raise not_found()
+                        linked = db.scalar(select(Project.id).join(
+                            ProjectResource, ProjectResource.project_id == Project.id,
+                        ).where(
+                            Project.id == project_id, Project.owner_id == owner, Project.deleted.is_(False),
+                            ProjectResource.owner_id == owner, ProjectResource.resource_type == "conversation",
+                            ProjectResource.resource_id == message.conversation_id,
+                        ))
+                        if linked is None:
+                            raise CoworkerError("artifact_origin_changed", "The artifact's originating project link changed. Review the project before continuing.", 409)
+                        origin["project_id"] = project_id
+            return {
+                "artifact": {"id": item.id, "filename": item.filename, "content_type": item.content_type,
+                             "byte_size": item.byte_size, "sha256": item.sha256, "created_at": iso(item.created_at)},
+                "task_id": task.id, "origin": origin,
+            }
 
     def _task_source_documents(self, db, task, *, lock=False):
         """Revalidate the exact admitted source versions at worker use/finalization."""

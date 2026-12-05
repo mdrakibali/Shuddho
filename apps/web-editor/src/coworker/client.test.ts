@@ -119,6 +119,57 @@ test("source uploads accept all six advertised formats without accepting unknown
   }
 });
 
+test("Writing upload carries one persisted identity with the exact bytes on every retry", async () => {
+  const original = globalThis.fetch;
+  const seen: Array<{ url: string; options?: RequestInit }> = [];
+  const id = "00000000-0000-4000-8000-000000000001";
+  const file = new File(["বাংলা exact copy\n"], "edited.txt", { type: "text/plain" });
+  globalThis.fetch = (async (url, options) => {
+    seen.push({ url: String(url), options });
+    return new Response(JSON.stringify({ id, version_id: id }), { headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "writing-owner-token");
+    await client.upload(file, "persisted-upload-request");
+    await client.upload(file, "persisted-upload-request");
+    assert.equal(seen.length, 4);
+    for (const index of [0, 2]) {
+      assert.equal(new Headers(seen[index].options?.headers).get("Idempotency-Key"), "persisted-upload-request");
+      assert.deepEqual(JSON.parse(String(seen[index].options?.body)), {
+        filename: file.name, byte_size: file.size, sha256: createHash("sha256").update(await file.text()).digest("hex"),
+      });
+      assert.equal(seen[index + 1].options?.body, file);
+    }
+    await assert.rejects(client.upload(file, "bad key"), /request key/i);
+    assert.equal(seen.length, 4);
+  } finally { globalThis.fetch = original; }
+});
+
+test("Writing metadata reads use direct owned endpoints and preserve precise project conflicts", async () => {
+  const original = globalThis.fetch;
+  const seen: Array<{ url: string; options?: RequestInit }> = [];
+  const id = "00000000-0000-4000-8000-000000000001";
+  globalThis.fetch = (async (url, options) => {
+    seen.push({ url: String(url), options });
+    return new Response(JSON.stringify(options?.method === "POST"
+      ? { error: { code: "project_revision_conflict", message: "Project changed." } }
+      : { id }), { status: options?.method === "POST" ? 409 : 200, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "metadata-owner-token");
+    await client.artifact(id); await client.document(id); await client.conversation(id);
+    assert.deepEqual(seen.map(item => item.url), ["artifacts", "documents", "conversations"].map(kind => `/backend/api/v1/${kind}/${id}`));
+    for (const request of seen) {
+      assert.equal(new Headers(request.options?.headers).get("Authorization"), "Bearer metadata-owner-token");
+      assert.equal(request.options?.redirect, "error");
+      assert.equal(request.options?.credentials, "omit");
+    }
+    assert.throws(() => client.artifact("../foreign-artifact"));
+    await assert.rejects(client.linkProjectResource(id, "conversation", id, 7), error =>
+      error instanceof WorkspaceError && error.status === 409 && error.code === "project_revision_conflict");
+  } finally { globalThis.fetch = original; }
+});
+
 test("empty TXT code snapshots upload exact zero bytes and retain the owner token", async () => {
   const original = globalThis.fetch;
   const seen: Array<{ url: string; options?: RequestInit }> = [];
