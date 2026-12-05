@@ -12,7 +12,12 @@ profile shuddho-sandbox-worker flags=(attach_disconnected,mediate_deleted) {
   network inet6 stream,
   network inet6 dgram,
   network unix,
-  deny network raw,
+  # bwrap initializes loopback in its new network namespace via NETLINK_ROUTE.
+  # The immutable inner launcher denies socket/socketpair and io_uring before
+  # candidate code, so this setup allowance is unavailable to the candidate.
+  network netlink raw,
+  deny network inet raw,
+  deny network inet6 raw,
   deny network packet,
   # These rules permit only capabilities already granted by the kernel.
   # Docker still drops ALL host capabilities; bwrap uses a child user namespace.

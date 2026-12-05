@@ -1932,6 +1932,62 @@ def test_postgres_sandbox_terminalization_does_not_deadlock_worker(sandbox_lifec
         assert execution.result == {}
 
 
+@pytest.mark.parametrize("reclaimed", [False, True], ids=["undispatched", "reclaimed"])
+def test_postgres_sandbox_expiry_after_claim_selection_is_persisted(sandbox_lifecycle, monkeypatch, reclaimed):
+    """Expiry between selecting and locking a candidate closes both durable rows."""
+    from sqlalchemy.orm import Session
+    import services.coworker.sandbox as sandbox_module
+    from services.coworker.time import aware
+
+    case = sandbox_lifecycle
+    service = case["service"]
+    if reclaimed:
+        _lifecycle_claim(case)
+    start = utcnow()
+    deadline = start + timedelta(seconds=2)
+    current = [start]
+    with service.repository.sessions.begin() as db:
+        db.get(SandboxSession, case["session_id"]).expires_at = deadline
+        if reclaimed:
+            db.get(SandboxExecution, case["execution_id"]).lease_until = start - timedelta(seconds=1)
+    monkeypatch.setattr(sandbox_module, "utcnow", lambda: current[0])
+    original = Session.scalars
+    selected = []
+
+    def expire_after_selection(db, statement, *args, **kwargs):
+        result = original(db, statement, *args, **kwargs)
+        if (getattr(statement, "_for_update_arg", None) is not None
+                and getattr(statement, "_limit_clause", None) is not None
+                and SandboxExecution in {item.get("entity") for item in statement.column_descriptions}):
+            selected.append(True)
+            current[0] = deadline
+        return result
+
+    monkeypatch.setattr(Session, "scalars", expire_after_selection)
+    claims = _lifecycle_worker(case, "claim")
+    assert selected == [True]
+    assert not any(row["id"] == case["execution_id"] for row in claims)
+    # Inspect persistence directly: get/list would expire the session again
+    # and conceal a claim path that only scrubbed the child execution.
+    with service.repository.sessions() as db:
+        session = db.get(SandboxSession, case["session_id"])
+        execution = db.get(SandboxExecution, case["execution_id"])
+        assert {"session_state": session.state, "cancel_requested": session.cancel_requested,
+                "execution_state": execution.state, "error_code": execution.error_code} == {
+            "session_state": "expired", "cancel_requested": True,
+            "execution_state": "failed", "error_code": "session_expired",
+        }
+        # The worker stop path retains the conservative cleanup obligation,
+        # including a prior attempt whose process destruction is unconfirmed.
+        assert session.cleanup_state == "required"
+        assert execution.attempts == int(reclaimed)
+        assert execution.request_spec == {"source_scrubbed": True}
+        assert execution.claimed_by is None and execution.lease_until is None
+        assert aware(execution.finished_at) >= deadline
+        assert aware(session.updated_at) >= deadline
+        assert execution.result == {}
+
+
 @pytest.mark.parametrize("action,blocked,deadline", [
     (action, blocked, deadline)
     for action in ("control", "complete")

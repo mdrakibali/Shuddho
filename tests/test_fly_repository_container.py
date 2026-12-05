@@ -132,9 +132,9 @@ def test_fly_repository_isolated_worker_container():
                 self.assertNotIn('SHUDDHO_TEST_CANARY_SECRET', os.environ)
                 self.assertNotIn('controlled-canary-value', repr(dict(os.environ)))
             def test_private_empty_network(self):
-                with socket.socket() as client:
-                    client.settimeout(0.2)
-                    with self.assertRaises(OSError):
+                with self.assertRaises(OSError):
+                    with socket.socket() as client:
+                        client.settimeout(0.2)
                         client.connect(('127.0.0.1', PORT))
             def test_only_scratch_is_writable(self):
                 target = Path('/tmp/owned-scratch.txt')
@@ -162,10 +162,23 @@ def test_fly_repository_isolated_worker_container():
                     self.assertEqual(ctypes.get_errno(), errno.EPERM)
                 calls = {'x86_64': [101, 155, 161, 165, 166, 308, 310, 311],
                          'aarch64': [39, 40, 41, 51, 117, 268, 270, 271]}[os.uname().machine]
-                for number in calls + [428, 429, 430, 431, 432, 433, 435, 438, 442]:
+                for number in calls + [425, 426, 427, 428, 429, 430, 431, 432, 433, 435, 438, 442]:
                     ctypes.set_errno(0)
                     self.assertEqual(libc.syscall(ctypes.c_long(number), 0, 0, 0, 0, 0, 0), -1)
                     self.assertEqual(ctypes.get_errno(), errno.EPERM)
+                for family, kind, protocol in ((socket.AF_INET, socket.SOCK_STREAM, 0),
+                        (socket.AF_INET6, socket.SOCK_STREAM, 0),
+                        (socket.AF_UNIX, socket.SOCK_STREAM, 0),
+                        (socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_CLOEXEC, socket.NETLINK_ROUTE)):
+                    with self.assertRaises(PermissionError) as denied:
+                        with socket.socket(family, kind, protocol):
+                            pass
+                    self.assertEqual(denied.exception.errno, errno.EPERM)
+                with self.assertRaises(PermissionError) as denied:
+                    left, right = socket.socketpair()
+                    left.close()
+                    right.close()
+                self.assertEqual(denied.exception.errno, errno.EPERM)
         """
         import textwrap
         # The first line has no incidental indentation; normalize subsequent lines.
@@ -188,7 +201,7 @@ def test_fly_repository_isolated_worker_container():
         direct = run('legacy-python', "from __future__ import annotations\nimport resource\nassert resource.getrlimit(resource.RLIMIT_NPROC) == (1, 1)\nprint('legacy Python retained')\n", kind='python')
         assert direct['exit_code'] == 0 and direct['executor_contract'] == 'bwrap-python311-v1'
         assert 'repository_test' not in direct
-        child = "import ctypes,errno; lib=ctypes.CDLL(None,use_errno=True); assert lib.prctl(39,0,0,0,0)==1; assert lib.unshare(0)==-1 and ctypes.get_errno()==errno.EPERM; print('filter retained after exec')"
+        child = "import ctypes,errno; lib=ctypes.CDLL(None,use_errno=True); assert lib.prctl(39,0,0,0,0)==1; assert lib.unshare(0)==-1 and ctypes.get_errno()==errno.EPERM; assert lib.socket(2,1,0)==-1 and ctypes.get_errno()==errno.EPERM; print('filter retained after exec')"
         reexecuted = run('filter-after-exec', 'import os,sys\nos.execv(sys.executable, [sys.executable, "-I", "-S", "-c", ' + repr(child) + '])\n', kind='python')
         assert reexecuted['exit_code'] == 0 and reexecuted['stdout'].strip() == 'filter retained after exec'
         launcher = sandbox_worker.ISOLATED_PYTHON_LAUNCHER

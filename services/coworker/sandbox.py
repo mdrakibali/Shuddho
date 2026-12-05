@@ -616,6 +616,14 @@ class SandboxRepository:
                 session = db.get(SandboxSession, execution.session_id)
                 if session is None:
                     continue
+                # Expiry may pass after candidate selection but before this
+                # fresh per-execution clock. Persist the parent transition
+                # before consuming an attempt, preserving cleanup obligations.
+                if (session.state not in TERMINAL_SANDBOX_STATES
+                        and not session.cancel_requested
+                        and aware(session.expires_at) <= now):
+                    self._worker_stop_reason(execution, session, now)
+                    continue
                 # The query selected all rows before this loop. An earlier
                 # sibling may have failed source integrity and closed the
                 # shared session *during this same transaction*. Never let a

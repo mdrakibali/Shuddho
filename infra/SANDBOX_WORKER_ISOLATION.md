@@ -19,6 +19,12 @@ change daemon configuration, alter global sysctls, or remove Docker's protected
 system paths. The container retains `--cap-drop ALL`, `no-new-privileges`, no
 network, 64 PIDs, 768 MiB memory, and one CPU. The existing outer seccomp setup
 exception is limited by the AppArmor mount policy and the mandatory inner filter.
+Bubblewrap's trusted loopback setup may open a raw `NETLINK_ROUTE` socket in its
+new network namespace. The profile permits that socket class while continuing
+to deny INET/INET6 raw sockets and packet sockets. Before candidate code starts,
+the inner filter denies all `socket` and `socketpair` calls, including UNIX and
+NETLINK, as required by `network: none`. It also denies the three `io_uring`
+entry points because that interface can create sockets independently.
 
 The profile allows bubblewrap's fixed staging tmpfs, approved Python/runtime and
 private snapshot binds, read-only remounts, and two root pivots. Its capability
@@ -46,8 +52,9 @@ The immutable Python launcher first lowers hard `RLIMIT_NPROC` to one, sets
 `no_new_privs`, and installs a seccomp BPF filter before loading project code. It
 supports native 64-bit little-endian x86-64 and AArch64. A foreign architecture,
 the x32 syscall bit, or a negative syscall number terminates the process. The
-filter denies namespace creation/join, process/thread creation, old and new
-mount APIs, root changes, ptrace, cross-process memory access, and PID-fd stealing.
+filter denies socket creation, `io_uring`, namespace creation/join, process/thread
+creation, old and new mount APIs, root changes, ptrace, cross-process memory
+access, and PID-fd stealing. UNIX sockets are not part of this Python profile.
 An additional allow-all filter or a subsequent `execve` cannot remove these
 restrictions. Unsupported ABI or failed filter setup exits **125**, reserved for
 `sandbox_runner_unavailable`; the supervisor must not publish a functional test
@@ -87,6 +94,7 @@ unverified even when these controlled isolation fixtures pass.
 - [Docker per-container AppArmor loading and selection](https://docs.docker.com/engine/security/apparmor/).
 - [Docker's upstream default profile](https://github.com/moby/profiles/blob/main/apparmor/template.go), whose proc/sys and peer restrictions are preserved here.
 - [Bubblewrap 0.8 source](https://github.com/containers/bubblewrap/blob/v0.8.0/bubblewrap.c) and [bind/remount implementation](https://github.com/containers/bubblewrap/blob/v0.8.0/bind-mount.c).
+- [Bubblewrap loopback setup](https://github.com/containers/bubblewrap/blob/v0.8.0/network.c), including its raw `NETLINK_ROUTE` socket, and [Linux io_uring socket implementation](https://github.com/torvalds/linux/blob/master/io_uring/net.c).
 - [Debian bookworm bubblewrap manual](https://manpages.debian.org/bookworm/bubblewrap/bwrap.1.en.html), including nonrecursive `--remount-ro` and `--disable-userns` behavior.
 - [Upstream masked-procfs limitation](https://github.com/containers/bubblewrap/issues/738).
 - [Linux seccomp filter contract](https://www.kernel.org/doc/html/latest/userspace-api/seccomp_filter.html) and [native syscall tables](https://github.com/torvalds/linux/blob/master/arch/x86/entry/syscalls/syscall_64.tbl).

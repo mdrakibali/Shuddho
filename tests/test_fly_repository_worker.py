@@ -534,7 +534,8 @@ allow = (Instruction * 1)(Instruction(0x06, 0, 0, 0x7fff0000))
 assert libc.prctl(22, 2, ctypes.byref(Program(1, allow)), 0, 0) == 0
 native = os.uname().machine
 calls = {"x86_64": {"unshare": 272, "setns": 308}, "aarch64": {"unshare": 97, "setns": 268}}[native]
-calls.update(clone3=435, open_tree=428, fsopen=430, pidfd_getfd=438, mount_setattr=442)
+calls.update(io_uring_setup=425, io_uring_enter=426, io_uring_register=427,
+             clone3=435, open_tree=428, fsopen=430, pidfd_getfd=438, mount_setattr=442)
 observed = {}
 for name, number in calls.items():
     ctypes.set_errno(0)
@@ -546,7 +547,27 @@ for name, number in calls.items():
 print(json.dumps(observed, sort_keys=True))
 ''')
     assert result.returncode == 0, result.stderr
-    assert set(json.loads(result.stdout)) == {"unshare", "setns", "clone3", "open_tree", "fsopen", "pidfd_getfd", "mount_setattr"}
+    assert set(json.loads(result.stdout)) == {"unshare", "setns", "clone3", "open_tree", "fsopen", "pidfd_getfd", "mount_setattr",
+        "io_uring_setup", "io_uring_enter", "io_uring_register"}
+
+
+@pytest.mark.parametrize("operation", [
+    "socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+    "socket.socket(socket.AF_INET6, socket.SOCK_STREAM)",
+    "socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+    "socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_CLOEXEC, socket.NETLINK_ROUTE)",
+    "socket.socketpair()",
+])
+def test_inner_launcher_denies_candidate_sockets_even_when_setup_needs_netlink(tmp_path, operation):
+    result = _run_inner_launcher(tmp_path, "import errno, socket\n"
+        "try:\n"
+        f" opened = {operation}\n"
+        "except OSError as error:\n"
+        " assert error.errno == errno.EPERM, error\n"
+        "else:\n"
+        " for handle in opened if isinstance(opened, tuple) else [opened]: handle.close()\n"
+        " raise AssertionError('Candidate socket authority survived setup')\n")
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("failure", ["unsupported_architecture", "no_new_privileges", "seccomp"])

@@ -46,7 +46,7 @@ Worker/container process code is a separate slice. Repository unittest reports r
 | Level | Status | Evidence |
 | --- | --- | --- |
 | Implemented | Complete for this scope | Existing lifecycle locks, clocks and erasure fence repaired |
-| Repository-verified | Passed locally | 68 mandatory PostgreSQL cases and 279 focused cases; zero skips, failures or errors; all seven required-module report gates passed |
+| Repository verification | Focused local checks passed; final-head CI pending | 70 mandatory PostgreSQL cases after the final correction; earlier 279-case and final 140-case focused scopes have zero skips and passed their module gates |
 | Staging-verified | No | Not operated |
 | Production-qualified | No | Not operated |
 | Activated | No | No flag or capability change |
@@ -61,3 +61,11 @@ Final local evidence:
 An earlier full run reported 67 passed and one unrelated approval timestamp formatting failure: the same instant appeared as `+00:00` and `+06:00`. The isolated test also failed against unchanged baseline source (`/tmp/rukh-sandbox-baseline-timezone.xml`). The disposable server inherited Asia/Dhaka; the UTC rerun passed all 68. No approval-formatting source or test was changed.
 
 These local runs overlap and are not one combined qualification total. Exact published-head hosted CI and maintainer review remain publication gates. No local database test proves container isolation, hosted restart recovery or operated staging qualification.
+
+## Final selection-boundary correction and prerequisite integration
+
+Review of overlapping existing PR #1044 reproduced one remaining persistence case: an expired session selected earlier in a claim batch released no source, but the early guard left its parent `prepared` or `running`. Two mandatory PostgreSQL scenarios (undispatched and reclaimed) failed before the correction. The existing stop helper now persists `expired`, `cancel_requested=true` and `session_expired` before consuming an attempt, preserving conservative cleanup and already terminal/cancelled state. No lock-order or authority relaxation was added.
+
+Source fix `79a82577679a5be69312a154f5581adf0793bddf` passed the full **70-case PostgreSQL 18.6 UTC module** and **140 focused control-plane/Fly-worker cases**, each with zero skips; all relevant module gates passed. Independent bounded review found no blocker. Reports: `/tmp/rukh-claim-selection-expiry-postgres.xml`, `/tmp/rukh-claim-selection-expiry-focused.xml`, with the original two-case RED at `/tmp/rukh-claim-selection-expiry-red.xml`. The new regression reads persisted rows directly, without a get/list call that could conceal missing expiry finalization.
+
+Final local integration `f82310cafa4096f9c37c5b9b74771adf8a061acc` preserves current #1040 source at published `5190fc10e8da1832fb4acdaa08125e7d0cd1c1a9`. That prerequisite's actual [container job](https://github.com/rumman52/Shuddho/actions/runs/47565461338/job/145816135206) passed one outer test and eight controlled inner isolation cases with zero skips; artifact `15951403817` was downloaded and inspected. It is independent image-boundary evidence, not a lifecycle staging/recovery claim. Current-head full CI and maintainer approval for this follow-up remain required.
