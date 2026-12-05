@@ -308,8 +308,12 @@ def _extract_pdf_text(payload: bytes, label: str) -> str:
 def _artifact_catalog(client: httpx.Client, headers: dict[str, str], label: str) -> list:
     value = obj(checked(client.get("/api/v1/artifacts", headers=headers), 200, label), label)
     artifacts = value.get("artifacts")
-    if not isinstance(artifacts, list):
-        raise Day2Failure(f"{label} did not return an artifact list.")
+    if not isinstance(artifacts, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("id"), str)
+        or not item["id"] or item["id"] != item["id"].strip()
+        for item in artifacts
+    ):
+        raise Day2Failure(f"{label} did not return a valid artifact list.")
     return artifacts
 
 
@@ -342,6 +346,7 @@ def _verify_artifact_access(
     label: str,
     trusted_storage_host: str | None,
     required_pdf_anchor: str | None = None,
+    signed_url_expiry_wait_seconds: int | None = None,
 ) -> dict:
     content_route = f"/api/v1/artifacts/{artifact_id}/content"
     download_route = f"/api/v1/artifacts/{artifact_id}/download"
@@ -372,6 +377,14 @@ def _verify_artifact_access(
         or hashlib.sha256(signed_response.content).hexdigest() != expected_sha
     ):
         raise Day2Failure(f"{label} presigned artifact retrieval failed digest verification.")
+    if signed_url_expiry_wait_seconds is not None:
+        time.sleep(max(61, signed_url_expiry_wait_seconds))
+        expired = httpx.get(url, timeout=20, follow_redirects=False)
+        if expired.status_code not in {400, 401, 403, 404}:
+            raise Day2Failure(
+                f"{label} signed artifact URL remained usable after the expiry wait "
+                f"(HTTP {expired.status_code})."
+            )
     return {
         "artifact_sha256": expected_sha,
         "artifact_bytes": expected_bytes,
@@ -385,13 +398,13 @@ def _verify_artifact_access(
 def _document_catalog_ids(client: httpx.Client, headers: dict[str, str], label: str) -> set[str]:
     value = obj(checked(client.get("/api/v1/documents", headers=headers), 200, label), label)
     documents = value.get("documents")
-    if not isinstance(documents, list):
-        raise Day2Failure(f"{label} did not return a document list.")
-    return {
-        str(item.get("id"))
+    if not isinstance(documents, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("id"), str)
+        or not item["id"] or item["id"] != item["id"].strip()
         for item in documents
-        if isinstance(item, dict) and item.get("id") is not None
-    }
+    ):
+        raise Day2Failure(f"{label} did not return a valid document list.")
+    return {item["id"] for item in documents}
 
 
 def load_private_pdf(path: Path) -> bytes:
