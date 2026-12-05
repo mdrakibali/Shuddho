@@ -6,6 +6,22 @@ Initial RED reproduced 15 failures with 7 existing helpers passing. Two addition
 
 This is source measurement work only. No provider inference, live qualification, heldout access, telemetry capture, deployment, migration, provisioning, pilot admission or capability activation occurred. Legacy artifacts cannot recover attempts omitted by the old recorder; keep them unchanged and collect any needed new measurements under a separate approved run identity. Day 8/9 operated evidence and human custody/review remain operator prerequisites. SOURCE_ONLY / NO-GO.
 
+Integration refresh: the branch incorporates main `ae31abda84f08293773bb78d9dea4cfad8122def` by a normal merge after published runtime head `f21b627e1c4535f7bd42b3cada153edfa71125f6`. Only the progress log required manual conflict resolution; both histories were retained. The runtime implementation and helper-test blobs are unchanged. The merged tree passed 24 helpers and 910 bounded offline consumer/release tests with zero skips, plus the mandatory JUnit and canonical release-contract gates and diff checks. Refreshed exact-head GitHub CI and independent review are still required; the previous run remains historical evidence.
+
+## 6 December 2026 — WP03 Task F final-main synchronization (Asia/Dhaka)
+
+PR #1027 branch `fix/wp03-golden-schema-boundary` now includes current main `6eed8b6206e48e69e6acb2df120baa18dea9e9c2` after former head `d497ddfeb68ca3503baf86f792cff54741aac551`. The merge preserved the Days 3–6 source Alembic-head check and the newer Day 7 stored-schedule-revision changes. No conflict or new runtime behavior was introduced. The local merged tree passed 953 Days 3–6, migration-alignment, scheduled-profile and two-day-gate tests with zero skips; all four required-module JUnit gates passed. Exact new-head GitHub CI and independent maintainer approval remain required; see the PR for the immutable commit and checks.
+
+A fresh Package 02 read-only inventory still shows staging PostgreSQL 17.11 at `0070`, zero users and workers, and an empty private bucket. The API remains on its 14 November source. Hosted golden-workflow evidence remains `BLOCKED_OPERATOR`; this branch synchronization does not integrate the PR into main or establish deployment, migration, provider execution or a freeze.
+
+## 5 December 2026 — WP03 Task F golden workflow schema verification (Asia/Dhaka)
+
+Base `8a03eeab5ec5e47a41fd0232de26813d52d30d22`, branch `fix/wp03-golden-schema-boundary`. The Days 3–6 verifier previously accepted a frozen database revision whenever the supplied receipts agreed, even if they all named staging's `0070` or a revision absent from source. It now reuses the checked-in Alembic graph to require the unique head of the reviewed source checkout. An unavailable or ambiguous graph and a stale or unknown revision stop the verifier before it writes a result.
+
+RED reproduced six failures, including a CLI invocation that wrote a consistent result for 0070. GREEN passed 599 receipt and migration alignment tests with zero skips. The operator runbook now requires validating from the frozen source checkout. GitHub CI and independent review are recorded in the PR.
+
+Read-only staging inventory confirmed PostgreSQL 17.11, Alembic 0070, a private bucket and zero Auth users or persistent workers. Hosted Day 3/6 execution remains `BLOCKED_OPERATOR` pending the approved aligned deployment, two synthetic owners, protected credentials and the authorized worker. The local result is a receipt consistency check.
+
 ## 5 December 2026 — WP03 Task D private owner receipts (Asia/Dhaka)
 
 Base `8a03eeab5ec5e47a41fd0232de26813d52d30d22`, branch `fix/wp03-private-owner-receipts`. The staging API exercise could pass without comparing the private document download to the upload or checking the artifact catalog, authenticated bytes and signed bytes against the task's persisted metadata. It now requires both workspace identities, exact document bytes and owner-scoped catalogs. In artifact mode it reuses the Day 2 verification helpers for the approved Supabase storage host, size, SHA-256 and foreign download denial, and verifies expiry of the same signed URL.
@@ -29,6 +45,14 @@ Base `dffb627d1e34a78162d6d2ef993a55a0dbc87a10`, branch `fix/wp03-day7-occurrenc
 Local RED reproduced 23 failures. The combined scheduled-profile, two-day gate, automation history, release-freeze and restored-API suite passed 614 tests with zero skips. The lightweight CI environment passed both receipt modules (354 tests, zero skips), including the guard that rejects a revision or schedule mismatch before the pause request. See the PR for the published head and hosted checks.
 
 Hosted Task E remains `BLOCKED_OPERATOR` pending a schema-aligned candidate and persistent worker, protected staging credentials, two authorized synthetic owners, and owner approval to capture two consecutive natural Temporal firings and the following paused opportunity. Match the recorded schedule identity to the authenticated Temporal audit histories for each natural firing.
+
+## 5 December 2026 — WP03 Task B full restored private object readback (Asia/Dhaka)
+
+Base `6eed8b6206e48e69e6acb2df120baa18dea9e9c2`, branch `fix/wp03-live-restored-object-inventory`. The final backup/restore verifier revalidated the local archive but reread only the synthetic PDF from isolated storage. A missing, extra or same-size corrupted target object outside that probe could leave the gate passing. The verifier now checks the approved target's complete key and byte-size inventory, rehashes every restored object, and checks for inventory changes during the readback. The object restore command shares these checks and still verifies S3 metadata. The final report continues to use hashes and counts.
+
+Local RED reproduced seven failures. The locked Day 2 suites passed 838 tests with zero skips, and the lightweight lane passed 46 with zero skips. Both disposable loopback PostgreSQL 17.11 and 18.7 rehearsals passed all 21 mandatory migration tests through `0073` per major. The local native archive round-trip requires `pg_dump`, which is absent from the workspace tool bundle. See the PR for the published head and hosted checks.
+
+Read-only staging inventory confirmed PostgreSQL 17.11, Alembic `0070`, a private bucket with zero objects, and zero application accounts, Auth users or workers. Hosted Task B remains `BLOCKED_OPERATOR` pending a dated Founder/C decision and separately approved isolated database, bucket and API, with the protected staging credentials for the reviewed candidate.
 
 ## 5 December 2026 — WP03 Day 2 operator command verification (Asia/Dhaka)
 

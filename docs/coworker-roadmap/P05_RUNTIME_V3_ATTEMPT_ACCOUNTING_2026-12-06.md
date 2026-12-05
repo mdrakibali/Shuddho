@@ -3,6 +3,8 @@
 - Objective and user-visible behavior: qualification reports retain failed and interrupted provider attempts. A successful retry cannot hide an earlier failure or turn unknown usage into a complete cost estimate.
 - Dependency tasks and current evidence: the existing Runtime v3 recording transport, offline helper tests, live opt-in suite, and Day 8/9 qualification tools exist on main. This task repairs their measurement boundary without operating the live suite.
 - Base branch/SHA: `main` / `6eed8b6206e48e69e6acb2df120baa18dea9e9c2`.
+- Integration base/SHA: `main` / `ae31abda84f08293773bb78d9dea4cfad8122def`, merged normally after published runtime head `f21b627e1c4535f7bd42b3cada153edfa71125f6`. Only the progress log needed manual conflict resolution; both histories and the original implementation/test blobs were preserved. The original reproduction base above remains unchanged.
+- Integration verification: 24 helpers and 910 bounded offline consumer/release tests passed again on the merged tree with zero skips; mandatory JUnit, canonical release-contract and diff checks passed. Refreshed exact-head CI and independent review remain pending.
 - Work branch/PR: `fix/rukh05-inference-evidence`; review pending.
 - Existing interfaces to reuse: `RecordingTransport.handle_async_request()`, `summarize_model_calls()`, the existing helper test module, and the Runtime v3 qualification runbook.
 - Exact files to create/modify: `scripts/runtime_v3_qualification.py`, `tests/test_runtime_v3_qualification_helpers.py`, `docs/coworker-roadmap/RUNTIME_V3_QUALIFICATION_2026-11-09.md`, this contract, and `docs/coworker-roadmap/PROGRESS.md`.
