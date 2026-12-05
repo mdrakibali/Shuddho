@@ -11,7 +11,9 @@ from urllib.parse import urlparse
 
 import httpx
 
-from scripts.staging_prerequisite_preflight import PreflightFailure, _validate_https_endpoint
+from scripts.staging_prerequisite_preflight import (
+    EXPECTED_S3_ENDPOINT, PreflightFailure, _validate_https_endpoint,
+)
 
 TERMINAL = {"completed", "failed", "cancelled", "needs_input"}
 
@@ -192,32 +194,48 @@ def owned_resource_manifest(path: Path) -> dict[str, str]:
 
 
 def owner_isolation(client: httpx.Client, token_a: str, token_b: str) -> dict:
-    me_a = json_object(expect(client.get("/api/v1/me", headers=auth(token_a)), 200, "account A /me"), "account A /me")
-    me_b = json_object(expect(client.get("/api/v1/me", headers=auth(token_b)), 200, "account B /me"), "account B /me")
-    if not me_a.get("account_id") or not me_b.get("account_id") or me_a["account_id"] == me_b["account_id"]:
-        raise ExerciseFailure("The two staging tokens did not resolve to distinct owned accounts.")
-    if not me_a.get("workspace_id") or me_a["workspace_id"] == me_b.get("workspace_id"):
-        raise ExerciseFailure("The two staging tokens did not resolve to distinct workspaces.")
+    from scripts.staging_day2_execution import Day2Failure, _document_catalog_ids
+
+    owner, foreign = auth(token_a), auth(token_b)
+    me_a = json_object(expect(client.get("/api/v1/me", headers=owner), 200, "account A /me"), "account A /me")
+    me_b = json_object(expect(client.get("/api/v1/me", headers=foreign), 200, "account B /me"), "account B /me")
+    for field, label in (("account_id", "owned accounts"), ("workspace_id", "workspaces")):
+        a, b = me_a.get(field), me_b.get(field)
+        if any(not isinstance(value, str) or not value.strip() for value in (a, b)) or a == b:
+            raise ExerciseFailure(f"The two staging tokens did not resolve to distinct {label}.")
 
     marker = uuid.uuid4().hex
     body = ("shuddho-owner-isolation-" + marker).encode()
+    digest = hashlib.sha256(body).hexdigest()
     upload = json_object(expect(client.post(
         "/api/v1/documents",
-        headers=auth(token_a),
-        json={"filename": "staging-owner-probe.txt", "byte_size": len(body), "sha256": hashlib.sha256(body).hexdigest()},
+        headers=owner,
+        json={"filename": "staging-owner-probe.txt", "byte_size": len(body), "sha256": digest},
     ), 201, "create owned upload"), "create owned upload")
     document_id = str(upload.get("id") or "")
     if not document_id:
         raise ExerciseFailure("Upload creation did not return a document id.")
-    content_path = f"/api/v1/documents/{document_id}/content"
-
-    expect(client.put(content_path, headers=auth(token_b), content=body), 404, "cross-account upload write")
-    expect(client.put(content_path, headers=auth(token_a), content=body), 200, "owned upload write")
-    docs_b = json_object(expect(client.get("/api/v1/documents", headers=auth(token_b)), 200, "account B documents"), "account B documents")
-    if any(str(item.get("id")) == document_id for item in docs_b.get("documents", [])):
-        raise ExerciseFailure("Account B could enumerate account A's document.")
-    expect(client.delete(f"/api/v1/documents/{document_id}", headers=auth(token_b)), 404, "cross-account document delete")
-    expect(client.delete(f"/api/v1/documents/{document_id}", headers=auth(token_a)), 202, "owned document cleanup")
+    document_path = f"/api/v1/documents/{document_id}"
+    content_path = document_path + "/content"
+    try:
+        expect(client.put(content_path, headers=foreign, content=body), 404, "cross-account upload write")
+        expect(client.put(content_path, headers=owner, content=body), 200, "owned upload write")
+        expect(client.get(content_path, headers=foreign), 404, "cross-account document read")
+        owned = expect(client.get(content_path, headers=owner), 200, "owned document read")
+        if owned.content != body:
+            raise ExerciseFailure("Account A's private document did not match the uploaded bytes.")
+        if document_id not in _document_catalog_ids(client, owner, "account A documents"):
+            raise ExerciseFailure("The account A document catalog omitted its own document.")
+        if document_id in _document_catalog_ids(client, foreign, "account B documents"):
+            raise ExerciseFailure("Account B could enumerate account A's document.")
+        expect(client.delete(document_path, headers=foreign), 404, "cross-account document delete")
+    except (Day2Failure, ExerciseFailure, httpx.HTTPError) as error:
+        try:
+            expect(client.delete(document_path, headers=owner), 202, "owned document cleanup")
+        except (ExerciseFailure, httpx.HTTPError):
+            raise ExerciseFailure(f"{error} Owned document cleanup also failed.") from None
+        raise ExerciseFailure(str(error)) from None
+    expect(client.delete(document_path, headers=owner), 202, "owned document cleanup")
 
     idempotency_key = "staging-isolation-" + marker
     task = json_object(expect(client.post(
@@ -240,7 +258,12 @@ def owner_isolation(client: httpx.Client, token_a: str, token_b: str) -> dict:
     expect(client.post(task_path + "/cancel", headers=auth(token_b)), 404, "cross-account task cancel")
     expect(client.post(task_path + "/cancel", headers=auth(token_a)), 200, "owned task cleanup")
 
-    return passed("two distinct managed identities passed workspace, document, task, event, cancel and cleanup owner-isolation checks")
+    return passed(
+        "two distinct managed identities passed workspace, exact document-byte, task, "
+        "event, cancel and cleanup owner-isolation checks",
+        document_sha256=digest,
+        document_bytes=len(body),
+    )
 
 
 
@@ -703,6 +726,10 @@ def artifact_authorization(
     timeout_seconds: int,
     signed_url_expiry_wait_seconds: int = 65,
 ) -> dict:
+    from scripts.staging_day2_execution import (
+        Day2Failure, _artifact_catalog, _artifact_entry, _verify_artifact_access,
+    )
+
     marker = uuid.uuid4().hex
     task = json_object(expect(client.post(
         "/api/v1/tasks",
@@ -731,8 +758,8 @@ def artifact_authorization(
 
     if result.get("state") not in {"completed", "needs_input"}:
         raise ExerciseFailure(f"Artifact validation task ended in state {result.get('state')!r}.")
-    artifacts = result.get("artifacts") or []
-    if not artifacts:
+    artifacts = result.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts or not isinstance(artifacts[0], dict):
         raise ExerciseFailure("Artifact validation task produced no downloadable artifact.")
     artifact_id = str(artifacts[0].get("id") or "")
     if not artifact_id:
@@ -759,52 +786,31 @@ def artifact_authorization(
             label + " content",
         )
 
-    route = f"/api/v1/artifacts/{artifact_id}/download"
-    content_route = f"/api/v1/artifacts/{artifact_id}/content"
-    expect(client.get(route, headers=auth(token_b)), 404, "cross-account artifact download")
-    expect(client.get(content_route, headers=auth(token_b)), 404, "cross-account artifact content")
-
-    download = json_object(
-        expect(
-            client.get(route, headers=auth(token_a)),
-            200,
-            "owned artifact download",
-        ),
-        "owned artifact download",
-    )
-    signed_url = download.get("url")
-    if not isinstance(signed_url, str) or not signed_url:
-        if download.get("content_path"):
-            raise ExerciseFailure(
-                "Controlled staging artifact validation requires a private S3 signed URL; "
-                "the API returned a local/authenticated content path instead."
-            )
-        raise ExerciseFailure(
-            "Controlled staging artifact validation returned no private signed URL."
+    owner, foreign = auth(token_a), auth(token_b)
+    try:
+        metadata = _artifact_entry(artifacts, artifact_id, "owned task artifact")
+        catalog = _artifact_catalog(client, owner, "account A artifacts")
+        listed = _artifact_entry(catalog, artifact_id, "owned task artifact")
+        if any(listed[key] != metadata[key] for key in ("filename", "byte_size", "sha256")):
+            raise ExerciseFailure("The owned artifact catalog and task metadata disagree.")
+        if any(row["id"] == artifact_id for row in _artifact_catalog(client, foreign, "account B artifacts")):
+            raise ExerciseFailure("Account B could enumerate account A's artifact.")
+        proof = _verify_artifact_access(
+            client, owner, foreign, artifact_id, metadata,
+            label="owner A probe",
+            trusted_storage_host=urlparse(EXPECTED_S3_ENDPOINT).hostname,
+            signed_url_expiry_wait_seconds=signed_url_expiry_wait_seconds,
         )
-
-    response = httpx.get(signed_url, timeout=20, follow_redirects=False)
-    if response.status_code != 200 or not response.content:
-        raise ExerciseFailure(
-            f"Signed artifact URL returned HTTP {response.status_code} or empty content."
-        )
-
-    wait_seconds = max(61, int(signed_url_expiry_wait_seconds))
-    time.sleep(wait_seconds)
-    expired = httpx.get(signed_url, timeout=20, follow_redirects=False)
-    if expired.status_code not in {400, 401, 403, 404}:
-        raise ExerciseFailure(
-            "Previously valid signed artifact URL remained usable after the controlled "
-            f"expiry wait (HTTP {expired.status_code})."
-        )
+    except Day2Failure as error:
+        raise ExerciseFailure(str(error)) from None
 
     return passed(
         "owner-scoped S3 artifact authorization passed with guessed-ID denial, "
-        "cross-owner download/content denial, non-empty signed download and expired "
-        "signed-URL denial; physical artifact deletion remains the separate retention/"
-        "deletion staging drill",
+        "cross-owner list/download/content denial, verified API and signed download bytes, "
+        "and expired signed-URL denial",
         task_id=task_id,
         artifact_id=artifact_id,
+        **proof,
     )
 
 
