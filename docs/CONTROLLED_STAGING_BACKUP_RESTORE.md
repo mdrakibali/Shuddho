@@ -181,11 +181,10 @@ export SHUDDHO_STAGING_TOKEN_A="<approved-restore-owner-A-JWT>"
 export SHUDDHO_STAGING_TOKEN_B="<approved-restore-owner-B-JWT>"
 ```
 
-The verifier performs the PostgreSQL schema/row and private object byte
-comparison **first**; it then checks the protected approval against the
-actual isolated resource fingerprints and API-origin SHA-256 BEFORE it
-creates the restored-API HTTP client. Without a matching decision it does
-not send owner A/B JWTs. After the pretransmission guard, it issues
+The verifier compares the PostgreSQL schema and row digests, then checks the
+protected approval against the actual isolated resource fingerprints and
+API-origin SHA-256 before it creates the restored-API HTTP client or reads
+the bucket for verification. With a matching decision it issues
 **read-only GETs** through the isolated API:
 staging runtime manifest at the reviewed SHA; both authenticated `/me`
 identities with distinct subjects/workspaces; A's source document contents
@@ -193,6 +192,13 @@ matching the archived byte size and SHA-256; B's document content denied with
 404 and absent from B's document catalog; owner A's cancelled task read
 verified and B's task read denied with 404. Redirects fail closed; no HTTP
 writes, token values, private bytes or public signed URLs are emitted.
+
+Before publishing a pass, the verifier freshly lists the entire approved
+restored bucket, matches every key and size to the verified archive, and
+reads back each object's SHA-256. It checks the inventory again after the
+reads and rejects a changed listing. Keep writers paused on the isolated bucket
+throughout verification. Repeat this verification on an approved target if an
+earlier receipt validated only the synthetic probe object.
 
 `archive_integrity.restored_api_access` contains only statuses, booleans,
 digests and byte counts. Without this proof, neither `backup_restore: passed`
@@ -244,7 +250,7 @@ The gate becomes `passed` only if:
 - restored document metadata matches the pre-backup manifest;
 - the synthetic task still exists in its cancelled state;
 - task event history is present;
-- private restored object bytes match the exact pre-backup SHA-256 and byte size;
+- the complete restored private inventory and each object's SHA-256 and byte size match the archive;
 - two distinct managed synthetic owner tokens are accepted by the **isolated restored** API, owner A retrieves identical document bytes and the cancelled task, and owner B receives document/task denials;
 - the database target differs from the source fingerprint;
 - the object-storage target differs from the source fingerprint;

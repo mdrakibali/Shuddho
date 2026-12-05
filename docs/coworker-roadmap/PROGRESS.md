@@ -36,6 +36,14 @@ Local RED reproduced 23 failures. The combined scheduled-profile, two-day gate, 
 
 Hosted Task E remains `BLOCKED_OPERATOR` pending a schema-aligned candidate and persistent worker, protected staging credentials, two authorized synthetic owners, and owner approval to capture two consecutive natural Temporal firings and the following paused opportunity. Match the recorded schedule identity to the authenticated Temporal audit histories for each natural firing.
 
+## 5 December 2026 — WP03 Task B full restored private object readback (Asia/Dhaka)
+
+Base `6eed8b6206e48e69e6acb2df120baa18dea9e9c2`, branch `fix/wp03-live-restored-object-inventory`. The final backup/restore verifier revalidated the local archive but reread only the synthetic PDF from isolated storage. A missing, extra or same-size corrupted target object outside that probe could leave the gate passing. The verifier now checks the approved target's complete key and byte-size inventory, rehashes every restored object, and checks for inventory changes during the readback. The object restore command shares these checks and still verifies S3 metadata. The final report continues to use hashes and counts.
+
+Local RED reproduced seven failures. The locked Day 2 suites passed 838 tests with zero skips, and the lightweight lane passed 46 with zero skips. Both disposable loopback PostgreSQL 17.11 and 18.7 rehearsals passed all 21 mandatory migration tests through `0073` per major. The local native archive round-trip requires `pg_dump`, which is absent from the workspace tool bundle. See the PR for the published head and hosted checks.
+
+Read-only staging inventory confirmed PostgreSQL 17.11, Alembic `0070`, a private bucket with zero objects, and zero application accounts, Auth users or workers. Hosted Task B remains `BLOCKED_OPERATOR` pending a dated Founder/C decision and separately approved isolated database, bucket and API, with the protected staging credentials for the reviewed candidate.
+
 ## 5 December 2026 — WP03 Day 2 operator command verification (Asia/Dhaka)
 
 Base `27bbc488f67f8762edaaff4f838607720b53d424`; branch `codex/wp03-staging-qualification-20261205`. The controlled restore instructions had unquoted shell placeholders, several Day 2 commands ran scripts by path from the repository root and failed package imports, and the main Day 2 exercise command omitted the required `--expected-source-anchor`. The affected runbooks now use module invocations, load the synthetic owner token through the protected environment after Phase 0, and pass the exact extractable PDF marker. The command, arguments and shell regressions reproduced before the documentation corrections. Both repaired Day 2 examples reach the authorization guard with execution disabled. Thirteen CLI help checks, 16 shell blocks and three Python heredocs passed validation. No runtime code or authority changed.

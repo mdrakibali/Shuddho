@@ -160,11 +160,11 @@ mapping, sort order, unique keys, every local byte count and SHA-256, prevents
 symlink reads, and preflights the final private receipt destination. If one
 archive object fails, no target PUT is attempted.
 
-The target verification runs only after every PUT: full key/size listing
-parity, exact stored-byte SHA-256 readback, S3 MIME metadata and SHA-256
-metadata parity. Failure **does not generate a passed receipt**; treat the
-partially filled target as quarantined and reset via a separately authorized
-process, never blindly rerun over an occupied bucket.
+The target verification runs after every PUT completes. It checks the full
+key/size listing, each stored object's SHA-256, and S3 MIME and SHA-256
+metadata. A final listing must match the initial readback inventory. On
+failure, the tool withholds a passing receipt. Quarantine the target and
+reset it through a separately authorized process before retrying.
 
 The success receipt contains source/target hashed identities, manifest
 checksum, item count, byte total, each private key/digest, timestamp and
