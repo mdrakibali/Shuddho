@@ -441,13 +441,14 @@ def test_direct_python_keeps_work_directory(repository, monkeypatch):
 @pytest.mark.parametrize("kind", ["repository_test", "python"])
 def test_worker_bootstraps_with_same_uid_siblings_then_blocks_project_processes(repository, monkeypatch, kind):
     # These checks run immediately when untrusted source is loaded, including
-    # legacy Python. A fork that unexpectedly succeeds must still be reaped.
+    # legacy Python. Seccomp now rejects fork with EPERM before NPROC's EAGAIN;
+    # hard NPROC=1 is also asserted. An unexpected child must still be reaped.
     source = ("import errno, os, resource\n"
               "assert resource.getrlimit(resource.RLIMIT_NPROC) == (1, 1)\n"
               "try:\n"
               " child = os.fork()\n"
               "except OSError as error:\n"
-              " assert error.errno == errno.EAGAIN\n"
+              " assert error.errno == errno.EPERM\n"
               "else:\n"
               " if child == 0: os._exit(0)\n"
               " os.waitpid(child, 0)\n"
@@ -617,6 +618,126 @@ def test_repository_namespace_mounts_snapshot_readonly_without_node(repository, 
     assert ("--ro-bind", str(files.resolve()), "/repo") in mounts
     assert not any(mount[1] == "/usr/local" for mount in mounts)
     assert "--unshare-net" in command and "--clearenv" in command
+
+
+def test_namespace_root_and_device_mounts_are_readonly_with_no_supervisor_proc(repository, tmp_path):
+    source, scratch, files, launcher = (tmp_path / name for name in ("main.py", "scratch", "repository", "launcher.py"))
+    source.write_text("pass\n")
+    launcher.write_text(worker.ISOLATED_PYTHON_LAUNCHER)
+    scratch.mkdir(); files.mkdir()
+    command = worker.build_bwrap_command(source, scratch, repository["container"].sandbox._repository_policy(),
+        repository_path=files, launcher_path=launcher)
+    options = command[:command.index("--")]
+    assert "--proc" not in options, "A fresh procfs cannot bypass Docker's protected system paths"
+    assert ("--dir", "/proc") in list(zip(options, options[1:]))
+    assert options[-6:] == ["--remount-ro", "/dev/pts", "--remount-ro", "/dev", "--remount-ro", "/"]
+    mounts = [tuple(options[i:i + 3]) for i, part in enumerate(options) if part in {"--bind", "--ro-bind", "--ro-bind-try"}]
+    assert [mount for mount in mounts if mount[0] == "--bind"] == [("--bind", str(scratch.resolve()), "/tmp")]
+    assert not any(mount[1] == "/proc" for mount in mounts)
+
+
+def _run_inner_launcher(tmp_path, source, *, prefix=""):
+    """Real local seccomp process; this does not qualify namespace isolation."""
+    launcher = tmp_path / "launcher.py"
+    candidate = tmp_path / "candidate.py"
+    launcher.write_text(prefix + worker.ISOLATED_PYTHON_LAUNCHER, encoding="utf-8")
+    candidate.write_text(source, encoding="utf-8")
+    return subprocess.run([sys.executable, "-I", "-S", "-B", str(launcher), str(candidate)],
+        capture_output=True, text=True, timeout=5, check=False)
+
+
+def test_inner_launcher_denies_namespace_syscalls_after_an_additional_allow_all_filter(tmp_path):
+    result = _run_inner_launcher(tmp_path, r'''
+import ctypes, errno, json, os
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.prctl(39, 0, 0, 0, 0) == 1, "no-new-privileges was not installed"
+assert libc.prctl(21, 0, 0, 0, 0) == 2, "seccomp filter was not installed"
+class Instruction(ctypes.Structure):
+    _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte), ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint)]
+class Program(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_ushort), ("filter", ctypes.POINTER(Instruction))]
+allow = (Instruction * 1)(Instruction(0x06, 0, 0, 0x7fff0000))
+assert libc.prctl(22, 2, ctypes.byref(Program(1, allow)), 0, 0) == 0
+native = os.uname().machine
+calls = {"x86_64": {"unshare": 272, "setns": 308}, "aarch64": {"unshare": 97, "setns": 268}}[native]
+calls.update(io_uring_setup=425, io_uring_enter=426, io_uring_register=427,
+             clone3=435, open_tree=428, fsopen=430, pidfd_getfd=438, mount_setattr=442)
+observed = {}
+for name, number in calls.items():
+    ctypes.set_errno(0)
+    # Invalid inert operands cannot create a namespace/process/mount even if
+    # the regression returns. The inner filter must deny before validation.
+    value = libc.syscall(ctypes.c_long(number), ctypes.c_long(-1) if name in {"setns", "pidfd_getfd"} else 0, 0, 0, 0, 0, 0)
+    observed[name] = [value, ctypes.get_errno()]
+    assert observed[name] == [-1, errno.EPERM], (name, observed[name])
+print(json.dumps(observed, sort_keys=True))
+''')
+    assert result.returncode == 0, result.stderr
+    assert set(json.loads(result.stdout)) == {"unshare", "setns", "clone3", "open_tree", "fsopen", "pidfd_getfd", "mount_setattr",
+        "io_uring_setup", "io_uring_enter", "io_uring_register"}
+
+
+@pytest.mark.parametrize("operation", [
+    "socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+    "socket.socket(socket.AF_INET6, socket.SOCK_STREAM)",
+    "socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+    "socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_CLOEXEC, socket.NETLINK_ROUTE)",
+    "socket.socketpair()",
+])
+def test_inner_launcher_denies_candidate_sockets_even_when_setup_needs_netlink(tmp_path, operation):
+    result = _run_inner_launcher(tmp_path, "import errno, socket\n"
+        "try:\n"
+        f" opened = {operation}\n"
+        "except OSError as error:\n"
+        " assert error.errno == errno.EPERM, error\n"
+        "else:\n"
+        " for handle in opened if isinstance(opened, tuple) else [opened]: handle.close()\n"
+        " raise AssertionError('Candidate socket authority survived setup')\n")
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("failure", ["unsupported_architecture", "no_new_privileges", "seccomp"])
+def test_inner_launcher_setup_failure_never_loads_candidate(tmp_path, failure):
+    marker = tmp_path / "candidate-was-loaded"
+    if failure == "unsupported_architecture":
+        prefix = "import os\nos.uname = lambda: type('Unsupported', (), {'machine': 'unsupported'})()\n"
+    else:
+        fail_at = 1 if failure == "no_new_privileges" else 2
+        prefix = ("import ctypes\nclass DeniedPrctl:\n"
+                  " calls = 0\n def prctl(self, *args):\n"
+                  "  self.calls += 1\n"
+                  f"  return -1 if self.calls == {fail_at} else 0\n"
+                  "ctypes.CDLL = lambda *args, **kwargs: DeniedPrctl()\n")
+    result = _run_inner_launcher(tmp_path,
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('unsafe')\n", prefix=prefix)
+    assert result.returncode == 125, result.stderr
+    assert not marker.exists()
+
+
+def test_worker_rejects_reserved_launcher_failure_without_completion(repository, monkeypatch):
+    observed = {}
+    def failed_setup(source, scratch, policy, **kwargs):
+        observed.update(source=source, scratch=scratch)
+        return [sys.executable, "-I", "-S", "-c", "raise SystemExit(125)"]
+    monkeypatch.setattr(worker, "build_bwrap_command", failed_setup)
+    payload = _build_repository_test_source([{"path": "test_app.py", "content": PASSING}],
+        repository["runners"], 5)
+    completions = []
+    class Client:
+        def post(self, path, value):
+            if path.endswith("/control"):
+                return {"action": "continue"}
+            completions.append(value)
+            return {}
+    with pytest.raises(worker.WorkerError, match="sandbox_runner_unavailable"):
+        worker.execute_claim(Client(), "qualified-worker", {
+            "id": "launcher-failure", "kind": "repository_test", "runtime": "python311", "attempt": 1,
+            "purpose": "code_task", "source": payload, "source_bytes": len(payload.encode()),
+            "source_sha256": hashlib.sha256(payload.encode()).hexdigest(),
+            "policy": repository["container"].sandbox._repository_policy(),
+        }, "/usr/bin/bwrap")
+    assert completions == []
+    assert not observed["source"].parent.exists() and not observed["scratch"].exists()
 
 
 @pytest.mark.parametrize("source, expected_error, control", [

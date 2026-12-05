@@ -28,13 +28,64 @@ MAX_REPOSITORY_SOURCE_BYTES = 2097152
 POLL_SECONDS = 1.0
 CONTROL_SECONDS = 1.0
 WORKER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+LAUNCHER_SETUP_FAILURE_EXIT = 125
 
-# The immutable launcher lowers both process limits inside the namespace before
-# loading user code. Trusted namespace setup retains the inherited host limit.
-ISOLATED_PYTHON_LAUNCHER = """import resource
+# Trusted bubblewrap setup retains inherited NPROC under the outer container's
+# PID ceiling; NPROC counts unrelated same-UID host processes before unsharing.
+# This immutable, isolated stdlib launcher lowers both process limits and removes
+# namespace/mount authority irreversibly before loading project code. Keep its
+# reserved setup-failure exit fail-closed; it is not a functional test observation.
+ISOLATED_PYTHON_LAUNCHER = """import sys
+
+def confine_candidate():
+    import ctypes
+    import os
+    import resource
+    resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
+    architectures = {
+        "x86_64": (0xc000003e, [41, 53, 56, 57, 58, 101, 155, 161, 165, 166, 272, 308, 310, 311]),
+        "aarch64": (0xc00000b7, [39, 40, 41, 51, 97, 117, 198, 199, 220, 268, 270, 271]),
+    }
+    machine = os.uname().machine
+    if machine not in architectures or ctypes.sizeof(ctypes.c_void_p) != 8 or sys.byteorder != "little":
+        raise RuntimeError("unsupported sandbox ABI")
+    arch, denied = architectures[machine]
+    # Native Linux UAPI: sockets/socketpair, namespace/process creation, mounts,
+    # and cross-process access. io_uring can create sockets without socket(2),
+    # so deny its entry points too. Trusted bwrap's loopback setup runs before
+    # this filter; candidate policy is network:none and NPROC=1.
+    denied += [425, 426, 427, 428, 429, 430, 431, 432, 433, 435, 438, 442]
+    if machine == "x86_64":
+        denied += list(range(512, 548))  # pre-5.4 x32 aliases
+    class Instruction(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte),
+                    ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint)]
+    class Program(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ushort), ("filter", ctypes.POINTER(Instruction))]
+    # Load seccomp_data.arch before nr. Kill foreign ABIs, x32, and negative
+    # syscall numbers; never let an ABI switch reinterpret the deny list.
+    instructions = [(0x20, 0, 0, 4), (0x15, 1, 0, arch), (0x06, 0, 0, 0x80000000),
+                    (0x20, 0, 0, 0), (0x35, 0, 1, 0x40000000), (0x06, 0, 0, 0x80000000)]
+    for number in denied:
+        instructions.extend([(0x15, 0, 1, number), (0x06, 0, 0, 0x00050001)])  # EPERM
+    instructions.append((0x06, 0, 0, 0x7fff0000))  # ALLOW remaining native calls
+    filters = (Instruction * len(instructions))(*(Instruction(*value) for value in instructions))
+    program = Program(len(instructions), filters)
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    zero = ctypes.c_ulong(0)
+    if prctl(ctypes.c_int(38), ctypes.c_ulong(1), zero, zero, zero) != 0:
+        raise RuntimeError("no-new-privileges unavailable")
+    program_address = ctypes.cast(ctypes.byref(program), ctypes.c_void_p).value
+    if prctl(ctypes.c_int(22), ctypes.c_ulong(2), ctypes.c_ulong(program_address), zero, zero) != 0:
+        raise RuntimeError("seccomp unavailable")
+
+try:
+    confine_candidate()
+except BaseException:
+    print("Sandbox launcher confinement unavailable", file=sys.stderr)
+    raise SystemExit(125) from None
+
 import runpy
-import sys
-resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
@@ -173,7 +224,7 @@ def build_bwrap_command(
         "--unshare-uts",
         "--cap-drop",
         "ALL",
-        "--proc",
+        "--dir",
         "/proc",
         "--dev",
         "/dev",
@@ -239,14 +290,12 @@ def build_bwrap_command(
         if not launcher.is_file():
             raise WorkerError("sandbox_source_missing")
         command.extend(["--ro-bind", str(launcher), "/work/launcher.py"])
-    # Bubblewrap creates writable root and device tmpfs mounts by default.
-    # Freeze them after constructing all paths; the separate /tmp bind stays
-    # writable and monitored, while ordinary /dev/null device I/O still works.
+    # A fresh procfs is incompatible with Docker's protected/masked proc paths;
+    # leave /proc empty instead of exposing the supervisor's processes. These
+    # nonrecursive remounts close root/work and device scratch escapes while
+    # preserving only the separately supervised writable /tmp bind.
+    command.extend(["--remount-ro", "/dev/pts", "--remount-ro", "/dev", "--remount-ro", "/"])
     command.extend([
-        "--remount-ro",
-        "/dev",
-        "--remount-ro",
-        "/",
         "--",
         "/usr/bin/python3.11",
         "-I",
@@ -713,6 +762,8 @@ def execute_claim(client: ApiClient, worker_id: str, claim: dict, bwrap_path: st
                     stderr_raw = read_bounded(stderr_file, output_limit)
                 except WorkerError:
                     raise
+                if return_code == LAUNCHER_SETUP_FAILURE_EXIT:
+                    raise WorkerError("sandbox_runner_unavailable")
                 if return_code == -getattr(signal, "SIGXFSZ", 25):
                     raise WorkerError("sandbox_output_limit")
                 if return_code in {
