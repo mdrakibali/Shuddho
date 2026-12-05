@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from uuid import uuid4
 
@@ -19,7 +20,7 @@ from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
 from test_coworker import account, ISSUER
-from test_sandbox_control_plane import enable_sandbox, completion_observation
+from test_sandbox_control_plane import enable_sandbox, completion_observation, create_session
 from services.coworker.errors import CoworkerError
 from services.coworker.config import Settings
 from services.coworker.container import Container
@@ -30,7 +31,7 @@ from services.coworker.models import (
     SandboxExecution, SandboxSession, Workspace, utcnow,
 )
 from services.coworker.sandbox import _build_repository_test_source
-from services.coworker.sandbox_schemas import SandboxWorkerClaim, SandboxWorkerCompletion
+from services.coworker.sandbox_schemas import SandboxExecutionCreate, SandboxWorkerClaim, SandboxWorkerCompletion
 from scripts import sandbox_worker as worker
 
 
@@ -315,24 +316,45 @@ def local_repository_launch(monkeypatch):
     return observed
 
 
-def test_worker_allows_namespace_setup_then_lowers_hard_process_limit_before_project_code(repository, monkeypatch):
-    source = ("import os, resource, unittest\n"
+@pytest.mark.parametrize("kind", ["repository_test", "python"])
+def test_worker_bootstraps_with_same_uid_siblings_then_blocks_project_processes(repository, monkeypatch, kind):
+    # These checks run immediately when untrusted source is loaded, including
+    # legacy Python. A fork that unexpectedly succeeds must still be reaped.
+    source = ("import errno, os, resource\n"
+              "assert resource.getrlimit(resource.RLIMIT_NPROC) == (1, 1)\n"
+              "try:\n"
+              " child = os.fork()\n"
+              "except OSError as error:\n"
+              " assert error.errno == errno.EAGAIN\n"
+              "else:\n"
+              " if child == 0: os._exit(0)\n"
+              " os.waitpid(child, 0)\n"
+              " raise AssertionError('Project process creation was allowed')\n"
+              "import unittest\n"
               "class Limits(unittest.TestCase):\n"
-              " def test_processes_are_blocked(self):\n"
-              "  self.assertEqual(resource.getrlimit(resource.RLIMIT_NPROC), (1, 1))\n"
-              "  with self.assertRaises(OSError): os.fork()\n")
-    payload = _build_repository_test_source([{"path": "test_app.py", "content": source}], repository["runners"], 5)
+              " def test_hard_limit_cannot_be_raised(self):\n"
+              "  with self.assertRaises(ValueError):\n"
+              "   resource.setrlimit(resource.RLIMIT_NPROC, (2, 2))\n")
+    payload = (_build_repository_test_source(
+        [{"path": "test_app.py", "content": source}], repository["runners"], 5)
+        if kind == "repository_test" else source)
     observed = {}
-    # This replaces namespace launch, then checks the outer setup allowance in a
-    # real subprocess before running the exact application-owned inner launcher.
-    wrapper = ("import resource, runpy, sys; "
-               "assert resource.getrlimit(resource.RLIMIT_NPROC) == (8, 8); "
-               "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+    # Replace only namespace launch: a real trusted setup fork must work while
+    # unrelated processes share the host UID, before the immutable launcher
+    # lowers both process limits. RLIMIT_NPROC is not scoped to a container.
+    wrapper = ("import os, runpy, sys\n"
+               "child = os.fork()\n"
+               "if child == 0: os._exit(0)\n"
+               "assert os.waitpid(child, 0)[1] == 0\n"
+               "sys.argv = sys.argv[1:]\n"
+               "runpy.run_path(sys.argv[0], run_name='__main__')\n")
     def build(source_path, scratch_path, policy, **kwargs):
         observed.update(source=source_path, scratch=scratch_path)
-        launcher = kwargs.get("launcher_path", source_path)
-        return [sys.executable, "-I", "-S", "-B", "-c", wrapper, str(launcher),
-                str(source_path), str(kwargs["repository_path"]), str(scratch_path / "shuddho-repository-result.json")]
+        command = [sys.executable, "-I", "-S", "-B", "-c", wrapper,
+                   str(kwargs["launcher_path"]), str(source_path)]
+        if kind == "repository_test":
+            command.extend([str(kwargs["repository_path"]), str(scratch_path / "shuddho-repository-result.json")])
+        return command
     monkeypatch.setattr(worker, "build_bwrap_command", build)
     completions = []
     class Client:
@@ -341,14 +363,35 @@ def test_worker_allows_namespace_setup_then_lowers_hard_process_limit_before_pro
                 return {"action": "continue"}
             completions.append(value)
             return {}
-    worker.execute_claim(Client(), "qualified-worker", {
-        "id": "setup-then-inner-limit", "kind": "repository_test", "runtime": "python311", "attempt": 1,
-        "purpose": "code_task", "source": payload, "source_bytes": len(payload.encode()),
-        "source_sha256": hashlib.sha256(payload.encode()).hexdigest(),
-        "policy": repository["container"].sandbox._repository_policy(),
-    }, "/usr/bin/bwrap")
-    assert completions[0]["exit_code"] == 0
-    assert completions[0]["repository_test"]["tests_run"] == 1
+    policy = repository["container"].sandbox._repository_policy()
+    if kind == "python":
+        policy = dict(policy, executor=dict(policy["executor"], contract=worker.PYTHON_EXECUTOR_CONTRACT))
+    siblings = []
+    try:
+        for _ in range(12):
+            siblings.append(subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", "import sys; sys.stdin.buffer.read()"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ))
+        worker.execute_claim(Client(), "qualified-worker", {
+            "id": "setup-then-inner-limit", "kind": kind, "runtime": "python311", "attempt": 1,
+            "purpose": "code_task", "source": payload, "source_bytes": len(payload.encode()),
+            "source_sha256": hashlib.sha256(payload.encode()).hexdigest(), "policy": policy,
+        }, "/usr/bin/bwrap")
+    finally:
+        for sibling in siblings:
+            sibling.stdin.close()
+        for sibling in siblings:
+            try:
+                sibling.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                sibling.kill()
+                sibling.wait(timeout=5)
+    assert completions[0]["exit_code"] == 0, completions[0]
+    if kind == "repository_test":
+        assert completions[0]["repository_test"]["tests_run"] == 1
+    else:
+        assert "repository_test" not in completions[0]
     assert not observed["source"].parent.exists() and not observed["scratch"].exists()
 
 
@@ -626,6 +669,111 @@ def test_repository_claim_batch_omits_sources_expiring_while_later_files_are_rea
         assert expired.request_spec == {"source_scrubbed": True}
         assert db.get(SandboxSession, first["session_id"]).state == "expired"
         assert db.get(SandboxExecution, second["execution"]["id"]).state == "running"
+
+
+@pytest.mark.parametrize("limit,source_ttl,expected_claims", [
+    (1, 5, 1), (2, 5, 0), (2, 8, 0), (2, 9, 2),
+])
+def test_repository_batch_grant_rechecks_pinned_source_expiry_without_object_rereads(
+    repository, monkeypatch, limit, source_ttl, expected_claims,
+):
+    from services.coworker import fly_workspace, sandbox as sandbox_module
+
+    prepared = [prepare(repository, key=f"source-expiry-{index}") for index in range(limit)]
+    initial_time = utcnow()
+    current_time = initial_time
+    sandbox = repository["container"].sandbox
+    with sandbox.sessions.begin() as db:
+        for index, item in enumerate(prepared):
+            db.get(SandboxExecution, item["execution"]["id"]).created_at = initial_time + timedelta(microseconds=index)
+        for item in repository["entries"]:
+            db.get(DocumentVersion, item["version_id"]).expires_at = initial_time + timedelta(seconds=source_ttl)
+    monkeypatch.setattr(sandbox_module, "utcnow", lambda: current_time)
+    monkeypatch.setattr(fly_workspace, "utcnow", lambda: current_time)
+    original_get = repository["container"].storage.get
+    reads = 0
+
+    def delayed_get(*args, **kwargs):
+        nonlocal current_time, reads
+        data = original_get(*args, **kwargs)
+        reads += 1
+        current_time += timedelta(seconds=2)
+        return data
+
+    monkeypatch.setattr(repository["container"].storage, "get", delayed_get)
+    claims = sandbox.claim_executions("qualified-worker", limit, ["repository_test"], CONTRACT)
+    # Each candidate owns two real private reads. The first candidate finishes
+    # at +4s; later reads can outlive its pinned versions while sessions live.
+    assert len(claims) == expected_claims
+    assert reads <= limit * len(repository["files"]), "The final grant must not repeat slow object reads"
+    if expected_claims:
+        assert [item["id"] for item in claims] == [item["execution"]["id"] for item in prepared]
+    else:
+        with sandbox.sessions() as db:
+            for item in prepared:
+                execution = db.get(SandboxExecution, item["execution"]["id"])
+                session = db.get(SandboxSession, item["session_id"])
+                assert execution.state == "failed" and execution.error_code == "fly_workspace_source_expired"
+                assert execution.request_spec == {"source_scrubbed": True}
+                assert execution.lease_until is None and execution.claimed_by is None
+                assert session.state == "failed" and session.cleanup_state == "not_required"
+
+
+def test_repository_batch_revokes_earlier_claim_when_later_sibling_fails(repository):
+    sandbox = repository["container"].sandbox
+    earlier = prepare(repository)
+    # Both preparations use supported APIs. The legacy sibling cannot satisfy
+    # this repository session's policy and closes the session during claim.
+    later = sandbox.prepare_execution(repository["owner"], earlier["session_id"],
+        SandboxExecutionCreate(source="print('later sibling')"))
+    claims = sandbox.claim_executions("qualified-worker", 2, ["repository_test", "python"], CONTRACT)
+    assert claims == []
+    with sandbox.sessions() as db:
+        first = db.get(SandboxExecution, earlier["execution"]["id"])
+        second = db.get(SandboxExecution, later["id"])
+        session = db.get(SandboxSession, earlier["session_id"])
+        assert session.state == "failed" and session.cleanup_state == "not_required"
+        assert first.state == "failed" and first.error_code == "sandbox_session_closed"
+        assert first.request_spec == {"source_scrubbed": True}
+        assert first.lease_until is None and first.claimed_by is None
+        assert second.state == "failed" and second.error_code == "sandbox_source_integrity_failed"
+
+
+def test_batch_revocation_preserves_cleanup_required_by_recovered_sibling(repository):
+    container = repository["container"]
+    sandbox = container.sandbox
+    session_id = create_session(container, repository["owner"])["id"]
+    first = sandbox.prepare_execution(repository["owner"], session_id, SandboxExecutionCreate(source="print(101)"))
+    second = sandbox.prepare_execution(repository["owner"], session_id, SandboxExecutionCreate(source="print(202)"))
+    with sandbox.sessions.begin() as db:
+        # A previously dispatched sibling is eligible for lease recovery, but
+        # its stored source now fails integrity. Its old process may still live.
+        row = db.get(SandboxExecution, second["id"])
+        row.state, row.claimed_by, row.attempts = "running", "previous-worker", 1
+        row.lease_until = utcnow() - timedelta(seconds=1)
+        row.request_spec = {**row.request_spec, "source": "print(999)"}
+    assert sandbox.claim_executions("qualified-worker", 2) == []
+    with sandbox.sessions() as db:
+        session = db.get(SandboxSession, session_id)
+        assert session.state == "failed" and session.cleanup_state == "required"
+        for item, reason in ((first, "sandbox_session_closed"), (second, "sandbox_source_integrity_failed")):
+            row = db.get(SandboxExecution, item["id"])
+            assert row.state == "failed" and row.error_code == reason
+            assert row.request_spec == {"source_scrubbed": True}
+            assert row.lease_until is None and row.claimed_by is None
+
+
+def test_live_shared_session_batch_still_grants_each_execution(repository):
+    container = repository["container"]
+    sandbox = container.sandbox
+    session_id = create_session(container, repository["owner"])["id"]
+    prepared = [sandbox.prepare_execution(repository["owner"], session_id,
+        SandboxExecutionCreate(source=f"print({index})")) for index in (1, 2)]
+    claims = sandbox.claim_executions("qualified-worker", 2)
+    assert [item["id"] for item in claims] == [item["id"] for item in prepared]
+    with sandbox.sessions() as db:
+        assert db.get(SandboxSession, session_id).state == "running"
+        assert all(db.get(SandboxExecution, item["id"]).state == "running" for item in prepared)
 
 
 @pytest.mark.parametrize("boundary", ["claim", "control", "complete"])

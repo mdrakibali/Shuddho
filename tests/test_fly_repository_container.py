@@ -154,9 +154,11 @@ def test_fly_repository_isolated_worker_container():
                 target = Path('/tmp/owned-scratch.txt')
                 target.write_text('temporary')
                 self.assertEqual(target.read_text(), 'temporary')
-                for outside in ('/work/unreviewed-write', '/unreviewed-write'):
+                for outside in ('/unreviewed-write', '/work/unreviewed-write', '/usr/unreviewed-write',
+                                '/dev/unreviewed-write', '/dev/shm/unreviewed-write'):
                     with self.assertRaises(OSError):
                         Path(outside).write_text('outside the monitored scratch')
+                self.assertEqual(Path('/dev/null').write_bytes(b'controlled device write'), 23)
             def test_process_creation_is_denied_after_namespace_setup(self):
                 import resource
                 self.assertEqual(resource.getrlimit(resource.RLIMIT_NPROC), (1, 1))
