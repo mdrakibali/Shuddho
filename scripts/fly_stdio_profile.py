@@ -197,6 +197,7 @@ import sys
 root = pathlib.Path(sys.argv[1])
 entrypoint = root.joinpath(*sys.argv[2].split('/'))
 sys.path.insert(0, str(root))
+sys.path.insert(0, str(entrypoint.parent))
 sys.argv = [str(entrypoint)]
 runpy.run_path(str(entrypoint), run_name='__main__')
 """
