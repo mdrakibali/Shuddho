@@ -19,6 +19,11 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
+if __package__:
+    from . import fly_stdio_profile as stdio_profile
+else:
+    import fly_stdio_profile as stdio_profile
+
 
 POLICY_VERSION = "sandbox-control-v1"
 PYTHON_EXECUTOR_CONTRACT = "bwrap-python311-v1"
@@ -28,13 +33,64 @@ MAX_REPOSITORY_SOURCE_BYTES = 2097152
 POLL_SECONDS = 1.0
 CONTROL_SECONDS = 1.0
 WORKER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+LAUNCHER_SETUP_FAILURE_EXIT = 125
 
-# The immutable launcher lowers both process limits inside the namespace before
-# loading user code. Trusted namespace setup retains the inherited host limit.
-ISOLATED_PYTHON_LAUNCHER = """import resource
+# Trusted bubblewrap setup retains inherited NPROC under the outer container's
+# PID ceiling; NPROC counts unrelated same-UID host processes before unsharing.
+# This immutable, isolated stdlib launcher lowers both process limits and removes
+# namespace/mount authority irreversibly before loading project code. Keep its
+# reserved setup-failure exit fail-closed; it is not a functional test observation.
+ISOLATED_PYTHON_LAUNCHER = """import sys
+
+def confine_candidate():
+    import ctypes
+    import os
+    import resource
+    resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
+    architectures = {
+        "x86_64": (0xc000003e, [41, 53, 56, 57, 58, 101, 155, 161, 165, 166, 272, 308, 310, 311]),
+        "aarch64": (0xc00000b7, [39, 40, 41, 51, 97, 117, 198, 199, 220, 268, 270, 271]),
+    }
+    machine = os.uname().machine
+    if machine not in architectures or ctypes.sizeof(ctypes.c_void_p) != 8 or sys.byteorder != "little":
+        raise RuntimeError("unsupported sandbox ABI")
+    arch, denied = architectures[machine]
+    # Native Linux UAPI: sockets/socketpair, namespace/process creation, mounts,
+    # and cross-process access. io_uring can create sockets without socket(2),
+    # so deny its entry points too. Trusted bwrap's loopback setup runs before
+    # this filter; candidate policy is network:none and NPROC=1.
+    denied += [425, 426, 427, 428, 429, 430, 431, 432, 433, 435, 438, 442]
+    if machine == "x86_64":
+        denied += list(range(512, 548))  # pre-5.4 x32 aliases
+    class Instruction(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte),
+                    ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint)]
+    class Program(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ushort), ("filter", ctypes.POINTER(Instruction))]
+    # Load seccomp_data.arch before nr. Kill foreign ABIs, x32, and negative
+    # syscall numbers; never let an ABI switch reinterpret the deny list.
+    instructions = [(0x20, 0, 0, 4), (0x15, 1, 0, arch), (0x06, 0, 0, 0x80000000),
+                    (0x20, 0, 0, 0), (0x35, 0, 1, 0x40000000), (0x06, 0, 0, 0x80000000)]
+    for number in denied:
+        instructions.extend([(0x15, 0, 1, number), (0x06, 0, 0, 0x00050001)])  # EPERM
+    instructions.append((0x06, 0, 0, 0x7fff0000))  # ALLOW remaining native calls
+    filters = (Instruction * len(instructions))(*(Instruction(*value) for value in instructions))
+    program = Program(len(instructions), filters)
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    zero = ctypes.c_ulong(0)
+    if prctl(ctypes.c_int(38), ctypes.c_ulong(1), zero, zero, zero) != 0:
+        raise RuntimeError("no-new-privileges unavailable")
+    program_address = ctypes.cast(ctypes.byref(program), ctypes.c_void_p).value
+    if prctl(ctypes.c_int(22), ctypes.c_ulong(2), ctypes.c_ulong(program_address), zero, zero) != 0:
+        raise RuntimeError("seccomp unavailable")
+
+try:
+    confine_candidate()
+except BaseException:
+    print("Sandbox launcher confinement unavailable", file=sys.stderr)
+    raise SystemExit(125) from None
+
 import runpy
-import sys
-resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
@@ -76,7 +132,8 @@ def validate_claim_policy(claim: dict) -> dict:
     limits = policy.get("resource_limits")
     kind = claim.get("kind", "python")
     expected_contract = (
-        REPOSITORY_EXECUTOR_CONTRACT if kind == "repository_test"
+        executor.get("contract") if kind == "repository_test" and isinstance(executor, dict)
+        and executor.get("contract") in {REPOSITORY_EXECUTOR_CONTRACT, stdio_profile.EXECUTOR_CONTRACT}
         else PYTHON_EXECUTOR_CONTRACT if kind == "python"
         else None
     )
@@ -146,6 +203,7 @@ def build_bwrap_command(
     include_node: bool = False,
     repository_path: Path | None = None,
     launcher_path: Path | None = None,
+    stdio_entrypoint: str | None = None,
 ) -> list[str]:
     if include_node:
         # Node's runtime and result policy require independent qualification.
@@ -154,6 +212,13 @@ def build_bwrap_command(
         "policy": policy,
         "kind": "repository_test" if repository_path is not None else "python",
     })
+    if stdio_entrypoint is not None:
+        if (repository_path is None or not stdio_profile.safe_path(stdio_entrypoint)
+                or not stdio_entrypoint.endswith(".py")
+                or policy["executor"]["contract"] != stdio_profile.EXECUTOR_CONTRACT):
+            raise WorkerError("sandbox_policy_invalid")
+    elif policy["executor"]["contract"] == stdio_profile.EXECUTOR_CONTRACT:
+        raise WorkerError("sandbox_policy_invalid")
     source = source_path.resolve()
     scratch = scratch_path.resolve()
     if not source.is_file():
@@ -173,7 +238,7 @@ def build_bwrap_command(
         "--unshare-uts",
         "--cap-drop",
         "ALL",
-        "--proc",
+        "--dir",
         "/proc",
         "--dev",
         "/dev",
@@ -202,7 +267,7 @@ def build_bwrap_command(
         str(source),
         "/work/main.py",
         "--chdir",
-        "/work",
+        "/repo" if repository_path is not None else "/work",
         "--clearenv",
         "--setenv",
         "HOME",
@@ -239,14 +304,12 @@ def build_bwrap_command(
         if not launcher.is_file():
             raise WorkerError("sandbox_source_missing")
         command.extend(["--ro-bind", str(launcher), "/work/launcher.py"])
-    # Bubblewrap creates writable root and device tmpfs mounts by default.
-    # Freeze them after constructing all paths; the separate /tmp bind stays
-    # writable and monitored, while ordinary /dev/null device I/O still works.
+    # A fresh procfs is incompatible with Docker's protected/masked proc paths;
+    # leave /proc empty instead of exposing the supervisor's processes. These
+    # nonrecursive remounts close root/work and device scratch escapes while
+    # preserving only the separately supervised writable /tmp bind.
+    command.extend(["--remount-ro", "/dev/pts", "--remount-ro", "/dev", "--remount-ro", "/"])
     command.extend([
-        "--remount-ro",
-        "/dev",
-        "--remount-ro",
-        "/",
         "--",
         "/usr/bin/python3.11",
         "-I",
@@ -257,16 +320,16 @@ def build_bwrap_command(
         command.append("/work/launcher.py")
     command.append("/work/main.py")
     if repository_path is not None:
-        command.extend(["/repo", "/tmp/shuddho-repository-result.json"])
+        command.extend(["/repo", stdio_entrypoint or "/tmp/shuddho-repository-result.json"])
     return command
 
 
 def decode_repository_snapshot(source: str) -> dict:
     """Validate inert input bytes before mounting a private immutable snapshot."""
     try:
-        payload = json.loads(source)
+        payload = stdio_profile.strict_json(source)
         if (not isinstance(payload, dict) or set(payload) != {"version", "files", "runners", "wall_seconds"}
-                or type(payload["version"]) is not int or payload["version"] != 2
+                or type(payload["version"]) is not int or payload["version"] not in {2, 3}
                 or type(payload["wall_seconds"]) is not int or not 1 <= payload["wall_seconds"] <= 120
                 or not isinstance(payload["files"], list) or not 1 <= len(payload["files"]) <= 12
                 or not isinstance(payload["runners"], list) or len(payload["runners"]) != 1):
@@ -291,12 +354,19 @@ def decode_repository_snapshot(source: str) -> dict:
             if total > 524288:
                 raise ValueError("snapshot too large")
         runner = payload["runners"][0]
+        stdio = payload["version"] == 3
         if (not isinstance(runner, dict) or set(runner) != {"kind", "files"}
-                or runner["kind"] != "python_unittest" or not isinstance(runner["files"], list)
-                or not 1 <= len(runner["files"]) <= 12
-                or any(not isinstance(path, str) or path not in seen or not path.endswith(".py") for path in runner["files"])
+                or runner["kind"] != (stdio_profile.PROFILE if stdio else "python_unittest")
+                or not isinstance(runner["files"], list)
+                or not 1 <= len(runner["files"]) <= (1 if stdio else 12)
+                or any(not isinstance(path, str) or path not in seen
+                       or (not stdio and not path.endswith(".py")) for path in runner["files"])
                 or len(set(runner["files"])) != len(runner["files"])):
             raise ValueError("unqualified runner")
+        if stdio:
+            manifest_path = runner["files"][0]
+            manifest = next(item for item in payload["files"] if item["path"] == manifest_path)
+            stdio_profile.parse_stdio_plan(base64.b64decode(manifest["content_b64"], validate=True), seen, manifest_path)
         return payload
     except (ValueError, TypeError, KeyError, UnicodeError):
         raise WorkerError("sandbox_source_integrity_failed") from None
@@ -315,22 +385,59 @@ import pathlib
 import sys
 import unittest
 
-root = pathlib.Path(sys.argv[1])
+root = pathlib.Path(sys.argv[1]).resolve()
 receipt_path = pathlib.Path(sys.argv[2])
 sys.path.insert(0, str(root))
 receipt = {"version": 1, "profile": "python_unittest", "tests_run": 0,
            "failures": 0, "errors": 0, "skipped": 0, "outcome": "failed"}
+
+def load_selected_module(name, path, *, package=False):
+    # Parent initializers or earlier selected files may already have imported
+    # this module. Reuse its matching snapshot origin, never a different file.
+    if name in sys.modules:
+        module = sys.modules[name]
+        spec = getattr(module, "__spec__", None)
+        origins = (getattr(module, "__file__", None), getattr(spec, "origin", None))
+        if any(not isinstance(origin, str) or pathlib.Path(origin).resolve() != path for origin in origins):
+            raise ImportError("Cached module does not match the selected snapshot")
+        if package and (
+            [pathlib.Path(item).resolve() for item in getattr(module, "__path__", ())] != [path.parent]
+            or [pathlib.Path(item).resolve() for item in (spec.submodule_search_locations or ())] != [path.parent]
+        ):
+            raise ImportError("Cached package does not match the selected snapshot")
+        return module
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("Unable to load a selected test file")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    parent, _, child = name.rpartition(".")
+    if parent:
+        setattr(sys.modules[parent], child, module)
+    return module
+
 try:
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     for relative in TEST_FILES:
-        module_name = "_fly_test_" + hashlib.sha256(relative.encode("utf-8")).hexdigest()[:16]
-        spec = importlib.util.spec_from_file_location(module_name, root.joinpath(*relative.split("/")))
-        if spec is None or spec.loader is None:
-            raise RuntimeError("Unable to load a selected test file")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = module
-        spec.loader.exec_module(module)
+        path = root.joinpath(*relative.split("/"))
+        packages = []
+        directory = path.parent
+        while directory != root and directory.name.isidentifier() and (directory / "__init__.py").is_file():
+            packages.append(directory)
+            directory = directory.parent
+        package_name = ""
+        for directory in reversed(packages):
+            package_name = (package_name + "." if package_name else "") + directory.name
+            module = load_selected_module(package_name, directory / "__init__.py", package=True)
+        if not package_name or path.name != "__init__.py":
+            # Keep arbitrary nonpackage filenames supported without discovering
+            # other test files. Only real package members need qualified names.
+            leaf = (path.stem if package_name and path.stem.isidentifier()
+                    else "_fly_test_" + hashlib.sha256(relative.encode("utf-8")).hexdigest()[:16])
+            module_name = (package_name + "." if package_name else "") + leaf
+            module = load_selected_module(module_name, path)
         suite.addTests(loader.loadTestsFromModule(module))
     result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2).run(suite)
     receipt.update(tests_run=result.testsRun, failures=len(result.failures) + len(result.unexpectedSuccesses),
@@ -530,6 +637,44 @@ def execute_claim(client: ApiClient, worker_id: str, claim: dict, bwrap_path: st
         or hashlib.sha256(source_bytes).hexdigest() != expected_hash
     ):
         raise WorkerError("sandbox_source_integrity_failed")
+    if kind == "repository_test" and policy["executor"]["contract"] == stdio_profile.EXECUTOR_CONTRACT:
+        snapshot = decode_repository_snapshot(source)
+        if snapshot["version"] != 3:
+            raise WorkerError("sandbox_source_integrity_failed")
+        manifest_path = snapshot["runners"][0]["files"][0]
+        manifest = next(item for item in snapshot["files"] if item["path"] == manifest_path)
+        try:
+            plan = stdio_profile.parse_stdio_plan(base64.b64decode(manifest["content_b64"], validate=True),
+                {item["path"] for item in snapshot["files"]}, manifest_path,
+                cpu_seconds=policy["resource_limits"]["cpu_seconds"])
+        except (ValueError, TypeError, UnicodeError):
+            raise WorkerError("sandbox_source_integrity_failed") from None
+
+        def control() -> None:
+            try:
+                value = client.post(f"/api/v1/internal/sandbox-worker/executions/{execution_id}/control",
+                    {"worker_id": worker_id, "attempt": claim["attempt"]})
+            except WorkerError:
+                raise WorkerError("worker_interrupted") from None
+            if not isinstance(value, dict) or value.get("action") != "continue":
+                raise WorkerError("worker_interrupted")
+
+        try:
+            result = stdio_profile.execute_stdio_snapshot(snapshot, plan, policy,
+                snapshot_sha256=expected_hash, attempt=claim["attempt"], bwrap_path=bwrap_path,
+                python_executable=sys.executable, build_command=build_bwrap_command,
+                resource_limiter=resource_limiter, control=control, terminate_group=terminate_group,
+                directory_size=directory_size, launcher_source=ISOLATED_PYTHON_LAUNCHER,
+                control_seconds=CONTROL_SECONDS)
+        except stdio_profile.StdioExecutionError as error:
+            raise WorkerError(error.code) from None
+        client.post(f"/api/v1/internal/sandbox-worker/executions/{execution_id}/complete", {
+            "worker_id": worker_id, "attempt": claim["attempt"], "policy_version": POLICY_VERSION,
+            "executor_contract": stdio_profile.EXECUTOR_CONTRACT, **result,
+            "sandbox_destroyed": True, "network_isolated": True,
+            "filesystem_isolated": True, "environment_sanitized": True, "artifact": None,
+        })
+        return
     output_limit = int(policy["resource_limits"]["output_bytes"])
     wall_seconds = int(policy["resource_limits"]["wall_seconds"])
     disk_limit = int(policy["resource_limits"]["disk_mb"]) * 1024 * 1024
@@ -547,6 +692,8 @@ def execute_claim(client: ApiClient, worker_id: str, claim: dict, bwrap_path: st
         repository_path = None
         if is_repository:
             snapshot = decode_repository_snapshot(source)
+            if snapshot["version"] != 2:
+                raise WorkerError("sandbox_source_integrity_failed")
             repository_path = Path(folder) / "repository"
             repository_path.mkdir(mode=0o700)
             try:
@@ -676,6 +823,8 @@ def execute_claim(client: ApiClient, worker_id: str, claim: dict, bwrap_path: st
                     stderr_raw = read_bounded(stderr_file, output_limit)
                 except WorkerError:
                     raise
+                if return_code == LAUNCHER_SETUP_FAILURE_EXIT:
+                    raise WorkerError("sandbox_runner_unavailable")
                 if return_code == -getattr(signal, "SIGXFSZ", 25):
                     raise WorkerError("sandbox_output_limit")
                 if return_code in {
@@ -766,7 +915,8 @@ def main() -> int:
             value = client.post(
                 "/api/v1/internal/sandbox-worker/claim",
                 {"worker_id": worker_id, "limit": 1, "supported_kinds": ["python", "repository_test"],
-                 "repository_executor_contract": REPOSITORY_EXECUTOR_CONTRACT},
+                 "repository_executor_contract": REPOSITORY_EXECUTOR_CONTRACT,
+                 "repository_executor_contracts": [REPOSITORY_EXECUTOR_CONTRACT, stdio_profile.EXECUTOR_CONTRACT]},
             )
             execution = (value.get("executions") or [None])[0]
             if execution:

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import React from "react";
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
@@ -46,7 +47,8 @@ function fixture() {
     applyFlyPatch: async (_project: string, _proposal: string, sha: string) => {
       calls.applies.push(sha); return { ...structuredClone(manifest), revision: 2, sha256: "3".repeat(64) };
     },
-    runFlyRepositoryTests: async (_project: string, _revision: number, key: string) => {
+    runFlyRepositoryTests: async (_project: string, _revision: number, key: string, _proposal?: string,
+      _options?: { profile: string; case_manifest_path?: string }) => {
       calls.tests.push(key); return { session_id: testRun.session_id, execution: { ...structuredClone(testRun), state: "prepared" as const } };
     },
     cancelFlyRepositoryTest: async () => ({ ...structuredClone(testRun), state: "cancelled" as const }),
@@ -234,6 +236,144 @@ test("Fly positive framework reports remain unverified and zero tests never disp
   }
   assert.equal(flyTestState({ ...success, result: { exit_code: 0 } }), "Unavailable");
   assert.equal(flyTestState({ ...success, result: { ...success.result, exit_code: 1 } }), "Unavailable");
+});
+
+const caseContent = JSON.stringify({ version: 1, profile: "python_stdio_v1", entrypoint: "main.py",
+  cases: [{ id: "bangla", stdin: "বাংলা\n", expected_stdout: "বাংলা\n" }] }, null, 2);
+const caseWorkspace: FlyWorkspaceManifest = { ...manifest, files: [
+  { path: "main.py", document_id: "program", version_id: "program-v1", sha256: "5".repeat(64), byte_size: 20,
+    origin: null, content: "print(input())\n" },
+  { path: "fly-tests.json", document_id: "cases", version_id: "cases-v1", sha256: "6".repeat(64),
+    byte_size: new TextEncoder().encode(caseContent).length, origin: null, content: caseContent },
+] };
+function stdioResult(): FlyRepositoryTest {
+  return { ...structuredClone(testRun), state: "succeeded", result: { exit_code: 0,
+    executor_contract: "bwrap-python311-stdio-v1", test_result_verified: true,
+    test_evidence_trust: "trusted_stdio_supervisor", repository_test: {
+      version: 2, profile: "python_stdio_v1", tests_run: 1, declared_cases: 1, failures: 0, errors: 0, skipped: 0, outcome: "passed",
+      case_manifest_path: "fly-tests.json", case_manifest_sha256: "6".repeat(64), plan_sha256: "7".repeat(64),
+      snapshot_sha256: testRun.source_sha256, attempt: 1, entrypoint: "main.py",
+      cases: [{ id: "bangla", exit_code: 0, stdout_bytes: 16,
+        stdout_sha256: createHash("sha256").update("বাংলা\n").digest("hex"), stderr_bytes: 0,
+        stderr_sha256: createHash("sha256").update("").digest("hex"), elapsed_ms: 10, passed: true }],
+    } } } as unknown as FlyRepositoryTest;
+}
+function functionalFixture(data: ReturnType<typeof fixture>) {
+  data.client.flyCodeStatus = async () => ({ generation_enabled: true, repository_execution_enabled: true, automated_repair_enabled: true,
+    github_write_enabled: false, max_workspace_files: 12, max_workspace_bytes: 524288, max_patch_files: 8,
+    supported_test_profiles: ["python_unittest", "python_stdio_v1"] });
+  data.client.flyWorkspace = async () => structuredClone(caseWorkspace);
+}
+async function selectFunctionalCases(tree: ReactTestRenderer) {
+  await act(async () => tree.root.findByProps({ "aria-label": "Repository test profile" }).props.onChange({ target: { value: "python_stdio_v1" } }));
+  await act(async () => tree.root.findByProps({ "aria-label": "Functional case file" }).props.onChange({ target: { value: "fly-tests.json" } }));
+}
+
+test("Fly explicitly reviews functional case bytes and preserves exact profile identity on retry", async () => {
+  const requests: Array<{ key: string; profile?: string; case_manifest_path?: string }> = [];
+  await mounted(async tree => {
+    await selectFunctionalCases(tree);
+    assert.equal(tree.root.findByProps({ "aria-label": "Reviewed case file" }).children.join(""), caseContent);
+    assert.ok(text(tree).includes("main.py"));
+    assert.ok(text(tree).includes("6".repeat(64)));
+    await click(tree, "Run reviewed cases");
+    await click(tree, "Run reviewed cases");
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].key, requests[1].key);
+    assert.deepEqual({ profile: requests[0].profile, case_manifest_path: requests[0].case_manifest_path },
+      { profile: "python_stdio_v1", case_manifest_path: "fly-tests.json" });
+    await act(async () => tree.root.findByProps({ "aria-label": "Repository test profile" }).props.onChange({ target: { value: "python_unittest" } }));
+    await click(tree, "Run repository tests");
+    assert.notEqual(requests[2].key, requests[0].key);
+    assert.equal(requests[2].case_manifest_path, undefined);
+  }, data => {
+    functionalFixture(data);
+    data.client.runFlyRepositoryTests = async (_project, _revision, key, _proposal, options) => {
+      requests.push({ key, ...options });
+      throw new Error("response lost after admission");
+    };
+  });
+});
+
+test("Fly requires a positive selected functional case file before admission", async () => {
+  await mounted(async (tree, data) => {
+    await act(async () => tree.root.findByProps({ "aria-label": "Repository test profile" }).props.onChange({ target: { value: "python_stdio_v1" } }));
+    assert.equal(button(tree.root, "Run reviewed cases").props.disabled, true);
+    await act(async () => tree.root.findByProps({ "aria-label": "Functional case file" }).props.onChange({ target: { value: "fly-tests.json" } }));
+    assert.equal(button(tree.root, "Run reviewed cases").props.disabled, true);
+    await act(async () => button(tree.root, "Run reviewed cases").props.onClick());
+    assert.deepEqual(data.calls.tests, []);
+  }, data => {
+    functionalFixture(data);
+    data.client.flyWorkspace = async () => ({ ...structuredClone(caseWorkspace), files: caseWorkspace.files.map(file =>
+      file.path === "fly-tests.json" ? { ...file, content: JSON.stringify({ version: 1, profile: "python_stdio_v1", entrypoint: "main.py", cases: [] }) } : file) });
+  });
+});
+
+test("Fly displays a verified functional pass with its original case digest", async () => {
+  await mounted(async tree => {
+    assert.ok(text(tree).includes('"Passed"'));
+    assert.ok(text(tree).includes("Verified cases: "));
+    assert.ok(text(tree).includes("6".repeat(64)));
+    assert.ok(!text(tree).includes("Completed — unverified"));
+  }, data => { functionalFixture(data); data.client.flyRepositoryTests = async () => ({ items: [stdioResult()] }); });
+});
+
+test("Fly rejects null functional case rows without throwing", () => {
+  const receipt = stdioResult();
+  receipt.result.repository_test!.cases = [null] as unknown as NonNullable<typeof receipt.result.repository_test>["cases"];
+  assert.equal(flyTestState(receipt), "Unavailable");
+});
+
+test("Fly renders failed execution history with malformed functional cases", async () => {
+  const receipt = stdioResult();
+  receipt.state = "failed";
+  receipt.result.exit_code = 1;
+  receipt.result.repository_test!.cases = [null] as unknown as NonNullable<typeof receipt.result.repository_test>["cases"];
+  await mounted(async tree => {
+    assert.ok(text(tree).includes('"Failed"'));
+    assert.ok(text(tree).includes("Reported counts: "));
+    assert.ok(!text(tree).includes("Verified cases: "));
+    assert.ok(!text(tree).includes('"Passed"'));
+  }, data => { functionalFixture(data); data.client.flyRepositoryTests = async () => ({ items: [receipt] }); });
+});
+
+test("Fly refuses a functional pass when both snapshot identities are absent", () => {
+  const receipt = stdioResult();
+  const { source_sha256: _source, ...missingSource } = receipt;
+  delete missingSource.result.repository_test!.snapshot_sha256;
+  assert.equal(flyTestState(missingSource as FlyRepositoryTest), "Unavailable");
+});
+
+for (const stream of ["stdout", "stderr"] as const) {
+  test(`Fly rejects a zero-byte ${stream} observation with the wrong digest`, () => {
+    const receipt = stdioResult();
+    const observation = receipt.result.repository_test!.cases![0];
+    observation[`${stream}_bytes`] = 0;
+    observation[`${stream}_sha256`] = "9".repeat(64);
+    assert.equal(flyTestState(receipt), "Unavailable");
+  });
+}
+
+test("Fly refuses malformed, zero, duplicate, unverified or differently bound functional pass receipts", () => {
+  const good = stdioResult();
+  assert.equal(flyTestState(good), "Passed");
+  const proof = good.result.repository_test as unknown as Record<string, unknown>;
+  const variants = [
+    { tests_run: 0, declared_cases: 0, cases: [] }, { declared_cases: 2 }, { tests_run: 1.5 },
+    { snapshot_sha256: "0".repeat(64) }, { attempt: 2 }, { skipped: 1 }, { case_manifest_sha256: "bad" },
+    { cases: [] }, { cases: [{ ...(proof.cases as Record<string, unknown>[])[0], passed: false }] },
+    { tests_run: 2, declared_cases: 2, cases: [...(proof.cases as unknown[]), ...(proof.cases as unknown[])] },
+  ];
+  for (const change of variants) assert.equal(flyTestState({ ...good,
+    result: { ...good.result, repository_test: { ...proof, ...change } } } as unknown as FlyRepositoryTest), "Unavailable");
+  for (const change of [{ test_result_verified: false }, { test_evidence_trust: "untrusted_framework_report" },
+    { executor_contract: "bwrap-python311-unittest-v2" }]) {
+    assert.equal(flyTestState({ ...good, result: { ...good.result, ...change } } as unknown as FlyRepositoryTest), "Unavailable");
+  }
+  const validFailure = { ...good, result: { ...good.result, exit_code: 1, repository_test: { ...proof,
+    failures: 1, outcome: "failed", cases: [{ ...(proof.cases as Record<string, unknown>[])[0], passed: false }] } } } as unknown as FlyRepositoryTest;
+  assert.equal(flyTestState(validFailure), "Unavailable", "A success state cannot relabel verified failed assertions");
 });
 
 test("Fly ignores a generation response after changing the selected project", async () => {

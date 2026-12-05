@@ -446,11 +446,16 @@ export type FlyRepositoryTest = Omit<SandboxExecution, "kind" | "state" | "resul
   session_id: string; fly_project_id: string; fly_workspace_revision: number; fly_manifest_sha256: string; fly_patch_proposal_id: string | null;
   result: SandboxExecution["result"] & {
     stdout_sha256?: string; stderr_sha256?: string; executor_contract?: string;
-    test_result_verified?: false; test_evidence_trust?: "untrusted_framework_report";
+    test_result_verified?: boolean; test_evidence_trust?: "untrusted_framework_report" | "trusted_stdio_supervisor";
     test_runners?: Array<{ kind: string; files: string[] }>;
-    repository_test?: { version: number; profile: string; tests_run: number; failures: number; errors: number; skipped: number; outcome: string };
+    repository_test?: { version: number; profile: string; tests_run: number; failures: number; errors: number; skipped: number; outcome: string;
+      declared_cases?: number; case_manifest_path?: string; case_manifest_sha256?: string; plan_sha256?: string;
+      snapshot_sha256?: string; attempt?: number; entrypoint?: string;
+      cases?: Array<{ id: string; exit_code: number; stdout_bytes: number; stdout_sha256: string;
+        stderr_bytes: number; stderr_sha256: string; elapsed_ms: number; passed: boolean }> };
   };
 };
+export type FlyTestOptions = { profile: "python_unittest" | "python_stdio_v1"; case_manifest_path?: string };
 export type FlyTestAdmission = { session_id: string; session: SandboxSession; execution: FlyRepositoryTest; idempotent: boolean };
 export type Workspace = {
   account_id: string; workspace_name: string; preferences: { language?: string; writing_goal?: string; tone_goal?: string; personal_dictionary?: string[] };
@@ -758,10 +763,11 @@ export class CoworkerClient {
   flyRepositoryTest(projectId: string, executionId: string, signal?: AbortSignal) {
     return this.json<FlyRepositoryTest>(`/api/v1/projects/${identifier(projectId)}/fly/tests/${identifier(executionId)}`, { signal });
   }
-  runFlyRepositoryTests(projectId: string, revision: number, key: string, proposalId?: string) {
+  runFlyRepositoryTests(projectId: string, revision: number, key: string, proposalId?: string, options?: FlyTestOptions) {
     return this.json<FlyTestAdmission>(`/api/v1/projects/${identifier(projectId)}/fly/tests`, {
       method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": codeReviewRequestKey(key) },
-      body: JSON.stringify({ expected_revision: revision, ...(proposalId ? { patch_proposal_id: identifier(proposalId) } : {}) }),
+      body: JSON.stringify({ expected_revision: revision, ...(proposalId ? { patch_proposal_id: identifier(proposalId) } : {}),
+        ...(options ? { profile: options.profile, ...(options.case_manifest_path ? { case_manifest_path: options.case_manifest_path } : {}) } : {}) }),
     });
   }
   cancelFlyRepositoryTest(projectId: string, executionId: string) {

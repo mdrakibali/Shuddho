@@ -219,19 +219,31 @@ jobs:
           sudo apt-get update && sudo apt-get install -y
           libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0
           fonts-noto-core fonts-noto-cjk fonts-dejavu-core
-          libreoffice-impress libreoffice-calc poppler-utils
+          libreoffice-impress libreoffice-calc poppler-utils apparmor ripgrep
       - name: Install coworker dependencies
         run: uv sync --frozen --group dev --extra coworker
       - name: Build isolated sandbox worker image
         run: docker build -f Dockerfile.sandbox-worker -t shuddho-sandbox-worker:ci .
+      - name: Load the constrained worker AppArmor profile
+        run: |
+          sudo apparmor_parser --skip-kernel-load --skip-cache infra/sandbox-worker.apparmor
+          sudo apparmor_parser --replace --skip-cache infra/sandbox-worker.apparmor
+          sudo cat /sys/kernel/security/apparmor/profiles | rg -x 'shuddho-sandbox-worker \(enforce\)'
+          sha256sum infra/sandbox-worker.apparmor > /tmp/fly-worker-apparmor.sha256
       - name: Qualify isolated Fly Python repository runner without skips
         env:
           SHUDDHO_FLY_WORKER_IMAGE: shuddho-sandbox-worker:ci
           SHUDDHO_REQUIRE_FLY_WORKER_ISOLATION: "true"
+          SHUDDHO_FLY_WORKER_APPARMOR_PROFILE: shuddho-sandbox-worker
           SHUDDHO_FLY_WORKER_EVIDENCE: /tmp/fly-repository-container-evidence.json
+          SHUDDHO_FLY_STDIO_EVIDENCE: /tmp/fly-stdio-container-evidence.json
         run: |
           uv run --locked --extra coworker pytest tests/test_fly_repository_container.py -q -rs --junitxml=/tmp/fly-repository-container.xml
           uv run --locked python -m scripts.mandatory_test_gate /tmp/fly-repository-container.xml --required-module tests.test_fly_repository_container
+      - name: Keep bounded worker AppArmor diagnostics
+        if: always()
+        run: |
+          sudo dmesg --notime | rg 'apparmor="DENIED".*profile="shuddho-sandbox-worker"' | tail -40 > /tmp/fly-worker-apparmor-denials.log || true
       - name: Keep Fly isolated runner evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -240,6 +252,9 @@ jobs:
           path: |
             /tmp/fly-repository-container.xml
             /tmp/fly-repository-container-evidence.json
+            /tmp/fly-stdio-container-evidence.json
+            /tmp/fly-worker-apparmor.sha256
+            /tmp/fly-worker-apparmor-denials.log
       # The lightweight Python suite skips SQLAlchemy-dependent cohort health tests.
       # Require the actual health STOP/CONTINUE and rollout-reader regressions with
       # coworker dependencies, and fail if either module was silently skipped.
@@ -568,6 +583,8 @@ jobs:
             tests/test_fly_repository_coding.py \
             tests/test_fly_repository_execution.py \
             tests/test_fly_repository_worker.py \
+            tests/test_fly_stdio_profile.py \
+            tests/test_fly_stdio_repository.py \
             tests/test_sandbox_admission_locking.py \
             -q -rs --junitxml=/tmp/fly-repository-coding.xml
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_coworker
@@ -575,6 +592,8 @@ jobs:
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_coding
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_execution
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_worker
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_stdio_profile
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_stdio_repository
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_sandbox_admission_locking
       - name: Keep Fly repository coding test evidence
         if: always()

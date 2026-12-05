@@ -64,7 +64,7 @@ The final standard merge of parent `a5b7c2f85df7284aabdb88ca1c695828b5429abd` pr
 | Level | Status | Evidence |
 | --- | --- | --- |
 | Implemented | Yes | Existing sync guards plus origin-bound imports; four additional reproduced races |
-| Locally verified | Passed | 295 frontend cases, production build and whitespace check |
+| Locally verified | Passed | 304 frontend cases on the final combined-parent tree, production build and whitespace check |
 | Repository-verified | Pending exact-head CI/review | See the draft PR checks |
 | Staging-verified | Not established | Matching operated candidate unavailable |
 | Production-qualified | Not established | No release decision |
@@ -72,3 +72,17 @@ The final standard merge of parent `a5b7c2f85df7284aabdb88ca1c695828b5429abd` pr
 
 - **Review findings:** the original sync change had independent read-only review with no blocking issue and a separate 13-case component run. A different agent reviewed import implementation `6c8ffcad7af7a9e83ca84be5e8f80f1e3c5c7e2d`, its nine real-child cases and the initial merge ancestry, with no blocking finding and no duplicated test run. The final parent refresh preserves those frontend blobs. These are agent source reviews, not submitted human GitHub approvals.
 - **Next exact action:** publish the reviewed tested continuation to existing #1041 under an expected-head lease, then inspect exact-head CI and independent maintainer review. Preserve the parent worker-isolation diagnostics and separate backend deadline correction; neither is resolved by this UI patch.
+
+## Final combined-parent synchronization — 6 December 2026
+
+A fresh direct PR readback found #1041 head `489bb40afa4abbca05c9a88970d7276f4a8a0211` dirty against its advancing parent. The normal merge uses that published head as first parent and combined #1050 `323e1a28f6bb79bf40dd5106081155cec8c1e37f` as second parent. It retains both complete progress histories. The FlyWorkspace source and component test blobs are exactly `df481ff3d3f324c5bdba5e175510af56765540c6` and `1a500ceb283de15635dfd9f6a2c9efa63e244198`, unchanged from the reviewed UI head. All runner, lifecycle, stdio, image, policy, shared-client, workflow and schema files are inherited unchanged from the combined parent. The PR is retargeted onto `fix/rukh-fly-runner-context-20261206` so reviewers see the same four bounded task paths.
+
+Executed on the merged tree, with the unchanged dependency lock and existing installed dependencies:
+
+```bash
+npm run test --workspace @shuddho/web-editor
+npm run build --workspace @shuddho/web-editor
+git diff --check 323e1a28f6bb79bf40dd5106081155cec8c1e37f
+```
+
+The frontend suite passed **304 tests**, zero failures, cancellations or skips, in 6.56 seconds; TypeScript and the Vite production build passed. Original command logs are `verification/pr1041-final-integration-tests.log` and `verification/pr1041-final-integration-build.log`; the sealed publication packet is `verification/pr1041-final-integration/`. These checks retain all thirteen existing import/sync cases and the parent's stdio UI coverage; no new test or behavior was added merely to resolve this merge. Independent automated integration review found no blocker: all 258 UI-parent and 265 combined-parent progress sections remain, the source/test blobs match, and the inherited files are unchanged. This is not human maintainer approval. Exact published-head CI remains required. Backend and actual-image evidence belongs to the unchanged #1050 parent and is not reclassified as a new run on this UI head. Hosted staging, qualification, approval and activation boundaries remain unchanged.
