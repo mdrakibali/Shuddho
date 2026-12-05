@@ -19,6 +19,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from scripts.staging_release_evidence import StagingReleaseEvidenceError, _read_rollout_manifest
 from scripts.transaction_chaos_matrix import SCENARIOS, qualify, verify_evidence_files
 
 WORKFLOWS = frozenset(("read", "draft", "goal", "reminder", "worker_restart", "backup_restore", "flag_rollback"))
@@ -36,26 +37,15 @@ def sha256(blob):
     return hashlib.sha256(blob).hexdigest()
 
 
-def _pairs(pairs):
-    output = {}
-    for name, value in pairs:
-        if name in output:
-            raise ValueError("duplicate JSON object key")
-        output[name] = value
-    return output
-
-
 def read_json_file(path):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BYTES:
-        raise ValueError("unsafe/missing/oversized JSON file")
-    data = path.read_bytes()
-    if len(data) > MAX_BYTES:
-        raise ValueError("JSON file size limit")
-    result = json.loads(data, object_pairs_hook=_pairs,
-                        parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite JSON number")))
+    """Return one stable JSON object and the SHA-256 of its original file bytes."""
+    try:
+        result, digest = _read_rollout_manifest(path, max_bytes=MAX_BYTES)
+    except StagingReleaseEvidenceError as exc:
+        raise ValueError(f"unsafe/invalid JSON evidence: {exc}") from exc
     if not isinstance(result, dict):
         raise ValueError("JSON root must be an object")
-    return result, data
+    return result, digest
 
 
 def _time(value):
@@ -188,12 +178,8 @@ def fault_tree_sha256(folder):
     entries = []
     for name in sorted(SCENARIOS):
         path = folder / (name + ".json")
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BYTES:
-            raise ValueError(f"{name}: missing/unsafe fault evidence")
-        data = path.read_bytes()
-        if len(data) > MAX_BYTES:
-            raise ValueError(f"{name}: oversized fault evidence")
-        entries.append({"file": name + ".json", "sha256": sha256(data)})
+        _, digest = read_json_file(path)
+        entries.append({"file": name + ".json", "sha256": digest})
     return sha256(canonical_bytes(entries))
 
 
@@ -230,11 +216,10 @@ def verify_workflow_evidence_files(checkpoint, folder):
         if row.get("evidence_file") != filename:
             errors.append(f"CW-04 {name}: expected evidence_file {filename}")
         try:
-            document, raw = read_json_file(folder / filename)
+            document, digest = read_json_file(folder / filename)
         except (OSError, ValueError, TypeError) as exc:
             errors.append(f"CW-04 {name}: unreadable/unsafe evidence file: {exc}")
             continue
-        digest = sha256(raw)
         tree.append({"file": filename, "sha256": digest})
         if row.get("evidence_sha256") != digest:
             errors.append(f"CW-04 {name}: evidence hash mismatch")
@@ -303,8 +288,8 @@ def qualify_release(*, manifest_path, checkpoint_path, evidence_dir, workflow_ev
                     attestation_path, trusted_public_key, trusted_key_sha256,
                     source_revision, rollout_id):
     try:
-        manifest, manifest_raw = read_json_file(manifest_path)
-        checkpoint, checkpoint_raw = read_json_file(checkpoint_path)
+        manifest, manifest_digest = read_json_file(manifest_path)
+        checkpoint, checkpoint_digest = read_json_file(checkpoint_path)
         witness, _ = read_json_file(attestation_path)
         if trusted_public_key.is_symlink() or not trusted_public_key.is_file() or trusted_public_key.stat().st_size > 8192:
             raise ValueError("unsafe/missing reviewer public key")
@@ -317,15 +302,22 @@ def qualify_release(*, manifest_path, checkpoint_path, evidence_dir, workflow_ev
         errors += workflow_errors
         if errors or workflow_tree is None:
             return errors or ["CW-04 workflow evidence incomplete"]
+        # These exact digests were matched to the parsed fault-file snapshots by
+        # verify_evidence_files above. Reopening the paths here could bind the
+        # witness to different bytes from those whose identities were checked.
+        fault_tree = sha256(canonical_bytes([
+            {"file": row["evidence_file"], "sha256": row["evidence_sha256"]}
+            for row in sorted(manifest["scenarios"], key=lambda row: row["id"])
+        ]))
         timestamps = [_time(item.get("observed_at")) for item in manifest["scenarios"] + checkpoint["workflows"]]
         # Only frozen API/worker deployments define the release witness clock.
         timestamps += [_time(checkpoint["deployments"][role].get("observed_at"))
                        for role in ("api", "worker")]
         latest = max((t for t in timestamps if t is not None), default=None)
         return verify_witness(witness, pem=pem, trusted_key_sha256=trusted_key_sha256,
-                              manifest_sha256=sha256(manifest_raw),
-                              checkpoint_sha256=sha256(checkpoint_raw),
-                              tree_sha256=fault_tree_sha256(evidence_dir),
+                              manifest_sha256=manifest_digest,
+                              checkpoint_sha256=checkpoint_digest,
+                              tree_sha256=fault_tree,
                               workflow_tree_sha256=workflow_tree,
                               source_revision=source_revision, rollout_id=rollout_id,
                               latest_observation=latest)
