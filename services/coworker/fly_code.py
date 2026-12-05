@@ -358,6 +358,10 @@ class FlyCodeService(FlyRepositoryTestsMixin):
                 files,
                 repair_context=repair_context,
             )
+            if repair_context and repair_context.get("profile") == "python_stdio_v1":
+                oracle_path = repair_context["test_evidence"]["case_manifest_path"]
+                if any(validate_fly_path(change.path) == oracle_path for change in output.changes):
+                    raise CoworkerError("fly_repair_oracle_change", "Automatic repair must preserve the original case manifest. Review any new test expectations as a separate workspace change.", 409)
             snapshot, summaries = self._make_snapshot(proposal_id, payload.instruction, workspace, output)
             patch_bytes = canonical_json(snapshot)
             if len(patch_bytes) > self.settings.fly_max_patch_bytes:

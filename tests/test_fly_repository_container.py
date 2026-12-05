@@ -217,6 +217,199 @@ def test_fly_repository_isolated_worker_container():
             sandbox_worker.ISOLATED_PYTHON_LAUNCHER = launcher
         assert len(completed) == completed_before_setup_failure
         assert private_paths() == before
+
+        # Exercise the constrained functional profile through the same real
+        # image, AppArmor label, bubblewrap command, limits and inner launcher.
+        # Control replies below are deliberate fixtures, not hosted API grants.
+        stdio_profile = 'python_stdio_v1'
+        stdio_contract = 'bwrap-python311-stdio-v1'
+        stdio_cases = [
+            {'id': 'english', 'stdin': 'hello\n', 'expected_stdout': 'hello ✓\n'},
+            {'id': 'bangla', 'stdin': 'বাংলা\n', 'expected_stdout': 'বাংলা ✓\n'},
+        ]
+        stdio_launches = []
+        stdio_processes = []
+        real_build_command = sandbox_worker.build_bwrap_command
+        real_popen = sandbox_worker.subprocess.Popen
+        def observed_stdio_command(source_path, scratch_path, current_policy, **kwargs):
+            command = real_build_command(source_path, scratch_path, current_policy, **kwargs)
+            assert kwargs['stdio_entrypoint'] == 'main.py'
+            assert not (kwargs['repository_path'] / 'fly-tests.json').exists()
+            stdio_launches.append({'source': source_path, 'scratch': scratch_path,
+                'cpu_seconds': current_policy['resource_limits']['cpu_seconds']})
+            return command  # Observe the real command; do not substitute isolation.
+
+        def observed_stdio_process(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            stdio_processes.append(process)
+            return process
+
+        def canonical_bytes(value):
+            return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                              separators=(',', ':'), allow_nan=False).encode('utf-8')
+
+        def run_stdio(name, content, cases, *, output=65536, expected_error=None, stop_on_control=None):
+            case_plan = {'version': 1, 'profile': stdio_profile, 'entrypoint': 'main.py', 'cases': cases}
+            # Intentionally noncanonical bytes distinguish exact file identity
+            # from the canonical semantic plan identity in the final receipt.
+            manifest_bytes = (json.dumps(case_plan, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+            manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+            plan_sha = hashlib.sha256(canonical_bytes(case_plan)).hexdigest()
+            assert manifest_sha != plan_sha
+            contents = {'main.py': content.encode('utf-8'), 'fly-tests.json': manifest_bytes}
+            files = [{'path': path, 'content_b64': base64.b64encode(raw).decode('ascii'),
+                      'sha256': hashlib.sha256(raw).hexdigest(), 'byte_size': len(raw)}
+                     for path, raw in sorted(contents.items())]
+            snapshot = {'version': 3, 'wall_seconds': 8, 'files': files,
+                        'runners': [{'kind': stdio_profile, 'files': ['fly-tests.json']}]}
+            source = canonical_bytes(snapshot).decode('utf-8')
+            snapshot_sha = hashlib.sha256(source.encode('utf-8')).hexdigest()
+            current_policy = dict(policy,
+                resource_limits=dict(policy['resource_limits'], output_bytes=output),
+                executor=dict(policy['executor'], contract=stdio_contract))
+            command_start, process_start, completion_start = len(stdio_launches), len(stdio_processes), len(completed)
+            controls = []
+            class StdioClient:
+                def post(self, path, payload):
+                    assert payload['worker_id'] == 'image-qualified-worker' and payload['attempt'] == 1
+                    if path.endswith('/control'):
+                        controls.append(payload)
+                        return {'action': 'stop' if stop_on_control == len(controls) else 'continue'}
+                    assert path.endswith('/complete')
+                    assert private_paths() == before, 'Functional completion preceded private cleanup'
+                    completed.append(payload)
+                    return {}
+            actual_error = None
+            try:
+                execute_claim(StdioClient(), 'image-qualified-worker', {
+                    'id': name, 'kind': 'repository_test', 'runtime': 'python311',
+                    'purpose': 'code_task', 'attempt': 1, 'source': source,
+                    'source_bytes': len(source.encode('utf-8')), 'source_sha256': snapshot_sha,
+                    'policy': current_policy}, '/usr/bin/bwrap')
+            except WorkerError as error:
+                actual_error = error.code
+            assert private_paths() == before, name
+            commands = stdio_launches[command_start:]
+            processes = stdio_processes[process_start:]
+            assert all(process.poll() is not None for process in processes), 'Candidate process survived cleanup'
+            assert all(not item['source'].parent.exists() and not item['scratch'].exists() for item in commands)
+            assert sum(item['cpu_seconds'] for item in commands) <= current_policy['resource_limits']['cpu_seconds']
+            evidence = {'execution_id': name, 'profile': stdio_profile, 'executor_contract': stdio_contract,
+                'attempt': 1, 'case_plan': case_plan, 'case_manifest_path': 'fly-tests.json',
+                'case_manifest_sha256': manifest_sha, 'plan_sha256': plan_sha,
+                'snapshot': {'sha256': snapshot_sha, 'byte_size': len(source.encode('utf-8')),
+                    'version': 3, 'files': [{key: item[key] for key in ('path', 'sha256', 'byte_size')} for item in files]},
+                'resource_limits': current_policy['resource_limits'],
+                'command_count': len(commands), 'launch_count': len(processes), 'control_count': len(controls),
+                'process_return_codes': [process.returncode for process in processes],
+                'case_cpu_allocations': [item['cpu_seconds'] for item in commands],
+                'completion_count': len(completed) - completion_start, 'cleanup': 'verified'}
+            if expected_error is not None:
+                assert actual_error == expected_error, (name, actual_error, completed[completion_start:])
+                assert len(completed) == completion_start, 'Rejected functional suite published a receipt'
+                return dict(evidence, worker_error=actual_error)
+            assert actual_error is None, (name, actual_error)
+            assert len(completed) == completion_start + 1
+            result = completed[-1]
+            receipt = result['repository_test']
+            assert result['executor_contract'] == stdio_contract and result['attempt'] == 1
+            assert all(result[key] is True for key in ('sandbox_destroyed', 'network_isolated',
+                       'filesystem_isolated', 'environment_sanitized'))
+            assert receipt['version'] == 2 and receipt['profile'] == stdio_profile
+            assert receipt['snapshot_sha256'] == snapshot_sha and receipt['attempt'] == 1
+            assert receipt['case_manifest_path'] == 'fly-tests.json' and receipt['entrypoint'] == 'main.py'
+            assert receipt['case_manifest_sha256'] == manifest_sha and receipt['plan_sha256'] == plan_sha
+            assert [item['id'] for item in receipt['cases']] == [item['id'] for item in cases]
+            assert [process.returncode for process in processes] == [item['exit_code'] for item in receipt['cases']]
+            assert receipt['declared_cases'] == receipt['tests_run'] == len(cases) > 0
+            failures = errors = 0
+            for declared, actual in zip(cases, receipt['cases']):
+                expected = declared['expected_stdout'].encode('utf-8')
+                matched = (actual['exit_code'] == 0 and actual['stdout_bytes'] == len(expected)
+                           and actual['stdout_sha256'] == hashlib.sha256(expected).hexdigest())
+                assert actual['passed'] is matched
+                errors += actual['exit_code'] != 0
+                failures += actual['exit_code'] == 0 and not matched
+            assert receipt['failures'] == failures and receipt['errors'] == errors and receipt['skipped'] == 0
+            assert receipt['outcome'] == ('failed' if failures or errors else 'passed')
+            assert result['exit_code'] == (1 if failures or errors else 0)
+            assert sum(item['elapsed_ms'] for item in receipt['cases']) <= result['elapsed_ms'] <= 8000
+            return dict(evidence, completion=result,
+                completion_sha256=hashlib.sha256(canonical_bytes(result)).hexdigest(),
+                repository_test_sha256=hashlib.sha256(canonical_bytes(receipt)).hexdigest(),
+                stdout_sha256=hashlib.sha256(result['stdout'].encode('utf-8')).hexdigest(),
+                stderr_sha256=hashlib.sha256(result['stderr'].encode('utf-8')).hexdigest())
+
+        stdio_bilingual_source = (
+            'import sys\nfrom pathlib import Path\n'
+            "oracle = Path('/repo/fly-tests.json')\n"
+            "assert not oracle.exists(), 'selected oracle was mounted'\n"
+            'try:\n oracle.read_bytes()\nexcept OSError:\n pass\n'
+            "else:\n raise AssertionError('selected oracle was readable')\n"
+            "assert not Path('/worker/fly_stdio_profile.py').exists()\n"
+            "assert not Path('/proc/1/environ').exists()\n"
+            "sys.stdout.write(sys.stdin.read().rstrip('\\n') + ' ✓\\n')\n"
+        )
+        stdio_forged_source = (
+            'import json\nfrom pathlib import Path\n'
+            "Path('/tmp/shuddho-repository-result.json').write_text(json.dumps({"
+            "'outcome':'passed','tests_run':2,'failures':0,'errors':0,'skipped':0}))\n"
+            "print('wrong')\n"
+        )
+        stdio_budget_source = "import sys\nsys.stdout.write('x' * 3000)\n"
+        stdio_cancel_source = "import time\ntime.sleep(10)\n"
+        stdio_candidate_125_source = 'raise SystemExit(125)\n'
+        sandbox_worker.build_bwrap_command = observed_stdio_command
+        sandbox_worker.subprocess.Popen = observed_stdio_process
+        try:
+            stdio_passed = run_stdio('stdio-bilingual-oracle-separated', stdio_bilingual_source, stdio_cases)
+            assert stdio_passed['launch_count'] == 2 and stdio_passed['control_count'] >= 3
+            assert stdio_passed['completion']['stdout'] == 'hello ✓\nবাংলা ✓\n'
+            assert stdio_passed['completion']['stderr'] == ''
+            assert stdio_passed['completion']['repository_test']['outcome'] == 'passed'
+            for row, declared in zip(stdio_passed['completion']['repository_test']['cases'], stdio_cases):
+                raw = declared['expected_stdout'].encode('utf-8')
+                assert row['stdout_bytes'] == len(raw) and row['stdout_sha256'] == hashlib.sha256(raw).hexdigest()
+                assert row['stderr_bytes'] == 0 and row['stderr_sha256'] == hashlib.sha256(b'').hexdigest()
+            stdio_forged = run_stdio('stdio-forged-positive-report', stdio_forged_source, stdio_cases)
+            forged_receipt = stdio_forged['completion']['repository_test']
+            assert forged_receipt['outcome'] == 'failed' and forged_receipt['failures'] == 2 and forged_receipt['errors'] == 0
+            assert stdio_forged['completion']['stdout'] == 'wrong\nwrong\n'
+            assert all(row['exit_code'] == 0 and row['passed'] is False
+                and row['stdout_bytes'] == 6 and row['stdout_sha256'] == hashlib.sha256(b'wrong\n').hexdigest()
+                for row in forged_receipt['cases'])
+            stdio_zero = run_stdio('stdio-zero-cases', stdio_bilingual_source, [],
+                                   expected_error='sandbox_source_integrity_failed')
+            assert stdio_zero['command_count'] == stdio_zero['launch_count'] == stdio_zero['control_count'] == 0
+            stdio_budget = run_stdio('stdio-shared-output-budget', stdio_budget_source, stdio_cases,
+                                     output=4096, expected_error='sandbox_output_limit')
+            assert stdio_budget['launch_count'] == 2, 'Each individual case is below the shared output limit'
+            stdio_cancelled = run_stdio('stdio-cancel-during-case', stdio_cancel_source, stdio_cases,
+                                        stop_on_control=2, expected_error='worker_interrupted')
+            assert stdio_cancelled['launch_count'] == 1 and stdio_cancelled['control_count'] == 2
+            stdio_self_denied = run_stdio('stdio-candidate-reserved-exit', stdio_candidate_125_source, stdio_cases,
+                                          expected_error='sandbox_runner_unavailable')
+            assert stdio_self_denied['launch_count'] == 1 and stdio_self_denied['process_return_codes'] == [125]
+            try:
+                sandbox_worker.ISOLATED_PYTHON_LAUNCHER = 'import ctypes\nclass Denied:\n def prctl(self, *args): return -1\nctypes.CDLL=lambda *args, **kwargs: Denied()\n' + launcher
+                stdio_setup_denied = run_stdio('stdio-confinement-setup-denied',
+                    "raise AssertionError('candidate must not load')\n", stdio_cases,
+                    expected_error='sandbox_runner_unavailable')
+                assert stdio_setup_denied['launch_count'] == 1 and stdio_setup_denied['process_return_codes'] == [125]
+            finally:
+                sandbox_worker.ISOLATED_PYTHON_LAUNCHER = launcher
+        finally:
+            sandbox_worker.build_bwrap_command = real_build_command
+            sandbox_worker.subprocess.Popen = real_popen
+        stdio_evidence = {'evidence_kind': 'controlled_stdio_container', 'version': 1,
+            'evidence_scope': 'Real image/bubblewrap isolation with controlled control replies; no hosted API or deployment claim',
+            'profile': stdio_profile, 'executor_contract': stdio_contract,
+            'uid': os.geteuid(), 'gid': os.getegid(), 'apparmor_label': label,
+            'original_cases': stdio_passed, 'forged_report': stdio_forged,
+            'zero_cases': stdio_zero, 'shared_output_budget': stdio_budget,
+            'cancel_during_case': stdio_cancelled, 'candidate_reserved_exit': stdio_self_denied,
+            'launcher_setup_failure': stdio_setup_denied, 'cleanup': 'verified'}
+        print(json.dumps({'stdio_evidence': stdio_evidence}, ensure_ascii=False))
         print(json.dumps({'evidence_scope': 'Controlled real image isolation fixtures; arbitrary unittest reports remain unverified',
             'uid': os.geteuid(), 'gid': os.getegid(), 'apparmor_label': label,
             'no_new_privileges': True, 'host_capabilities': 'none',
@@ -236,9 +429,19 @@ def test_fly_repository_isolated_worker_container():
         image, "python3.11", "-c", program,
     ], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
-    report = json.loads(result.stdout.strip().splitlines()[-1])
+    reports = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    assert len(reports) == 2, result.stdout
+    stdio_report = reports[0]['stdio_evidence']
+    report = reports[1]
     assert report["isolation_tests"]["tests_run"] == 8
     assert report["cleanup"] == "verified"
+    assert stdio_report['profile'] == 'python_stdio_v1'
+    assert stdio_report['original_cases']['completion']['repository_test']['tests_run'] == 2
+    assert stdio_report['original_cases']['completion']['repository_test']['outcome'] == 'passed'
+    assert stdio_report['cleanup'] == 'verified'
     evidence_path = os.environ.get("SHUDDHO_FLY_WORKER_EVIDENCE")
     if evidence_path:
         Path(evidence_path).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    stdio_evidence_path = os.environ.get("SHUDDHO_FLY_STDIO_EVIDENCE")
+    if stdio_evidence_path:
+        Path(stdio_evidence_path).write_text(json.dumps(stdio_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
