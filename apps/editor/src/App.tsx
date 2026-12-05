@@ -80,6 +80,7 @@ export default function App() {
   const [savedDocumentName, setSavedDocumentName] = useState("");
   const [saveStatus, setSaveStatus] = useState("");
   const [saveError, setSaveError] = useState("");
+  const [handoffError, setHandoffError] = useState("");
   const [pendingSavedDocument, setPendingSavedDocument] = useState<PendingSavedDocument | null>(null);
   const handoffAttempt = useRef<HandoffAttempt | null>(null);
   const saveAttempt = useRef<SaveAttempt | null>(null);
@@ -94,6 +95,7 @@ export default function App() {
     if (currentEditorText.current !== value) {
       currentEditorText.current = value;
       draftGeneration.current++;
+      setHandoffError("");
     }
     setEditorText(value);
     if (pendingSavedDocumentRef.current?.text === value) return;
@@ -164,6 +166,7 @@ export default function App() {
   useEffect(() => {
     const userId = session?.user.id ?? null;
     draftGeneration.current++;
+    setHandoffError("");
     const previousId = previousUserId.current;
     if (previousId && previousId !== userId && typeof window !== "undefined") {
       try {
@@ -461,6 +464,7 @@ export default function App() {
     setLibraryError("");
     setNotice("");
     setSaveError("");
+    setHandoffError("");
     try {
       const detail = await client.artifact(artifactId);
       if ((hints?.conversationId && hints.conversationId !== detail.origin.conversation_id)
@@ -540,6 +544,7 @@ export default function App() {
     setSavedDocumentName("");
     setSaveStatus("");
     setSaveError("");
+    setHandoffError("");
     setNotice("");
     setDocumentsError("");
     setLibraryView("documents");
@@ -568,6 +573,7 @@ export default function App() {
     setDocumentsError("");
     setNotice("");
     setSaveError("");
+    setHandoffError("");
     try {
       const content = await client.readTextDocument(source);
       if (activeUserId.current !== userId || draftGeneration.current !== generation) return false;
@@ -742,12 +748,12 @@ export default function App() {
   async function sendToCoworker() {
     if (!coworkerEnabled || busy) return;
     if (!client || !session) {
-      setNotice("Sign in to Coworker in a new tab, then return here. Your editor text will remain in this tab.");
+      setHandoffError("Sign in to Coworker in a new tab, then return here. Your editor text will remain in this tab.");
       return;
     }
     const content = editorText.trim();
     if (!content) {
-      setLibraryError("Add some text to the editor before sending it to Coworker.");
+      setHandoffError("Add some text to the editor before sending it to Coworker.");
       return;
     }
 
@@ -762,7 +768,7 @@ export default function App() {
     const origin = { conversationId: originConversationId, projectId: originProjectId, artifactId: originArtifactId };
     const fingerprint = JSON.stringify({ userId, text: editorText, filename, origin, openedArtifactId });
     setBusy("handoff");
-    setLibraryError("");
+    setHandoffError("");
     setNotice("");
     try {
       // Validate the destination before uploading anything or creating server records.
@@ -795,7 +801,7 @@ export default function App() {
       else destination.searchParams.delete("project");
       window.location.assign(destination.toString());
     } catch (error) {
-      if (activeUserId.current === userId) setLibraryError(error instanceof Error ? error.message : "The handoff could not be completed.");
+      if (activeUserId.current === userId) setHandoffError(error instanceof Error ? error.message : "The handoff could not be completed.");
     } finally {
       if (activeUserId.current === userId) setBusy("");
     }
@@ -829,6 +835,7 @@ export default function App() {
                 {coworkerEnabled && <>
                   {saveStatus && <span className="rukh-editor-save-status" role="status">{saveStatus}</span>}
                   {saveError && <span className="rukh-editor-save-error" role="alert">{saveError}</span>}
+                  {handoffError && <span className="rukh-editor-save-error" role="alert">{handoffError}</span>}
                   <button type="button" className="rukh-save-workspace-button" onClick={() => void saveToWorkspace()}
                     disabled={!editorText.trim() || Boolean(busy) || saveStatus === "Verifying saved copy…" || (Boolean(savedDocumentId) && saveStatus === "Saved to workspace")}
                     aria-label="Save editor copy to workspace">

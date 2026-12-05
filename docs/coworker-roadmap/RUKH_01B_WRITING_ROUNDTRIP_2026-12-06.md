@@ -68,6 +68,24 @@ The workflow now explicitly collects both Writing backend modules with the manda
 
 `node --test apps/web-editor/test/writing-roundtrip-browser.test.mjs` could not start Chromium locally: the available `/usr/bin/chromium` is a wrapper whose underlying binary is absent, and the Playwright cache is empty. The normal supported `npx playwright install chromium --only-shell` request returned HTTP 403, “Site Unavailable.” No alternate download route was used. No browser passes, visual qualification, or exact-head hosted CI are claimed from that attempt. The existing hosted CI job already installs Chromium; it must execute the new suite on the published head.
 
+### 6 December follow-up — visible handoff recovery errors
+
+Fresh review of [PR #1038](https://github.com/rumman52/Shuddho/pull/1038), head `dadcf705d2fea3bda57a956afe4ab1a6dc107718` (tree `74c3c7b63cf722918e393ff41234238037615d65`), found a user-visible recovery defect. [Its actual Chromium job](https://github.com/rumman52/Shuddho/actions/runs/47557188380/job/145790051683) ran all seven Writing route cases: five passed and two failed waiting for visible lost-response/project-conflict alerts. Handoff errors were stored in `libraryError`, whose alerts were inside the closed Recent files panel and the hidden Documents dashboard. The original React assertions counted those hidden alerts.
+
+The bounded correction gives handoff errors their own state and exposes an alert beside the active editor's Send control. A retry clears that operation's previous error; editing, opening another source/artifact, creating a new draft, or changing owner clears stale handoff feedback. The existing owner fence still rejects asynchronous results from the previous account. Save errors keep their existing visible path. No handoff identity, source validation, project revision check, message append, or navigation rule changes; the seven browser cases retain their original assertions.
+
+| Fresh command/evidence | Result |
+| --- | --- |
+| `node --test apps/editor/test/editor-roundtrip.test.mjs`, visibility regressions before the correction | 7 failed, 19 passed, 0 skipped; every failure observed empty accessible alert text. |
+| Same focused App suite after the correction | 26 passed, 0 failed, 0 skipped. |
+| `npm run test --workspace @rukh/editor` | 37 passed, 0 failed, 0 skipped, including the 26 App cases. |
+| `npm run build --workspace @rukh/editor` and `npm run build --workspace @shuddho/web-editor` | Both passed; the existing standalone-editor bundle-size warning remains nonfatal. |
+| `git diff --check` | Passed. |
+
+The focused cases now exclude alerts under hidden/ARIA-hidden ancestors and closed details panels. They require visible lost-response, changed-project, and interrupted-draft feedback; recovery still produces one upload, conversation, and message. Changed-project handoff still appends no message and performs no navigation. New cases also cover successful retry, edit/new-document/owner error resets, and visible save failure with immutable-version reuse on retry. The owner-reset case resumes that owner's existing draft, so it does not rely on the New document reset.
+
+The local system Chromium wrapper and the supported isolated Playwright installation were tried again; the binary remains missing and the download returned HTTP 403. These startup failures are not product RED or browser qualification. The existing PR must receive this correction and pass the unchanged actual Chromium suite on its new exact head; the stacked 01C PR must inherit that parent correction before its own fresh qualification. This follow-up does not claim hosted GREEN, independent human approval, staging evidence, or activation.
+
 ## Boundaries, rollback, and remaining owner action
 
 - Existing authentication, owner/version checks, private storage, upload bounds and timeouts are retained. Uploaded bytes and artifact content remain untrusted source data, never permission for external work.

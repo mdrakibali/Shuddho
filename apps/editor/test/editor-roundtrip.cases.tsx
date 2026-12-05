@@ -3,7 +3,7 @@ import test from "node:test";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import React from "react";
-import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 import Editor from "../src/App";
 import { CoworkerClient, WorkspaceError } from "../../web-editor/src/coworker/client";
 
@@ -16,6 +16,17 @@ const storage = () => {
   const values = new Map<string, string>();
   return { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); }, removeItem: (key: string) => { values.delete(key); } };
 };
+
+function visibleAlertText(tree: ReactTestRenderer): string {
+  // The renderer includes hidden panels. They cannot satisfy an accessible recovery alert.
+  return tree.root.findAllByProps({ role: "alert" }).filter(node => {
+    for (let ancestor: ReactTestInstance | null = node; ancestor; ancestor = ancestor.parent) {
+      if (ancestor.props.hidden || ancestor.props["aria-hidden"] === true || ancestor.props["aria-hidden"] === "true"
+        || (ancestor.type === "details" && !ancestor.props.open)) return false;
+    }
+    return true;
+  }).flatMap(node => node.children).join(" ");
+}
 
 async function withEditor(options: { search?: string; existing?: boolean; loseMessage?: boolean; loseUpload?: boolean; loseCreate?: boolean; loseLink?: "conversation" | "document"; pauseUpload?: boolean; stale?: "unrelated" | "changed"; unavailableArtifact?: boolean } = {}, run: (fixture: any) => Promise<void>) {
   const originals = { window: globalThis.window, fetch: globalThis.fetch };
@@ -192,9 +203,55 @@ test("Writing App reload after a lost message response replays all accepted iden
   await withEditor({ loseMessage: true }, async f => {
     await f.newDocument(); await f.text("Interrupted draft"); await f.click("rukh-handoff-button");
     assert.equal(f.state.appends, 1); assert.equal(f.state.destinations.length, 0);
+    assert.match(visibleAlertText(f.tree), /message response lost/i);
     await f.remount(); await f.click("rukh-handoff-button");
     assert.equal(f.state.destinations.length, 1);
     assert.equal(f.state.uploads, 1); assert.equal(f.state.creates, 1); assert.equal(f.state.appends, 1);
+  });
+});
+
+test("Writing App clears visible handoff feedback after a successful retry", async () => {
+  await withEditor({ loseMessage: true }, async f => {
+    await f.newDocument(); await f.text("Retry this exact handoff"); await f.click("rukh-handoff-button");
+    assert.match(visibleAlertText(f.tree), /message response lost/i);
+    assert.equal(f.state.destinations.length, 0);
+    await f.click("rukh-handoff-button");
+    assert.equal(visibleAlertText(f.tree), "");
+    assert.equal(f.state.destinations.length, 1);
+    assert.equal(f.state.uploads, 1); assert.equal(f.state.creates, 1); assert.equal(f.state.appends, 1);
+  });
+});
+
+for (const change of ["edit", "new document", "owner"] as const) {
+  test(`Writing App clears a previous handoff error when its ${change} context changes`, async () => {
+    await withEditor({ loseMessage: true }, async f => {
+      await f.newDocument(); await f.text("Earlier handoff"); await f.click("rukh-handoff-button");
+      assert.match(visibleAlertText(f.tree), /message response lost/i);
+      if (change === "edit") await f.text("A different draft");
+      else if (change === "owner") {
+        f.sessionStorage.setItem("rukh-editor-draft:owner-b", JSON.stringify({ text: "Owner B's existing draft" }));
+        await f.switchOwner("owner-b");
+        await act(async () => { f.tree.root.findAllByType("button").find((node: ReactTestInstance) => node.children.join("") === "Continue editing")!.props.onClick(); });
+        assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "Owner B's existing draft");
+      } else {
+        await f.click("rukh-editor-back-button");
+        await f.newDocument();
+      }
+      assert.equal(visibleAlertText(f.tree), "");
+      assert.equal(f.state.destinations.length, 0);
+    });
+  });
+}
+
+test("Writing App keeps save failures visible and reuses the accepted version on retry", async () => {
+  await withEditor({ loseUpload: true }, async f => {
+    await f.newDocument(); await f.text("Retry this exact save"); await f.click("rukh-save-workspace-button");
+    assert.match(visibleAlertText(f.tree), /upload response lost/i);
+    assert.equal(f.state.destinations.length, 0);
+    await f.click("rukh-save-workspace-button");
+    assert.equal(visibleAlertText(f.tree), "");
+    assert.equal(f.state.uploads, 1); assert.equal(f.state.creates, 0); assert.equal(f.state.appends, 0);
+    assert.equal(f.tree.root.findByProps({ className: "rukh-save-workspace-button" }).children.join(""), "Saved");
   });
 });
 
@@ -242,8 +299,7 @@ test("Writing App conflicts if a stale revision changed the project context", as
   await withEditor({ stale: "changed" }, async f => {
     await f.newDocument(); await f.text("Project handoff"); await f.click("rukh-handoff-button");
     assert.equal(f.state.appends, 0); assert.equal(f.state.destinations.length, 0);
-    const errors = f.tree.root.findAllByProps({ role: "alert" }).flatMap((node: any) => node.children).join(" ");
-    assert.match(errors, /project.*changed|changed.*project/i);
+    assert.match(visibleAlertText(f.tree), /project.*changed|changed.*project/i);
   });
 });
 
@@ -347,6 +403,7 @@ test("Writing App pauses a handoff if the editor changes while its immutable upl
     assert.equal(f.state.creates, 0); assert.equal(f.state.appends, 0); assert.equal(f.state.destinations.length, 0);
     assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "New text to review first");
     assert.equal(f.tree.root.findByProps({ className: "rukh-save-workspace-button" }).props.disabled, false);
+    assert.match(visibleAlertText(f.tree), /editor changed during this handoff/i);
   });
 });
 

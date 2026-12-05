@@ -6,6 +6,12 @@ Real context and routing regressions fail before their corrections. Final focuse
 
 01B owns the rendered Writing round trip and authoritative artifact origin. Connected-read grant selection is not present in reviewed chat and is not claimed here. Hosted Chromium remains required because the local browser download returned HTTP 403. Package 02/operator owns matching operated staging; repository qualification, staging, production qualification and activation remain separate. No live provider calls, external sends, deployments or capability activation occurred.
 
+## 6 December 2026 — Rukh 01B visible handoff recovery (Asia/Dhaka)
+
+Fresh review of existing [PR #1038](https://github.com/rumman52/Shuddho/pull/1038), head `dadcf705d2fea3bda57a956afe4ab1a6dc107718`, found two failures in its seven-case [actual Chromium Writing job](https://github.com/rumman52/Shuddho/actions/runs/47557188380/job/145790051683). Lost-response and changed-project errors were written only to hidden library/dashboard alerts. The existing 01B slice now renders separate handoff feedback beside Send and resets it on retry or draft/source/owner changes. Project/version/owner checks and the browser assertions remain unchanged; no duplicate PR or new authority is introduced.
+
+Fresh focused RED: 7 failed / 19 passed / 0 skipped because accessible alert text was empty. GREEN: 26 actual App cases, then all 37 editor tests, zero skips; both editor and public web production builds passed. Recovery still reuses one accepted version/conversation/message; a changed project still appends and navigates zero times; save failures remain visible and recover without another upload. Owner reset is exercised by resuming the next owner's existing draft. The local Chromium wrapper lacks its binary and the supported isolated Playwright download returned HTTP 403, so no local browser pass is claimed. See the [01B contract follow-up](RUKH_01B_WRITING_ROUNDTRIP_2026-12-06.md#6-december-follow-up--visible-handoff-recovery-errors). Next: review and publish this fix to the existing 01B branch, merge the parent correction into stacked 01C, and require fresh exact-head Chromium GREEN before continuing qualification. No staging, paid-provider, production or activation evidence is claimed.
+
 ## 6 December 2026 — Rukh 01B Writing round trips (Asia/Dhaka)
 
 Base `6eed8b6206e48e69e6acb2df120baa18dea9e9c2`; branch `fix/rukh-01b-writing-roundtrip-20261206`. Writing now verifies and links the saved private document and intended conversation to the project before navigation. Its owner-scoped same-tab recovery preserves upload, conversation and message request identities. A new owner-checked artifact metadata route resolves the producing conversation/project from existing run/message/resource links, so valid old artifacts open independently of the twelve-item recent list; incorrect URL hints and unavailable origins fail explicitly. Saved copies are rechecked by exact document/version/SHA-256. No schema, runtime ledger, provider policy or capability flag changed.
@@ -21,6 +27,20 @@ Base `6eed8b6206e48e69e6acb2df120baa18dea9e9c2`; branch `fix/rukh-01a-runtime-re
 Seven new real-entry regressions reproduced the missing-import failure, then passed after the correction: English/Bangla document retry, one persisted task/receipt/export, failed-attempt usage, completed Temporal-activity replay, exhaustion and cancellation/deadline/terminal transitions between attempts. The original 81 reliability/recovery/finality cases pass with zero skips; the combined run passes 88 tests with zero skips and both mandatory module gates. The paired real Temporal Runtime v3 document-to-email workflow also passes (2 cases, zero skips); its transient variant failed before the fix because Temporal recovered the activity without the expected durable tool-retry record. Focused and Temporal mandatory JUnit gates pass. Independent source review requested stronger language evidence; the focused tests now inspect exact language, owner-scoped stored-byte checksums and actual English/Bangla DOCX content.
 
 Source implemented on the review branch; final-head repository CI and independent maintainer review remain pending. These cases use real SQLite persistence, native private exports and the local Temporal engine with simulated paid models. Hosted staging remains with the authorized Package 02 operator; no paid-provider quality, operated PostgreSQL race/restart qualification, production qualification or activation is claimed. No schema, capability flag, provider scope, deployment, external action or governance setting changed.
+
+## 6 December 2026 — WP03 Task F final-main synchronization (Asia/Dhaka)
+
+PR #1027 branch `fix/wp03-golden-schema-boundary` now includes current main `6eed8b6206e48e69e6acb2df120baa18dea9e9c2` after former head `d497ddfeb68ca3503baf86f792cff54741aac551`. The merge preserved the Days 3–6 source Alembic-head check and the newer Day 7 stored-schedule-revision changes. No conflict or new runtime behavior was introduced. The local merged tree passed 953 Days 3–6, migration-alignment, scheduled-profile and two-day-gate tests with zero skips; all four required-module JUnit gates passed. Exact new-head GitHub CI and independent maintainer approval remain required; see the PR for the immutable commit and checks.
+
+A fresh Package 02 read-only inventory still shows staging PostgreSQL 17.11 at `0070`, zero users and workers, and an empty private bucket. The API remains on its 14 November source. Hosted golden-workflow evidence remains `BLOCKED_OPERATOR`; this branch synchronization does not integrate the PR into main or establish deployment, migration, provider execution or a freeze.
+
+## 5 December 2026 — WP03 Task F golden workflow schema verification (Asia/Dhaka)
+
+Base `8a03eeab5ec5e47a41fd0232de26813d52d30d22`, branch `fix/wp03-golden-schema-boundary`. The Days 3–6 verifier previously accepted a frozen database revision whenever the supplied receipts agreed, even if they all named staging's `0070` or a revision absent from source. It now reuses the checked-in Alembic graph to require the unique head of the reviewed source checkout. An unavailable or ambiguous graph and a stale or unknown revision stop the verifier before it writes a result.
+
+RED reproduced six failures, including a CLI invocation that wrote a consistent result for 0070. GREEN passed 599 receipt and migration alignment tests with zero skips. The operator runbook now requires validating from the frozen source checkout. GitHub CI and independent review are recorded in the PR.
+
+Read-only staging inventory confirmed PostgreSQL 17.11, Alembic 0070, a private bucket and zero Auth users or persistent workers. Hosted Day 3/6 execution remains `BLOCKED_OPERATOR` pending the approved aligned deployment, two synthetic owners, protected credentials and the authorized worker. The local result is a receipt consistency check.
 
 ## 5 December 2026 — WP03 Task D private owner receipts (Asia/Dhaka)
 
@@ -45,6 +65,14 @@ Base `dffb627d1e34a78162d6d2ef993a55a0dbc87a10`, branch `fix/wp03-day7-occurrenc
 Local RED reproduced 23 failures. The combined scheduled-profile, two-day gate, automation history, release-freeze and restored-API suite passed 614 tests with zero skips. The lightweight CI environment passed both receipt modules (354 tests, zero skips), including the guard that rejects a revision or schedule mismatch before the pause request. See the PR for the published head and hosted checks.
 
 Hosted Task E remains `BLOCKED_OPERATOR` pending a schema-aligned candidate and persistent worker, protected staging credentials, two authorized synthetic owners, and owner approval to capture two consecutive natural Temporal firings and the following paused opportunity. Match the recorded schedule identity to the authenticated Temporal audit histories for each natural firing.
+
+## 5 December 2026 — WP03 Task B full restored private object readback (Asia/Dhaka)
+
+Base `6eed8b6206e48e69e6acb2df120baa18dea9e9c2`, branch `fix/wp03-live-restored-object-inventory`. The final backup/restore verifier revalidated the local archive but reread only the synthetic PDF from isolated storage. A missing, extra or same-size corrupted target object outside that probe could leave the gate passing. The verifier now checks the approved target's complete key and byte-size inventory, rehashes every restored object, and checks for inventory changes during the readback. The object restore command shares these checks and still verifies S3 metadata. The final report continues to use hashes and counts.
+
+Local RED reproduced seven failures. The locked Day 2 suites passed 838 tests with zero skips, and the lightweight lane passed 46 with zero skips. Both disposable loopback PostgreSQL 17.11 and 18.7 rehearsals passed all 21 mandatory migration tests through `0073` per major. The local native archive round-trip requires `pg_dump`, which is absent from the workspace tool bundle. See the PR for the published head and hosted checks.
+
+Read-only staging inventory confirmed PostgreSQL 17.11, Alembic `0070`, a private bucket with zero objects, and zero application accounts, Auth users or workers. Hosted Task B remains `BLOCKED_OPERATOR` pending a dated Founder/C decision and separately approved isolated database, bucket and API, with the protected staging credentials for the reviewed candidate.
 
 ## 5 December 2026 — WP03 Day 2 operator command verification (Asia/Dhaka)
 
