@@ -879,6 +879,7 @@ jobs:
         run: |
           uv run --extra coworker pytest \
             tests/test_coworker_postgres.py \
+            tests/test_goal_planner_budget_postgres.py \
             tests/test_cw11_registry.py \
             tests/test_cw11_registry_postgres.py \
             tests/test_cw11_staging_evidence.py \
@@ -892,6 +893,7 @@ jobs:
             -q -rs --junitxml=/tmp/priority4-postgres18.xml
           for module in \
             tests.test_coworker_postgres \
+            tests.test_goal_planner_budget_postgres \
             tests.test_cw11_registry \
             tests.test_cw11_registry_postgres \
             tests.test_cw11_staging_evidence \
