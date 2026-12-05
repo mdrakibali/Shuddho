@@ -33,10 +33,19 @@ def quality_evidence(**kwargs):
     for language, tokens, latency in (("en", 0, 0), ("bn", 10, 20)):
         rows.append({
             "id": "quality-" + language, "language": language, "passed": True,
-            "checks": {"schema_valid": True, "required_fact_preservation": True},
+            "skill_id": "report_email",
+            "checks": {
+                "schema_valid": True, "task_type_match": True, "language_match": True,
+                "source_reference_valid": True, "required_source_coverage": True,
+                "required_fact_preservation": True, "forbidden_claim_absence": True,
+                "missing_information_contract": True, "empty_path_contracts": True,
+            },
             "facts_total": 2, "facts_matched": 2,
             "tokens": tokens, "latency_ms": latency,
-            "generation": {"model": model, "total_tokens": tokens, "latency_ms": latency},
+            "generation": {
+                "model": model, "total_tokens": tokens, "latency_ms": latency,
+                "validator_result": "passed", "error_class": None,
+            },
         })
         languages[language] = {
             "cases": 1, "evaluated_cases": 1, "evaluation_complete": True,

@@ -107,6 +107,45 @@ def test_canonical_release_cannot_credit_unmeasured_or_failed_quality(defect):
 
 
 @pytest.mark.parametrize("path,replacement", [
+    (("generation", "validator_result"), "failed"),
+    (("generation", "validator_result"), "PASS"),
+    (("generation", "validator_result"), False),
+    (("generation", "validator_result"), DELETE),
+    (("generation", "error_class"), "quality_evaluation_failed"),
+    (("generation", "error_class"), False),
+    (("model_error",), "provider_timeout"),
+    (("error",), "ValidationError"),
+    (("skill_id",), DELETE),
+    (("skill_id",), " "),
+    (("checks",), {"unrelated_check": True}),
+    *[(("checks", key), DELETE) for key in (
+        "schema_valid", "task_type_match", "language_match", "source_reference_valid",
+        "required_source_coverage", "required_fact_preservation", "forbidden_claim_absence",
+        "missing_information_contract", "empty_path_contracts",
+    )],
+])
+def test_canonical_release_rejects_quality_with_failed_or_incomplete_producer_outcome(
+    path, replacement,
+):
+    value = quality_evidence()
+    change(value["results"][0], path, replacement)
+    result = evaluate_release(evidence(), rollout(), quality_evidence=value,
+                              rollout_sha256="b" * 64)
+    assert result["decision"] == "NO-GO"
+    assert "quality" in result["staging"]["missing"]
+    with pytest.raises(QualityEvidenceError):
+        validate_quality_report(value)
+
+
+def test_canonical_release_accepts_additional_original_boolean_quality_checks():
+    value = quality_evidence()
+    value["results"][0]["checks"]["additional_check"] = True
+    result = evaluate_release(evidence(), rollout(), quality_evidence=value,
+                              rollout_sha256="b" * 64)
+    assert result["decision"] == "GO_CONTROLLED_COHORT"
+
+
+@pytest.mark.parametrize("path,replacement", [
     (("results",), DELETE),
     (("results",), []),
     (("cases",), 0),

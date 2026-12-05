@@ -34,6 +34,14 @@ Source implementation: `7d27c6e7f8cd04a08a1de86330fa46ae40693e96` and final acco
 
 These test scopes overlap and are not summed. All commands used the existing shared virtual environment; actual provider/model calls were replaced only at test boundaries. The independent reviewer checked both producer implementations, historical plain-`live` schema, the historical scale helper and schema-v16 handoff. Review additionally reproduced canonical false GO before and NO-GO after for model/budget contradictions.
 
+### PR #1043 review correction — original generation outcomes and checks
+
+A later PR sweep on `79295488a1a2479b54ec424f88c3daf722a52d04` reproduced canonical `GO_CONTROLLED_COHORT` despite failed original generation metadata, a row-level model/schema error, or omitted checks. Tests-first RED produced **25 failed, 178 passed, zero skips**; all failures were false canonical GO decisions, including five mutations of actual producer reports. Evidence: `/tmp/ali-pr-review-1043-producer-outcome-red.xml`.
+
+The quality validator now requires the original successful generation outcome, no reported generation/model/schema error, the original skill identity, and all nine checks emitted by successful `coworker_quality_eval.score` rows. Research additionally requires its producer's `citation_validation`; additional boolean checks remain supported. The shared synthetic success fixture now carries that actual producer shape. No fixture count, skill allowlist, quality threshold or provider policy changed.
+
+Focused GREEN passed **203 tests**; the direct eight-module validator/producer/release-consumer scope passed **746 tests**, both with zero skips. All eight mandatory JUnit module assertions passed, and `git diff --check` passed. Evidence: `/tmp/ali-pr-review-1043-producer-outcome-green.xml` and `/tmp/ali-pr-review-1043-producer-outcome-consumers.xml`. These overlapping local scopes supersede the earlier counts for the affected modules. The real producer parity test still uses actual score/aggregate/generation metadata and replaces only the model boundary; unchanged reports reach canonical GO, while contradictory or incomplete variants reach NO-GO. Final published-head CI and independent review of this correction remain pending.
+
 ### Reproduction commands
 
 Run from this branch with the installed Coworker dependencies:
@@ -49,6 +57,6 @@ python -m scripts.day10_release_decision --help
 
 ### Status and next gate
 
-Implemented and locally verified on this branch. Independent source review found no unresolved blocker in the bounded row/measurement/model/budget consistency scope. Repository verification still requires published exact-final-head CI and independent maintainer review; the local reviewer is not an operator or release approver. Parent publishes and checks the final immutable head.
+Implemented and locally verified on this branch, including the later PR review correction above. Repository verification still requires published exact-final-head CI and independent maintainer review of that correction; the local reviewer is not an operator or release approver. Parent publishes and checks the final immutable head.
 
 Staging qualification, production qualification and activation remain unverified / **SOURCE_ONLY / NO-GO**. The patch does not authenticate report authorship, rescore protected cases, prove model quality, confirm invoices, create custody or human-review evidence, or supply natural Temporal/recovery observations. Real Day 8 experiments need the operator-approved candidate, rate, budget and provider access; protected Day 9 evidence needs Owner D custody and independent original judgments; Day 10 needs the matching operated recovery/golden/rollback evidence and designated human approvals. No provider, telemetry, hosted, paid or GitHub-write action was performed by this task.

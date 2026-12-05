@@ -285,10 +285,16 @@ def test_live_quality_retains_known_tokens_when_latency_evidence_is_invalid(monk
     assert "invalid_latency_metadata" in result["budget_failures"]
 
 
-def test_live_quality_producer_report_is_accepted_without_reconstructing_measurements(monkeypatch):
+@pytest.mark.parametrize("defect", [
+    None, "generation_failed", "generation_error", "model_error", "missing_check",
+    "missing_research_check",
+])
+def test_live_quality_producer_report_matches_canonical_release_contract(monkeypatch, defect):
     from live_evaluation_fixtures import identity
+    from scripts.cohort_release_gate import evaluate_release
     from scripts.coworker_quality_evidence import validate_live_quality_evidence
     from services.coworker.drafting import DraftResult
+    from test_cohort_release_gate import evidence, rollout
 
     cases = loaded()
     instances = []
@@ -320,3 +326,20 @@ def test_live_quality_producer_report_is_accepted_without_reconstructing_measure
         min_pass_rate=1.0, min_fact_recall=1.0,
         expected_provider_model="deepseek-flash", expected_source_revision="1" * 40,
     )
+    row = report["results"][0]
+    if defect == "generation_failed":
+        row["generation"]["validator_result"] = "failed"
+    elif defect == "generation_error":
+        row["generation"]["error_class"] = "quality_evaluation_failed"
+    elif defect == "model_error":
+        row["model_error"] = "provider_timeout"
+    elif defect == "missing_check":
+        del row["checks"]["required_source_coverage"]
+    elif defect == "missing_research_check":
+        row = next(row for row in report["results"] if row["skill_id"] == "research")
+        del row["checks"]["citation_validation"]
+    result = evaluate_release(evidence(), rollout(), quality_evidence=report,
+                              rollout_sha256="b" * 64)
+    assert result["decision"] == ("NO-GO" if defect else "GO_CONTROLLED_COHORT")
+    if defect:
+        assert "quality" in result["staging"]["missing"]

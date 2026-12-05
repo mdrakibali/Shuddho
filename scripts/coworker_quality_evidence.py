@@ -8,6 +8,15 @@ from pathlib import Path
 from scripts import _live_evaluation_evidence as measured
 
 
+# Successful coworker_quality_eval.score rows always include these checks.
+# Research also records citation validation; additional boolean checks are allowed.
+REQUIRED_QUALITY_CHECKS = frozenset({
+    "schema_valid", "task_type_match", "language_match", "source_reference_valid",
+    "required_source_coverage", "required_fact_preservation", "forbidden_claim_absence",
+    "missing_information_contract", "empty_path_contracts",
+})
+
+
 class QualityEvidenceError(RuntimeError):
     pass
 
@@ -63,23 +72,33 @@ def _validate_original_results(value: dict) -> None:
         measured.require(isinstance(generation, dict)
                          and generation.get("model") == value.get("provider_model"),
                          "Original generation model does not match the reviewed provider model.")
+        measured.require(generation.get("validator_result") == "passed"
+                         and generation.get("error_class") is None
+                         and row.get("model_error") is None and row.get("error") is None,
+                         "Quality outcome contradicts its original generation or error metadata.")
         measured.count_matches(generation, "total_tokens", row.get("tokens"))
         measured.count_matches(generation, "latency_ms", row.get("latency_ms"))
+        measured.require(measured.text(row.get("skill_id")),
+                         "Quality results require their original skill identity.")
         checks = row.get("checks")
         measured.require(isinstance(checks, dict) and bool(checks)
                          and all(measured.text(key) and type(passed) is bool
                                  for key, passed in checks.items()),
                          "Quality results require original boolean checks.")
+        required_checks = REQUIRED_QUALITY_CHECKS | (
+            {"citation_validation"} if row["skill_id"] == "research" else set()
+        )
+        measured.require(required_checks.issubset(checks),
+                         "Quality results are missing required original producer checks.")
         measured.require(row["passed"] == all(checks.values()),
                          "Quality outcome contradicts its original checks.")
         measured.require(measured.uint(row.get("facts_total"))
                          and measured.uint(row.get("facts_matched"))
                          and row["facts_matched"] <= row["facts_total"],
                          "Quality fact counts are invalid.")
-        if "required_fact_preservation" in checks:
-            measured.require(checks["required_fact_preservation"]
-                             == (row["facts_matched"] == row["facts_total"]),
-                             "Quality fact counts contradict the preservation check.")
+        measured.require(checks["required_fact_preservation"]
+                         == (row["facts_matched"] == row["facts_total"]),
+                         "Quality fact counts contradict the preservation check.")
     measured.measurements(value, rows, modern=True, average=True)
     measured.model_inventory(value, modern=True)
     measured.budgets(value, rows, modern=True)
