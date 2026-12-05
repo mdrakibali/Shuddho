@@ -83,3 +83,9 @@ schema `0070`, no accounts, workers, automations, occurrences or artifacts, and
 one private empty bucket. It supplies no natural schedule or live provider proof.
 The next step is exact published-head CI and independent maintainer review, then
 the separately approved frozen-staging exercise.
+
+## Current-main synchronization — 6 December 2026
+
+Current-main synchronization on 6 December: merge main `ae31abda84f08293773bb78d9dea4cfad8122def` (PRs #1027 and #1029) into the same bounded branch without rewriting its history. Preserve the new schema/restore verifiers and all incoming progress records. The published original head `107bb86293a3419c5581668a0c2590cc4acc7944` passed all five implementation jobs in CI run 47554729637, including 48 zero-skip witness-gate regressions; its merge gate lacked independent current-head approval. The evidence script and test blobs remain unchanged by this synchronization. Refreshed-head checks and independent review remain required.
+
+The original 110-test focused/adjacent result is preserved above. The same suite passed again on this merged tree: 110 passed with zero skips/failures/errors, and the required-module JUnit gate passed. New-head CI must qualify the resulting composition. No source behavior or witness schema is changed by the merge.
