@@ -80,20 +80,18 @@ def run(name, content, *, wall=8, kind="repository_test"):
             "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
             "policy": current_policy}, "/usr/bin/bwrap")
     except WorkerError as error:
-        if error.code == 'sandbox_repository_result_invalid':
-            import sys
-            label_path = Path('/proc/self/attr/current')
-            try:
-                label = label_path.read_text()[:256].strip()
-            except OSError:
-                label = 'unavailable'
-            # Preserve the real worker stderr. The historical broad /usr + true
-            # probes are deliberately outside this profile's executable/mount
-            # allowlist and cannot qualify its narrower worker path.
-            print(json.dumps({'controlled_case': name, 'worker_error': error.code,
-                'uid': os.geteuid(), 'gid': os.getegid(), 'apparmor_label': label,
-                'bounded_runner_output': runner_output[-2:],
-                'private_cleanup_verified': private_paths() == before}), file=sys.stderr)
+        import sys
+        label_path = Path('/proc/self/attr/current')
+        try:
+            label = label_path.read_text()[:256].strip()
+        except OSError:
+            label = 'unavailable'
+        # Resource/exec failures can also precede a report. Keep their bounded
+        # synthetic stderr without changing the production error contract.
+        print(json.dumps({'controlled_case': name, 'worker_error': error.code,
+            'uid': os.geteuid(), 'gid': os.getegid(), 'apparmor_label': label,
+            'bounded_runner_output': runner_output[-2:],
+            'private_cleanup_verified': private_paths() == before}), file=sys.stderr)
         raise
     result = dict(completed[-1])
     result['snapshot_sha256'] = hashlib.sha256(source.encode()).hexdigest()
