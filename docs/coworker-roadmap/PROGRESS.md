@@ -1,3 +1,9 @@
+## 6 December 2026 — Package 04 CW-02–04 evidence snapshot consistency (Asia/Dhaka)
+
+Base `6eed8b6206e48e69e6acb2df120baa18dea9e9c2`; branch `fix/package04-cw0204-evidence-snapshot`. The signed release gate now reuses the existing bounded stable JSON reader, carries original-byte digests through manifest/checkpoint/workflow validation, and builds its fault witness tree from the digests already verified against the sixteen receipts. This removes the separate path-check/read and validation/tree-reread boundaries without changing witness schemas or authority.
+
+Actual tests-first RED: 11 failed / 37 passed, zero skips. Focused signed-gate, fault-matrix and shared-reader GREEN: 110 passed, zero failures or skips; mandatory JUnit gate, CLI help and `git diff --check` passed. Independent automated source review found no blocking issue; exact published-head CI and independent maintainer review remain required. [Task contract](P04_CW0204_EVIDENCE_SNAPSHOT_2026-12-06.md) records interfaces, tests and residual custody limits. Source verification is not an operated provider or staging receipt. No deployment, credentials, runtime flags, provider actions or activation changed.
+
 ## 5 December 2026 — WP03 Task D private owner receipts (Asia/Dhaka)
 
 Base `8a03eeab5ec5e47a41fd0232de26813d52d30d22`, branch `fix/wp03-private-owner-receipts`. The staging API exercise could pass without comparing the private document download to the upload or checking the artifact catalog, authenticated bytes and signed bytes against the task's persisted metadata. It now requires both workspace identities, exact document bytes and owner-scoped catalogs. In artifact mode it reuses the Day 2 verification helpers for the approved Supabase storage host, size, SHA-256 and foreign download denial, and verifies expiry of the same signed URL.
