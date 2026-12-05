@@ -1,3 +1,7 @@
+## 6 December 2026 — refreshed main ancestry for Fly CI (Asia/Dhaka)
+
+Main advanced to `ac9d7b0dcb0c16363e2ff5947bf68a04f1df5808` by merging #1030 while the Fly diagnostic head was being published. GitHub marked #1040 dirty and created no Actions run for `d5c1cd290a7b2bb302c6e994414e7f4c736dc9ea`. This merge preserves both progress records and all Package 04 snapshot validation. The diagnostic fixture and earlier worker contract are unchanged; next exact-head CI is required.
+
 ## 6 December 2026 — Package 03 namespace startup diagnosis (Asia/Dhaka)
 
 Diagnostic head `200ea39f668e5b720d7bdaa4720918f3cce6a7c5`, [run 47559916882 / Coworker job 145798634478](https://github.com/rumman52/Shuddho/actions/runs/47559916882/job/145798634478), recorded worker UID/GID 999, `docker-default (enforce)`, and `bwrap: Creating new namespace failed: Resource temporarily unavailable`; private source/scratch cleanup was verified. This establishes a namespace startup failure, not an assertion or source-harness failure. The fixed pre-exec process allowance may collide with other processes using the same host UID; AppArmor remains a separate unconfirmed hypothesis.
@@ -21,6 +25,14 @@ Local baseline: 212 requested Python tests and 263 web-editor tests passed. Chan
 Fresh read-only staging inventory: Supabase PostgreSQL 17.11/Alembic 0070, zero application accounts/Auth users/registered workers/stored objects and no public buckets; Render staging API still uses November 14 source `0e0b662fad0a02817a79a4514abba8f94e0ad022`, with no persistent staging worker in the returned service list. Operated CW-09–11 remains `BLOCKED_OPERATOR` pending Package 02's matching frozen candidate, schema/workers, synthetic owners, protected credentials and approved test policy/budget. SOURCE_ONLY / NO-GO for pilot activation. No merge, deployment, provisioning, live DDL, provider call or flag activation.
 
 The master execution refresh found main at `ae31abda84f08293773bb78d9dea4cfad8122def`, with #1027 and #1029 merged. This review branch integrates that main without changing the reviewed Fly implementation from local commit `2fbeaa55b14d5e2a17ff416b164cbbb4905c81a0`; the progress-log conflict preserves both independent records. Draft publication is authorized by the current Rukh master execution request. Exact published-head CI remains required; no branch merge into main or hosted activation is implied.
+
+## 6 December 2026 — Package 04 CW-02–04 evidence snapshot consistency (Asia/Dhaka)
+
+Base `6eed8b6206e48e69e6acb2df120baa18dea9e9c2`; branch `fix/package04-cw0204-evidence-snapshot`. The signed release gate now reuses the existing bounded stable JSON reader, carries original-byte digests through manifest/checkpoint/workflow validation, and builds its fault witness tree from the digests already verified against the sixteen receipts. This removes the separate path-check/read and validation/tree-reread boundaries without changing witness schemas or authority.
+
+Actual tests-first RED: 11 failed / 37 passed, zero skips. Focused signed-gate, fault-matrix and shared-reader GREEN: 110 passed, zero failures or skips; mandatory JUnit gate, CLI help and `git diff --check` passed. Independent automated source review found no blocking issue; exact published-head CI and independent maintainer review remain required. [Task contract](P04_CW0204_EVIDENCE_SNAPSHOT_2026-12-06.md) records interfaces, tests and residual custody limits. Source verification is not an operated provider or staging receipt. No deployment, credentials, runtime flags, provider actions or activation changed.
+
+Current-main synchronization on 6 December: merge main `ae31abda84f08293773bb78d9dea4cfad8122def` (PRs #1027 and #1029) into the same bounded branch without rewriting its history. Preserve the new schema/restore verifiers and all incoming progress records. The published original head `107bb86293a3419c5581668a0c2590cc4acc7944` passed all five implementation jobs in CI run 47554729637, including 48 zero-skip witness-gate regressions; its merge gate lacked independent current-head approval. The evidence script and test blobs remain unchanged by this synchronization. Refreshed-head checks and independent review remain required.
 
 ## 6 December 2026 — WP03 Task F final-main synchronization (Asia/Dhaka)
 
