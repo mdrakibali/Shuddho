@@ -91,15 +91,36 @@ def test_fly_repository_isolated_worker_container():
                     "policy": current_policy}, "/usr/bin/bwrap")
             except WorkerError as error:
                 if error.code == 'sandbox_repository_result_invalid':
+                    import resource
+                    import subprocess
                     import sys
                     label_path = Path('/proc/self/attr/current')
                     try:
                         label = label_path.read_text()[:256].strip()
                     except OSError:
                         label = 'unavailable'
+                    # Diagnose namespace setup with an inert executable only.
+                    # Neither probe executes project code or changes worker policy.
+                    probes = []
+                    for process_limit in (8, 64):
+                        def apply_probe_limit():
+                            resource.setrlimit(resource.RLIMIT_NPROC, (process_limit, process_limit))
+                        try:
+                            probe = subprocess.run(['/usr/bin/bwrap', '--unshare-user', '--unshare-pid',
+                                '--unshare-ipc', '--unshare-net', '--unshare-uts', '--cap-drop', 'ALL',
+                                '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib',
+                                '--ro-bind-try', '/lib64', '/lib64', '--proc', '/proc', '--dev', '/dev',
+                                '--', '/usr/bin/true'], env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=3, preexec_fn=apply_probe_limit, close_fds=True)
+                            probes.append({'process_limit': process_limit, 'exit_code': probe.returncode,
+                                'stderr': probe.stderr[:2048].decode('utf-8', errors='replace')})
+                        except (OSError, subprocess.SubprocessError) as probe_error:
+                            probes.append({'process_limit': process_limit, 'error': type(probe_error).__name__})
                     print(json.dumps({'controlled_case': name, 'worker_error': error.code,
                         'uid': os.geteuid(), 'gid': os.getegid(), 'apparmor_label': label,
                         'bounded_runner_output': runner_output[-2:],
+                        'controlled_namespace_probes': probes,
                         'private_cleanup_verified': private_paths() == before}), file=sys.stderr)
                 raise
             result = dict(completed[-1])
@@ -133,6 +154,9 @@ def test_fly_repository_isolated_worker_container():
                 target = Path('/tmp/owned-scratch.txt')
                 target.write_text('temporary')
                 self.assertEqual(target.read_text(), 'temporary')
+                for outside in ('/work/unreviewed-write', '/unreviewed-write'):
+                    with self.assertRaises(OSError):
+                        Path(outside).write_text('outside the monitored scratch')
             def test_process_creation_is_denied_after_namespace_setup(self):
                 import resource
                 self.assertEqual(resource.getrlimit(resource.RLIMIT_NPROC), (1, 1))

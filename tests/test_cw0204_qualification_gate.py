@@ -1,6 +1,8 @@
 """Synthetic CW-02–04 signed-evidence tests. Passing does NOT certify staging."""
 import base64
 import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -208,7 +210,7 @@ def test_missing_storage_prerequisite_denied():
 def test_duplicate_json_key_denied(tmp_path):
     file = tmp_path / "duplicate.json"
     file.write_text('{"schema_version":1,"schema_version":1}')
-    with pytest.raises(ValueError, match="duplicate JSON"):
+    with pytest.raises(ValueError, match=r"(?i)duplicate .*JSON"):
         read_json_file(file)
 
 
@@ -396,3 +398,126 @@ def test_signed_release_rejects_symlinked_cw02_evidence_directory(tmp_path):
     assert any("missing or unsafe" in reason for reason in qualify_release(**args))
     with pytest.raises(ValueError, match="missing or unsafe"):
         fault_tree_sha256(original)
+
+
+@pytest.mark.parametrize("role", ["manifest_path", "checkpoint_path", "attestation_path", "workflow"])
+def test_signed_release_rejects_evidence_symlink_swap_before_open(tmp_path, monkeypatch, role):
+    args = _bundle(tmp_path)
+    target = (args["workflow_evidence_dir"] / "read.json" if role == "workflow" else args[role])
+    replacement = tmp_path / "replacement.json"
+    replacement.write_bytes(target.read_bytes())
+    path_open, descriptor_open = Path.open, os.open
+    swapped = False
+
+    def swap(path):
+        nonlocal swapped
+        if Path(path) == target and not swapped:
+            target.unlink()
+            target.symlink_to(replacement)
+            swapped = True
+
+    def open_path(path, *a, **kw):
+        swap(path)
+        return path_open(path, *a, **kw)
+
+    def open_descriptor(path, *a, **kw):
+        swap(path)
+        return descriptor_open(path, *a, **kw)
+
+    # Place the race at the actual open boundary for both Path and fd readers.
+    monkeypatch.setattr(Path, "open", open_path)
+    monkeypatch.setattr(os, "open", open_descriptor)
+    assert qualify_release(**args)
+
+
+@pytest.mark.parametrize("role", ["manifest_path", "checkpoint_path", "attestation_path", "workflow"])
+def test_signed_release_rejects_evidence_changed_during_read(tmp_path, monkeypatch, role):
+    args = _bundle(tmp_path)
+    target = (args["workflow_evidence_dir"] / "read.json" if role == "workflow" else args[role])
+    raw = target.read_bytes()
+    inode = target.stat().st_ino
+    read_bytes, read = Path.read_bytes, os.read
+
+    def read_path(path):
+        content = read_bytes(path)
+        if path == target:
+            target.write_bytes(raw + b" ")
+        return content
+
+    def read_descriptor(fd, count):
+        content = read(fd, count)
+        if content and os.fstat(fd).st_ino == inode:
+            target.write_bytes(raw + b" ")
+        return content
+
+    monkeypatch.setattr(Path, "read_bytes", read_path)
+    monkeypatch.setattr(os, "read", read_descriptor)
+    assert qualify_release(**args)
+
+
+@pytest.mark.parametrize("raw", [b'{"extra":1e999}', b'{"extra":"\\ud800"}'])
+def test_evidence_reader_rejects_nonfinite_or_nonscalar_json(tmp_path, raw):
+    path = tmp_path / "invalid.json"
+    path.write_bytes(raw)
+    with pytest.raises(ValueError):
+        read_json_file(path)
+
+
+@pytest.mark.parametrize("extra_bytes", [0, 1])
+def test_evidence_reader_preserves_two_mib_byte_limit(tmp_path, extra_bytes):
+    path = tmp_path / "bounded.json"
+    path.write_bytes(b"{}" + b" " * (2 * 1024 * 1024 - 2 + extra_bytes))
+    if extra_bytes:
+        with pytest.raises(ValueError):
+            read_json_file(path)
+    else:
+        result, _ = read_json_file(path)
+        assert result == {}
+
+
+def test_signed_release_hashes_original_noncanonical_json_bytes(tmp_path, monkeypatch):
+    save = _save
+
+    def save_with_whitespace(path, value):
+        save(path, value)
+        if path.name in {"manifest.json", "checkpoint.json", "witness.json"}:
+            path.write_bytes(path.read_bytes() + b" \n")
+
+    monkeypatch.setitem(globals(), "_save", save_with_whitespace)
+    assert qualify_release(**_bundle(tmp_path)) == []
+
+
+def test_fault_witness_must_bind_the_bytes_checked_against_manifest(tmp_path, monkeypatch):
+    from scripts import cw0204_qualification_gate as gate
+
+    args = _bundle(tmp_path)
+    target = args["evidence_dir"] / "provider_500.json"
+    original = target.read_bytes()
+    substituted = original + b" "
+    target.write_bytes(substituted)
+    witness = json.loads(args["attestation_path"].read_bytes())
+    # A valid reviewer signature over inconsistent inputs must still fail.
+    # This witness names the original manifest but a different fault-file tree.
+    witness["evidence_tree_sha256"] = fault_tree_sha256(args["evidence_dir"])
+    target.write_bytes(original)
+    key = Ed25519PrivateKey.generate()
+    public = key.public_key()
+    args["trusted_public_key"].write_bytes(public.public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
+    ))
+    args["trusted_key_sha256"] = sha256(public.public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo,
+    ))
+    witness.pop("signature_base64")
+    witness["signature_base64"] = base64.b64encode(key.sign(canonical_bytes(witness))).decode()
+    _save(args["attestation_path"], witness)
+    verify = gate.verify_evidence_files
+
+    def replace_after_verification(manifest, directory):
+        problems = verify(manifest, directory)
+        assert problems == []
+        target.write_bytes(substituted)
+        return problems
+
+    monkeypatch.setattr(gate, "verify_evidence_files", replace_after_verification)
+    assert any("evidence_tree_sha256 mismatch" in error for error in qualify_release(**args))
