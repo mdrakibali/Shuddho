@@ -1338,7 +1338,8 @@ export class CoworkerClient {
   }
 
   async upload(file: File): Promise<SourceDocument> {
-    if (!/\.(txt|docx|pdf|csv|xlsx|pptx)$/i.test(file.name) || file.size < 1 || file.size > 8 * 1024 * 1024) {
+    if (!/\.(txt|docx|pdf|csv|xlsx|pptx)$/i.test(file.name) || file.size < 0 ||
+      (file.size === 0 && !/\.txt$/i.test(file.name)) || file.size > 8 * 1024 * 1024) {
       throw new WorkspaceError("Choose a TXT, DOCX, PDF, CSV, XLSX, or PPTX file up to 8 MB.");
     }
     const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());

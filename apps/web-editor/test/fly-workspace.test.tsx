@@ -75,6 +75,29 @@ test("Fly sync preserves repository paths and hydrates the editor from the verif
   });
 });
 
+test("Fly sync preserves imported empty package files without adding placeholder bytes", async () => {
+  await repositoryWorkspace(async (tree, state) => {
+    const emptyDigest = createHash("sha256").update("").digest("hex");
+    await act(async () => tree.root.findByType(FlyRepositoryPanel).props.onImportFiles([{
+      repository: "acme/demo", branch: "main", commit_sha: "a".repeat(40),
+      path: "src/__init__.py", content: "", byte_size: 0, sha256: emptyDigest, blob_sha: "d".repeat(40),
+    }]));
+    assert.equal(action(tree.root, "Save").props.disabled, false);
+    await act(async () => { await action(tree.root, "Save").props.onClick(); });
+    assert.equal(state.documents.at(-1).content, "");
+    await act(async () => { await action(tree.root, "Sync workspace").props.onClick(); });
+    assert.equal(state.syncs.length, 1);
+    const saved = state.syncs[0].files.find((item: any) => item.path === "src/__init__.py");
+    assert.ok(saved, "empty package files remain part of the reviewed snapshot");
+    assert.equal(saved.byte_size, 0);
+    assert.equal(saved.sha256, emptyDigest);
+    assert.equal(saved.origin.source_sha256, emptyDigest);
+    assert.equal(state.documents.find((item: any) => item.document_id === saved.document_id).content, "");
+    assert.equal(tree.root.findByProps({ "aria-label": "Code editor" }).props.value, "");
+    assert.equal(tree.root.findByType(FlyCodePanel).props.localChanges, false);
+  });
+});
+
 test("Fly stale sync keeps edited code and project switching restores each local draft", async () => {
   await repositoryWorkspace(async (tree, state) => {
     const changed = "def answer():\n    return 43\n";

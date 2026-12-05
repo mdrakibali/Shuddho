@@ -515,7 +515,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
       const path = workspacePath(file);
       const size = encodedBytes(file.content);
       total += size;
-      if (!size || size > MAX_REPOSITORY_FILE_BYTES || total > 512 * 1024 || file.content.includes("\x00")) throw new Error(path + " is empty, binary, or exceeds the workspace limit.");
+      if (size > MAX_REPOSITORY_FILE_BYTES || total > 512 * 1024 || file.content.includes("\x00")) throw new Error(path + " is binary or exceeds the workspace limit.");
       const digest = await sha256(file.content);
       const catalog = await client.workspaceManifest();
       const uploadName = safeFilename(path.replace(/\//g, "__")) + "-" + digest.slice(0, 8) + ".txt";
@@ -584,7 +584,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   }
 
   async function saveActive() {
-    if (!active || !active.content.trim()) throw new Error("Add source code before saving.");
+    if (!active) throw new Error("Choose a source file before saving.");
     if (encodedBytes(active.content) > MAX_FILE_BYTES) throw new Error("This source file exceeds Fly's 512 KB limit.");
     const scope = { accountId, projectId: selectedProject };
     assertSourceSnapshot(scope, active);
@@ -883,7 +883,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
         </span>
         <button type="button" onClick={createFile} disabled={Boolean(busy) || files.length >= MAX_FILES}>New file</button>
         <button type="button" onClick={() => fileInput.current?.click()} disabled={Boolean(busy) || files.length >= MAX_FILES}>Upload</button>
-        <button type="button" onClick={saveFile} disabled={Boolean(busy) || !active?.content.trim()}>{busy === "save" ? "Saving…" : "Save"}</button>
+        <button type="button" onClick={saveFile} disabled={Boolean(busy) || !active}>{busy === "save" ? "Saving…" : "Save"}</button>
         <button type="button" className="is-primary" onClick={() => void runPython()} disabled={Boolean(busy) || Boolean(runningExecutionId) || runtimeLoading || runtimeEnabled !== true || active?.language !== "python" || !active?.content.trim()}>{busy === "run" ? "Running…" : "Run Python 3.11"}</button>
         <input ref={fileInput} className="rukh-fly-file-input" type="file" aria-label="Upload source file" accept=".py,.js,.jsx,.mjs,.cjs,.ts,.tsx,.html,.htm,.css,.scss,.json,.md,.markdown,.txt,.yaml,.yml,.toml,.xml,.sql,.sh,.bash,.go,.rs,.java,.kt,.dart,.swift,.c,.h,.cpp,.hpp,.cs,.php,.rb,.vue,.svelte,.astro,.graphql" onChange={event => void uploadFile(event)} />
       </div>

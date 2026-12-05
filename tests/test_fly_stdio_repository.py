@@ -45,10 +45,11 @@ def _raw_plan(cases=None, **changes):
                        "cases": deepcopy(CASES if cases is None else cases), **changes}, ensure_ascii=False)
 
 
-def _workspace(container, *, raw=None, program=PROGRAM):
+def _workspace(container, *, raw=None, program=PROGRAM, extra_files=None):
     return _test_workspace(container, contents={
         "main.py": program, CASE_PATH: _raw_plan() if raw is None else raw,
         "test_smoke.py": LEGACY_TEST,
+        **(extra_files or {}),
     })
 
 
@@ -68,8 +69,8 @@ def _claim(container, client, *, worker_id="stdio-worker", **changes):
               "repository_executor_contracts": [LEGACY, CONTRACT], **changes})
 
 
-def _ready(container, signed_client):
-    owner, project_id, payload = _workspace(container)
+def _ready(container, signed_client, **workspace_options):
+    owner, project_id, payload = _workspace(container, **workspace_options)
     client, headers = signed_client
     admitted = _admit(client, headers, project_id)
     assert admitted.status_code == 200, admitted.text
@@ -406,11 +407,16 @@ def test_stdio_failed_repair_binds_original_cases_and_requires_fresh_review(cont
     assert client.post(path, headers={**headers(), "Idempotency-Key": "stdio-stale-repair"}).status_code == 409
 
 
-def test_stdio_real_local_worker_posts_verified_bilingual_result_through_api(container, signed_client, monkeypatch):
+@pytest.mark.parametrize("empty_package", [False, True])
+def test_stdio_real_local_worker_posts_verified_bilingual_result_through_api(container, signed_client, monkeypatch, empty_package):
     # This keeps the production supervisor, immutable launcher, child execution,
     # limits, heartbeat, cleanup and API; only namespace launch is substituted.
     from test_fly_stdio_profile import local_launch
-    _owner, project, _payload, _admitted, claim = _ready(container, signed_client)
+    options = {
+        "program": "import package\nassert package.__file__.endswith('/__init__.py')\n" + PROGRAM,
+        "extra_files": {"package/__init__.py": ""},
+    } if empty_package else {}
+    _owner, project, _payload, _admitted, claim = _ready(container, signed_client, **options)
     client, headers = signed_client
     observed = local_launch(monkeypatch)
     calls = []

@@ -203,8 +203,8 @@ class FlyCodeService(FlyRepositoryTestsMixin):
             after_bytes = 0
             if change.operation in {"create", "update"}:
                 encoded = (after_content or "").encode("utf-8")
-                if not encoded or len(encoded) > self.settings.fly_max_workspace_file_bytes or b"\x00" in encoded:
-                    raise CoworkerError("fly_patch_file_limit", f"{path} has empty, binary or oversized replacement content.", 413)
+                if len(encoded) > self.settings.fly_max_workspace_file_bytes or b"\x00" in encoded:
+                    raise CoworkerError("fly_patch_file_limit", f"{path} has binary or oversized replacement content.", 413)
                 if before is not None and before["content"] == after_content:
                     raise CoworkerError("fly_patch_noop", f"{path} contains no effective change.", 422)
                 after_sha256 = hashlib.sha256(encoded).hexdigest()

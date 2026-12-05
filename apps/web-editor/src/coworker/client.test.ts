@@ -119,6 +119,27 @@ test("source uploads accept all six advertised formats without accepting unknown
   }
 });
 
+test("empty TXT code snapshots upload exact zero bytes and retain the owner token", async () => {
+  const original = globalThis.fetch;
+  const seen: Array<{ url: string; options?: RequestInit }> = [];
+  const id = "00000000-0000-4000-8000-000000000001";
+  globalThis.fetch = (async (url, options) => {
+    seen.push({ url: String(url), options });
+    return new Response(JSON.stringify({ id }), { headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "owner-test-token");
+    const source = new File([], "package__init__.py.txt", { type: "text/plain" });
+    assert.equal((await client.upload(source)).id, id);
+    assert.equal(seen.length, 2);
+    assert.deepEqual(JSON.parse(String(seen[0].options?.body)), {
+      filename: source.name, byte_size: 0, sha256: createHash("sha256").update("").digest("hex"),
+    });
+    assert.equal(seen[1].options?.body, source);
+    assert.equal(new Headers(seen[1].options?.headers).get("Authorization"), "Bearer owner-test-token");
+  } finally { globalThis.fetch = original; }
+});
+
 test("research links cannot become script, local, credential-bearing, or nonstandard-port links", () => {
   assert.equal(sourceLink("https://example.org/research?q=বাংলা"), "https://example.org/research?q=%E0%A6%AC%E0%A6%BE%E0%A6%82%E0%A6%B2%E0%A6%BE");
   for (const value of [undefined, "javascript:alert(1)", "data:text/html,bad", "file:///etc/passwd", "http://127.0.0.1/", "http://[::1]/",

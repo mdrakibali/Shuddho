@@ -90,8 +90,8 @@ def _build_repository_test_source(files: list[dict], runners: list[dict], wall_s
             raise CoworkerError("fly_workspace_file_invalid", "A Fly test file is duplicated or not text.", 422)
         seen.add(path)
         raw = content.encode("utf-8")
-        if not raw or b"\x00" in raw or len(raw) > 262144:
-            raise CoworkerError("fly_workspace_file_invalid", "A Fly test file is empty, binary or oversized.", 422)
+        if b"\x00" in raw or len(raw) > 262144:
+            raise CoworkerError("fly_workspace_file_invalid", "A Fly test file is binary or oversized.", 422)
         total_bytes += len(raw)
         if total_bytes > 524288:
             raise CoworkerError("fly_workspace_too_large", "The Fly test snapshot exceeds its byte limit.", 413)

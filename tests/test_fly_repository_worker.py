@@ -396,10 +396,12 @@ def test_worker_bootstraps_with_same_uid_siblings_then_blocks_project_processes(
     (PASSING, "passed", 1),
     (PASSING.replace(", 5)", ", 99)"), "failed", 1),
     ("# no cases\n", "failed", 0),
+    ("", "failed", 0),
     ("raise SystemExit(0)\n", "failed", 0),
 ])
 def test_real_python_profile_reports_cases_and_never_passes_zero_tests(repository, monkeypatch, source, expected, count):
     files = [{"path": "app.py", "content": "def add(a, b):\n    return a + b\n"},
+        {"path": "package/__init__.py", "content": ""},
         {"path": "test_app.py", "content": source}]
     payload = _build_repository_test_source(files, repository["runners"], 5)
     policy = repository["container"].sandbox._repository_policy()

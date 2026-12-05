@@ -345,7 +345,7 @@ def decode_repository_snapshot(source: str) -> dict:
                 raise ValueError("unsafe path")
             seen.add(path)
             raw = base64.b64decode(item["content_b64"], validate=True)
-            if (type(item["byte_size"]) is not int or not 1 <= len(raw) <= 262144
+            if (type(item["byte_size"]) is not int or len(raw) > 262144
                     or len(raw) != item["byte_size"] or b"\x00" in raw
                     or hashlib.sha256(raw).hexdigest() != item["sha256"]):
                 raise ValueError("invalid content")
