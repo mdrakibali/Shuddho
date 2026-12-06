@@ -1360,3 +1360,76 @@ def test_completion_revalidates_pinned_source_after_worker_snapshot(
     with repo.sessions() as db:
         assert db.get(Task, task["id"]).state == "running"
         assert db.scalars(select(Artifact).where(Artifact.task_id == task["id"])).all() == []
+
+
+@pytest.mark.parametrize("failure", ["create", "publish"])
+def test_day2_cli_probes_private_receipt_before_release_readback(tmp_path, monkeypatch, capsys, failure):
+    from scripts import staging_release_evidence as evidence
+
+    freeze_path = tmp_path / "freeze.json"
+    freeze_path.write_text("{}", encoding="utf-8")
+    output = tmp_path / "receipt.json"
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_DAY2_EXECUTION", "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT", "true")
+    monkeypatch.setattr(sys, "argv", [
+        "staging_day2_execution", "--freeze-evidence", str(freeze_path),
+        "--source-pdf", str(tmp_path / "source.pdf"),
+        "--owner-b-artifact-id", "synthetic-owner-b-artifact",
+        "--expected-source-anchor", "SYNTHETIC_TEST", "--output", str(output),
+    ])
+    reached = []
+
+    def stop_at_release(_freeze):
+        reached.append(True)
+        raise day2.Day2Failure("Release validation reached")
+
+    def deny(*args, **kwargs):
+        raise PermissionError("private path should not be echoed")
+
+    monkeypatch.setattr(day2, "check_release", stop_at_release)
+    if failure == "create":
+        monkeypatch.setattr(evidence.tempfile, "mkstemp", deny)
+    else:
+        monkeypatch.setattr(evidence.os, "link", deny)
+    with pytest.raises(SystemExit) as caught:
+        day2.main()
+    assert caught.value.code == 1
+    assert reached == []
+    result = json.loads(capsys.readouterr().out)
+    assert result == {"status": "failed", "error": "Could not write private evidence file: PermissionError"}
+    assert set(tmp_path.iterdir()) == {freeze_path}
+
+
+def test_day2_cli_successful_preflight_preserves_final_receipt_name(tmp_path, monkeypatch, capsys):
+    freeze_path = tmp_path / "freeze.json"
+    freeze_path.write_text("{}", encoding="utf-8")
+    output = tmp_path / "receipt.json"
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_DAY2_EXECUTION", "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT", "true")
+    monkeypatch.setattr(sys, "argv", [
+        "staging_day2_execution", "--freeze-evidence", str(freeze_path),
+        "--source-pdf", str(tmp_path / "source.pdf"),
+        "--owner-b-artifact-id", "synthetic-owner-b-artifact",
+        "--expected-source-anchor", "SYNTHETIC_TEST", "--output", str(output),
+    ])
+    published = []
+    real_write = day2.write_private_json
+
+    def record(path, value):
+        real_write(path, value)
+        published.append((path, path.stat().st_mode & 0o777, path.read_text()))
+
+    def stop_at_release(_freeze):
+        raise day2.Day2Failure("Release validation reached")
+
+    monkeypatch.setattr(day2, "write_private_json", record)
+    monkeypatch.setattr(day2, "check_release", stop_at_release)
+    with pytest.raises(SystemExit) as caught:
+        day2.main()
+    assert caught.value.code == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "Release validation reached"
+    assert len(published) == 1
+    path, mode, raw = published[0]
+    assert path.parent == output.parent and path != output
+    assert mode == 0o600 and json.loads(raw) == {"preflight": True}
+    assert set(tmp_path.iterdir()) == {freeze_path}
