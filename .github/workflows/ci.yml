@@ -878,6 +878,30 @@ jobs:
         run: npm ci
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium --only-shell
+      - name: Build Vite apps for anonymous runtime qualification
+        env:
+          SHUDDHO_BUILD_REVISION: ${{ github.sha }}
+          VITE_COWORKER_ENABLED: "true"
+          VITE_MICROSOFT_ACTIONS_ENABLED: "false"
+          VITE_SUPABASE_URL: ""
+          VITE_SUPABASE_PUBLISHABLE_KEY: ""
+          VITE_API_BASE_URL: "/backend"
+          VITE_COWORKER_API_BASE_URL: "/backend"
+        run: |
+          npm run build --workspace @shuddho/web-editor
+          npm run build --workspace @rukh/coworker
+          npm run build --workspace @rukh/editor
+      - name: Qualify all Vite development and production routes
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          node scripts/vite-app-smoke.mjs --repo . --expected-revision "$GITHUB_SHA" | tee "$RUNNER_TEMP/vite-app-smoke.log"
+      - name: Preserve Vite runtime qualification output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vite-runtime-qualification-${{ github.sha }}
+          path: ${{ runner.temp }}/vite-app-smoke.log
       - name: Qualify Coworker mobile navigation after delayed authentication
         run: node --test apps/web-editor/test/coworker-navigation-browser.test.mjs
       - name: Qualify Writing round trips through the public application routes

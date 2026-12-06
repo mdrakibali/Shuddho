@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -74,7 +75,15 @@ test('the actual Next production server serves the bilingual editor and error pa
   for (const path of assets) {
     const response = await fetch(origin + path, { signal: AbortSignal.timeout(2_000) });
     assert.equal(response.status, 200, path);
-    assert.ok((await response.arrayBuffer()).byteLength > 0, path);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.ok(bytes.byteLength > 0, path);
+    if (path.endsWith('.css')) {
+      const css = bytes.toString('utf8');
+      assert.match(css, /\.editor\s*\{/, 'The served production stylesheet retains the editor');
+      assert.match(css, /Noto Sans Bengali/, 'The served stylesheet retains the Bangla font stack');
+      assert.match(css, /max-width:\s*520px/, 'The served stylesheet retains the mobile layout');
+      t.diagnostic(`Served CSS ${path}: ${bytes.byteLength} bytes, sha256=${createHash('sha256').update(bytes).digest('hex')}`);
+    }
   }
   const missing = await fetch(origin + '/missing-production-smoke-route', { signal: AbortSignal.timeout(2_000), redirect: 'manual' });
   assert.equal(missing.status, 404);

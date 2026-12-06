@@ -8,7 +8,7 @@
     "prebuild": "npm run build --workspace @shuddho/shared",
     "build": "next build",
     "start": "next start -p 3000",
-    "test": "tsc -p tsconfig.json --noEmit && node --test test/react-runtime.test.mjs",
+    "test": "tsc -p tsconfig.json --noEmit && node --test --test-concurrency=1 test/react-runtime.test.mjs test/postcss-boundaries.test.mjs test/next-postcss-pipeline.test.mjs",
     "test:production": "node --test test/production.test.mjs"
   },
   "dependencies": {
