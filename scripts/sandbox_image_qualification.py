@@ -1,4 +1,4 @@
-"""Fixed real-image fixtures extracted unchanged from the selected functional branch."""
+"""Fixed real-image fixtures for the selected private Fly profiles."""
 import base64
 import hashlib
 import json
@@ -56,18 +56,21 @@ class Client:
         assert private_paths() == before, "Private source/scratch survived published completion"
         completed.append(payload)
         return {}
-def run(name, content, *, wall=8, kind="repository_test"):
+def run(name, content="", *, wall=8, kind="repository_test", files=None, selected=None):
     limits = dict(policy["resource_limits"], wall_seconds=wall, cpu_seconds=min(wall, 5))
     current_policy = dict(policy, resource_limits=limits)
     if kind == "python":
         current_policy["executor"] = dict(policy["executor"], contract="bwrap-python311-v1")
         source = content
     else:
-        raw = content.encode()
+        entries = []
+        for path, value in sorted((files if files is not None else {"test_case.py": content}).items()):
+            raw = value.encode()
+            entries.append({"path": path, "content_b64": base64.b64encode(raw).decode(),
+                "sha256": hashlib.sha256(raw).hexdigest(), "byte_size": len(raw)})
         source = json.dumps({"version": 2, "wall_seconds": wall,
-            "files": [{"path": "test_case.py", "content_b64": base64.b64encode(raw).decode(),
-                "sha256": hashlib.sha256(raw).hexdigest(), "byte_size": len(raw)}],
-            "runners": [{"kind": "python_unittest", "files": ["test_case.py"]}]},
+            "files": entries,
+            "runners": [{"kind": "python_unittest", "files": selected if selected is not None else ["test_case.py"]}]},
             sort_keys=True, separators=(",", ":"))
     runner_output.clear()
     try:
@@ -165,6 +168,21 @@ code = code.replace('PORT', str(port))
 passed = run('isolation', code)
 assert passed['repository_test']['outcome'] == 'passed', passed
 assert passed['repository_test']['tests_run'] == 8
+package = run('package-relative-import', files={
+    'tests/__init__.py': '',
+    'tests/helper.py': 'VALUE = 42\n',
+    'tests/test_value.py': 'import unittest\nfrom .helper import VALUE\n'
+        'class Value(unittest.TestCase):\n def test_value(self):\n  self.assertEqual(VALUE, 42)\n',
+}, selected=['tests/test_value.py'])
+assert package['exit_code'] == 0 and package['repository_test']['tests_run'] == 1, package
+relative_data = run('repository-relative-data', files={
+    'data/value.txt': '42',
+    'test_value.py': 'import unittest\nfrom pathlib import Path\n'
+        'class Value(unittest.TestCase):\n def test_value(self):\n'
+        "  self.assertEqual(Path.cwd(), Path('/repo'))\n"
+        "  self.assertEqual(Path('data/value.txt').read_text(), '42')\n",
+}, selected=['test_value.py'])
+assert relative_data['exit_code'] == 0 and relative_data['repository_test']['tests_run'] == 1, relative_data
 failed = run('failing-test', "import unittest\nclass T(unittest.TestCase):\n def test_fail(self):\n  self.assertEqual(1, 2)\n")
 assert failed['repository_test']['outcome'] == 'failed'
 assert failed['repository_test']['failures'] == 1
@@ -176,7 +194,7 @@ try:
 except WorkerError as error:
     assert error.code == 'sandbox_timeout', error.code
 assert private_paths() == before
-direct = run('legacy-python', "from __future__ import annotations\nimport resource\nassert resource.getrlimit(resource.RLIMIT_NPROC) == (1, 1)\nprint('legacy Python retained')\n", kind='python')
+direct = run('legacy-python', "from __future__ import annotations\nimport resource\nfrom pathlib import Path\nassert Path.cwd() == Path('/work')\nassert resource.getrlimit(resource.RLIMIT_NPROC) == (1, 1)\nprint('legacy Python retained')\n", kind='python')
 assert direct['exit_code'] == 0 and direct['executor_contract'] == 'bwrap-python311-v1'
 assert 'repository_test' not in direct
 child = "import ctypes,errno; lib=ctypes.CDLL(None,use_errno=True); assert lib.prctl(39,0,0,0,0)==1; assert lib.unshare(0)==-1 and ctypes.get_errno()==errno.EPERM; assert lib.socket(2,1,0)==-1 and ctypes.get_errno()==errno.EPERM; print('filter retained after exec')"
@@ -207,11 +225,13 @@ stdio_cases = [
 ]
 stdio_launches = []
 stdio_processes = []
+stdio_context = {'entrypoint': 'main.py'}
 real_build_command = sandbox_worker.build_bwrap_command
 real_popen = sandbox_worker.subprocess.Popen
 def observed_stdio_command(source_path, scratch_path, current_policy, **kwargs):
     command = real_build_command(source_path, scratch_path, current_policy, **kwargs)
-    assert kwargs['stdio_entrypoint'] == 'main.py'
+    assert kwargs['stdio_entrypoint'] == stdio_context['entrypoint']
+    assert command[command.index('--chdir') + 1] == '/repo'
     assert not (kwargs['repository_path'] / 'fly-tests.json').exists()
     stdio_launches.append({'source': source_path, 'scratch': scratch_path,
         'cpu_seconds': current_policy['resource_limits']['cpu_seconds']})
@@ -226,15 +246,17 @@ def canonical_bytes(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True,
                       separators=(',', ':'), allow_nan=False).encode('utf-8')
 
-def run_stdio(name, content, cases, *, output=65536, expected_error=None, stop_on_control=None):
-    case_plan = {'version': 1, 'profile': stdio_profile, 'entrypoint': 'main.py', 'cases': cases}
+def run_stdio(name, content, cases, *, output=65536, expected_error=None, stop_on_control=None,
+              entrypoint='main.py', extra_files=None):
+    stdio_context['entrypoint'] = entrypoint
+    case_plan = {'version': 1, 'profile': stdio_profile, 'entrypoint': entrypoint, 'cases': cases}
     # Intentionally noncanonical bytes distinguish exact file identity
     # from the canonical semantic plan identity in the final receipt.
     manifest_bytes = (json.dumps(case_plan, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
     manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
     plan_sha = hashlib.sha256(canonical_bytes(case_plan)).hexdigest()
     assert manifest_sha != plan_sha
-    contents = {'main.py': content.encode('utf-8'), 'fly-tests.json': manifest_bytes}
+    contents = {entrypoint: content.encode('utf-8'), **(extra_files or {}), 'fly-tests.json': manifest_bytes}
     files = [{'path': path, 'content_b64': base64.b64encode(raw).decode('ascii'),
               'sha256': hashlib.sha256(raw).hexdigest(), 'byte_size': len(raw)}
              for path, raw in sorted(contents.items())]
@@ -295,7 +317,7 @@ def run_stdio(name, content, cases, *, output=65536, expected_error=None, stop_o
                'filesystem_isolated', 'environment_sanitized'))
     assert receipt['version'] == 2 and receipt['profile'] == stdio_profile
     assert receipt['snapshot_sha256'] == snapshot_sha and receipt['attempt'] == 1
-    assert receipt['case_manifest_path'] == 'fly-tests.json' and receipt['entrypoint'] == 'main.py'
+    assert receipt['case_manifest_path'] == 'fly-tests.json' and receipt['entrypoint'] == entrypoint
     assert receipt['case_manifest_sha256'] == manifest_sha and receipt['plan_sha256'] == plan_sha
     assert [item['id'] for item in receipt['cases']] == [item['id'] for item in cases]
     assert [process.returncode for process in processes] == [item['exit_code'] for item in receipt['cases']]
@@ -319,15 +341,22 @@ def run_stdio(name, content, cases, *, output=65536, expected_error=None, stop_o
         stderr_sha256=hashlib.sha256(result['stderr'].encode('utf-8')).hexdigest())
 
 stdio_bilingual_source = (
-    'import sys\nfrom pathlib import Path\n'
+    'import sys\nfrom pathlib import Path\nfrom helper import render\n'
+    "assert Path.cwd() == Path('/repo')\n"
+    "assert sys.argv == ['/repo/src/main.py']\n"
+    "assert Path(__file__) == Path('/repo/src/main.py')\n"
     "oracle = Path('/repo/fly-tests.json')\n"
     "assert not oracle.exists(), 'selected oracle was mounted'\n"
     'try:\n oracle.read_bytes()\nexcept OSError:\n pass\n'
     "else:\n raise AssertionError('selected oracle was readable')\n"
     "assert not Path('/worker/fly_stdio_profile.py').exists()\n"
     "assert not Path('/proc/1/environ').exists()\n"
-    "sys.stdout.write(sys.stdin.read().rstrip('\\n') + ' ✓\\n')\n"
+    "sys.stdout.write(render(sys.stdin.read(), Path('data/suffix.txt').read_text(encoding='utf-8')))\n"
 )
+stdio_bilingual_files = {
+    'src/helper.py': "def render(value, suffix):\n return value.rstrip('\\n') + suffix\n".encode('utf-8'),
+    'data/suffix.txt': ' ✓\n'.encode('utf-8'),
+}
 stdio_forged_source = (
     'import json\nfrom pathlib import Path\n'
     "Path('/tmp/shuddho-repository-result.json').write_text(json.dumps({"
@@ -340,7 +369,8 @@ stdio_candidate_125_source = 'raise SystemExit(125)\n'
 sandbox_worker.build_bwrap_command = observed_stdio_command
 sandbox_worker.subprocess.Popen = observed_stdio_process
 try:
-    stdio_passed = run_stdio('stdio-bilingual-oracle-separated', stdio_bilingual_source, stdio_cases)
+    stdio_passed = run_stdio('stdio-bilingual-oracle-separated', stdio_bilingual_source, stdio_cases,
+                             entrypoint='src/main.py', extra_files=stdio_bilingual_files)
     assert stdio_passed['launch_count'] == 2 and stdio_passed['control_count'] >= 3
     assert stdio_passed['completion']['stdout'] == 'hello ✓\nবাংলা ✓\n'
     assert stdio_passed['completion']['stderr'] == ''
@@ -394,6 +424,8 @@ print(json.dumps({'evidence_scope': 'Controlled real image isolation fixtures; a
     'isolation_tests': passed['repository_test'],
     'snapshot_sha256': passed['snapshot_sha256'],
     'stdout_sha256': passed['stdout_sha256'], 'stderr_sha256': passed['stderr_sha256'],
+    'package_context': {'snapshot_sha256': package['snapshot_sha256'], 'result': package['repository_test']},
+    'repository_data_context': {'snapshot_sha256': relative_data['snapshot_sha256'], 'result': relative_data['repository_test']},
     'failing_tests': failed['repository_test'], 'zero_tests': empty['repository_test'],
     'timeout': 'rejected', 'legacy_python': 'passed', 'cleanup': 'verified',
     'filter_after_exec': 'retained', 'failed_filter_setup': 'rejected'}))

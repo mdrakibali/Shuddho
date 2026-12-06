@@ -38,6 +38,10 @@ def test_fly_repository_isolated_worker_container():
     assert policy_record["mode"] == "enforce"
     assert policy_record["binary_sha256"] == policy_record["kernel_raw_sha256"]
     assert report["isolation_tests"]["tests_run"] == 8
+    for context in ("package_context", "repository_data_context"):
+        assert report[context]["result"]["tests_run"] == 1
+        assert report[context]["result"]["outcome"] == "passed"
+    assert stdio_report["original_cases"]["case_plan"]["entrypoint"] == "src/main.py"
     assert report["cleanup"] == "verified"
     assert stdio_report['profile'] == 'python_stdio_v1'
     assert stdio_report['original_cases']['completion']['repository_test']['tests_run'] == 2

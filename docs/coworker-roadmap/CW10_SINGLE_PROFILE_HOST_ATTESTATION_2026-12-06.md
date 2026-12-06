@@ -10,8 +10,9 @@
   `a1e13d3ef3becfc6313f1f68feb88c19c5e76e99`, tree
   `3e2b94cd90571d7f1869a6a6211b0ab0bf3266c7`. This contains #1051's lifecycle
   correction and #1040's `5190fc10e8da1832fb4acdaa08125e7d0cd1c1a9` runtime.
-- **Work branch:** `fix/fly-functional-host-attestation-20261206`; draft
-  publication and exact published-head CI are separate follow-up evidence.
+- **Work branch:** `fix/fly-functional-host-attestation-20261206`,
+  [draft #1055](https://github.com/rumman52/Shuddho/pull/1055). Exact source/image
+  evidence is recorded below; maintainer review remains separate.
 - **Reused interfaces:** the existing single `shuddho-sandbox-worker` AppArmor
   profile, fixed Python 3.11 supervisor, immutable launcher/seccomp filter,
   `python_stdio_v1` supervisor/oracle contract, existing worker claim/control/
@@ -149,9 +150,55 @@ The earlier selected functional implementation passed its real image step at
 `ee88a884146e13515457f5190b8d0ec0fd38e598`,
 [run 47566185917 / job 145818386964](https://github.com/rumman52/Shuddho/actions/runs/47566185917/job/145818386964).
 That is historical evidence for the preserved fixtures, not a pass for this new
-image entry/host wrapper. New exact published-head CI must produce source JUnit,
+image entry/host wrapper. The new exact published-head CI produces source JUnit,
 image JUnit, both original evidence reports, load/readback/run/cleanup receipts,
 raw binaries and bounded named-profile audit diagnostics.
+
+### Exact source CI and downloaded artifact
+
+Head `0ec481b685cc1148b19af5ebef7547a18e9eb6d8`, tree
+`8140f26e23cfb622671ec6fe1e72ee0692e322b5`, passed this slice's real CI in
+[run 47570111059 / Coworker job 145830808547](https://github.com/rumman52/Shuddho/actions/runs/47570111059/job/145830808547).
+Git-fetched CI merge `1ab0ac9d07740fd54e1d23918ea81b31c0eaf97e` has that exact
+tree. Mandatory source tests: **54 passed**, zero failures/errors/skips, 0.239s.
+Actual image: **one outer pytest passed**, zero failures/errors/skips, 2.888s,
+containing the preserved eight isolation cases and seven stdio scenarios. Build,
+ADD/load attestation, post-run readback, exact owned-container removal, profile
+unload and artifact upload all succeeded. The broader Coworker job was still
+running downstream checks when this scoped evidence was recorded.
+
+[Artifact 15953975745](https://github.com/rumman52/Shuddho/actions/runs/47570111059/artifacts/15953975745)
+was downloaded and checked against source, JUnit, both original reports and
+load/readback/run/cleanup/state receipts:
+
+| Observation | Exact value |
+| --- | --- |
+| Artifact ZIP SHA-256 | `75d2ac88bd94eee97c7e522f01d07be86702f32b6c4b2636baa33f3f89f07869` |
+| Kernel / parser | `7.0.0-1020-azure` / AppArmor `5.0.2` |
+| Raw compiled and kernel policy SHA-256 | `236d7a339616977400dd3d1411fc2df390afe69af1d6854f5f9f954a4773bd8f` |
+| Image ID | `sha256:6e1a6f50badde20666154849621b861441c5823bc0ab04252ff467c70fb69f7e` |
+| Removed exact CID | `ee53c14d867abb286cb7fc832afe5baea428f7a32ee816af31b80d9cdb6f3996` |
+| Separate stdio JSON SHA-256 | `ea0de34159ce165bd3cee112fd5d778f84f263178249b045e024432a0d3cb53f` |
+
+Global and per-profile modes both read back `enforce`, enabled was true, and the
+source hash matched the unchanged checked-in policy. Final container state was
+`removed`; loaded/attempted profile lists were empty and cleanup identified only
+`shuddho-sandbox-worker` as removed. The bounded named-profile audit was empty.
+This finite audit is not a claim about every host event.
+
+Independent artifact recomputation matched all seven exact original source,
+oracle-file, canonical-plan, snapshot and completion/case identities. The
+positive English/Bangla rows retained 10/20 UTF-8 bytes. Forged passing framework
+JSON produced two real stdout mismatches. Zero cases launched nothing; shared
+output-limit, cancellation and both candidate/launcher exit125 paths published
+no completion. All scenarios recorded private cleanup. These are controlled
+image observations with fixture control replies, not operated hosted grants or
+arbitrary-program correctness.
+
+Local validation is saved in
+`/workspace/scratch/a277a9794633/fly-single-host-ci-validation.json`; the ZIP is
+`/workspace/scratch/a277a9794633/fly-single-host-ci.zip`. The documentation-only
+follow-up recording these results preserves the exact tested executable source.
 
 ## Limits, rollback and operator inputs
 
@@ -182,7 +229,7 @@ live unrelated policy. No database/history/schema rollback is needed.
 | Level | Status | Evidence |
 | --- | --- | --- |
 | Implemented | Source complete | Bounded host/entry/CI integration on the exact #1052 base |
-| Repository-verified | Local focused checks passed; exact-head CI pending | 54 source cases, mandatory module gate, parser compile-only and unchanged fixture/runtime checks |
+| Repository-verified | Scoped host/image CI passed; full required CI and maintainer review pending | Exact `0ec481b6` source: 54 mandatory source cases and one actual-image case containing eight isolation/seven stdio scenarios, verified artifacts and cleanup |
 | Staging-verified | No | Operator launch/identity/policy custody and operated scenarios remain required |
 | Production-qualified | No | No approved release or security qualification |
 | Activated | No | Defaults and profile qualification declarations unchanged |
@@ -199,7 +246,9 @@ the matching log and source-identity JSON. This is automated source review, not
 independent maintainer approval or an actual image/host-policy run. The following
 documentation update does not change that reviewed executable source.
 
-Published-head CI and independent maintainer review remain the next actions.
+Full required CI, independent maintainer review and the selected final source
+integration remain the next actions. Do not treat this host/image result as a
+pass for a later runtime or qualification-fixture change.
 Primary policy/runtime references remain in [the isolation runbook](../../infra/SANDBOX_WORKER_ISOLATION.md).
 For raw-policy serialization see [AppArmor parser 5.0.2](https://gitlab.com/apparmor/apparmor/-/blob/v5.0.2/parser/parser_interface.c);
 for global mode and kernel policy hashes see

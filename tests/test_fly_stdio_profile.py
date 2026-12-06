@@ -156,9 +156,10 @@ def test_receipt_output_limit_is_shared_with_report_metadata():
         validate(value, limit=observed + canonical_size - 1)
 
 
-def claim(source="import sys\nsys.stdout.write(sys.stdin.read())\n", *, cases=None, wall=5, cpu=5, output=65536):
-    raw = raw_plan(cases)
-    contents = {"main.py": source.encode(), "fly-tests.json": raw}
+def claim(source="import sys\nsys.stdout.write(sys.stdin.read())\n", *, cases=None, wall=5, cpu=5, output=65536,
+          entrypoint="main.py", extra_files=None):
+    raw = raw_plan(cases, entrypoint=entrypoint)
+    contents = {entrypoint: source.encode(), **(extra_files or {}), "fly-tests.json": raw}
     files = [{"path": path, "content_b64": base64.b64encode(data).decode(),
               "sha256": hashlib.sha256(data).hexdigest(), "byte_size": len(data)}
              for path, data in contents.items()]
@@ -178,26 +179,29 @@ def claim(source="import sys\nsys.stdout.write(sys.stdin.read())\n", *, cases=No
                 "content_type": "text/html; charset=utf-8", "max_bytes": 4096}}}}
 
 
-def local_launch(monkeypatch):
+def local_launch(monkeypatch, *, entrypoint="main.py"):
     observed = []
+    real_build_command = worker.build_bwrap_command
     def build(source_path, scratch_path, policy, **kwargs):
         repository = kwargs["repository_path"]
+        command = real_build_command(source_path, scratch_path, policy, **kwargs)
+        assert command[command.index("--chdir") + 1] == "/repo"
         assert not (repository / "fly-tests.json").exists(), "Authoritative oracle was mounted into candidate"
         assert "expected_stdout" not in source_path.read_text()
-        assert kwargs.get("stdio_entrypoint") == "main.py"
+        assert kwargs.get("stdio_entrypoint") == entrypoint
         observed.append({"source": source_path, "scratch": scratch_path,
                          "repository": repository, "policy": policy})
         # Exact launcher + parent-supplied entrypoint, only namespace launch is replaced.
-        wrapper = ("import os,runpy,sys; os.chdir(sys.argv[1]); os.environ['TMPDIR']=sys.argv[1]; "
-                   "sys.argv=sys.argv[2:]; runpy.run_path(sys.argv[0],run_name='__main__')")
-        return [sys.executable, "-I", "-S", "-B", "-c", wrapper, str(scratch_path), str(kwargs["launcher_path"]),
-                str(source_path), str(repository), "main.py"]
+        wrapper = ("import os,runpy,sys; os.chdir(sys.argv[1]); os.environ['TMPDIR']=sys.argv[2]; "
+                   "sys.argv=sys.argv[3:]; runpy.run_path(sys.argv[0],run_name='__main__')")
+        return [sys.executable, "-I", "-S", "-B", "-c", wrapper, str(repository), str(scratch_path),
+                str(kwargs["launcher_path"]), str(source_path), str(repository), entrypoint]
     monkeypatch.setattr(worker, "build_bwrap_command", build)
     return observed
 
 
-def run(monkeypatch, request, *, control=None):
-    observed = local_launch(monkeypatch)
+def run(monkeypatch, request, *, control=None, entrypoint="main.py"):
+    observed = local_launch(monkeypatch, entrypoint=entrypoint)
     completed = []
     controls = []
     class Client:
@@ -225,6 +229,38 @@ def test_real_local_parent_oracle_executes_exact_bilingual_cases_and_cleans_befo
     assert len({str(item["scratch"]) for item in observed}) == 2
     assert len(controls) >= 2
     assert sum(item["policy"]["resource_limits"]["cpu_seconds"] for item in observed) <= 5
+
+
+@pytest.mark.parametrize("helper_path", ["src/helper.py", "helper.py"], ids=["entrypoint_sibling", "repository_root"])
+def test_nested_stdio_entrypoint_preserves_imports_argv_and_repository_reads(monkeypatch, tmp_path, helper_path):
+    entrypoint = "src/main.py"
+    source = (
+        "import sys\nfrom pathlib import Path\nfrom helper import echo\n"
+        "assert Path(__file__).relative_to(Path.cwd()).as_posix() == 'src/main.py'\n"
+        "assert sys.argv == [str(Path.cwd() / 'src/main.py')]\n"
+        "assert Path('data/value.txt').read_text(encoding='utf-8') == 'repository data'\n"
+        "assert not Path('fly-tests.json').exists()\n"
+        "sys.stdout.write(echo(sys.stdin.read()))\n"
+    )
+    files = {helper_path: b"def echo(value):\n    return value\n", "data/value.txt": b"repository data"}
+    if helper_path == "src/helper.py":
+        # Ordinary script execution establishes the sibling-import behavior.
+        for name, content in {entrypoint: source.encode(), **files}.items():
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        ordinary = subprocess.run([sys.executable, str(tmp_path / entrypoint)], cwd=tmp_path,
+            input="hello\n", text=True, capture_output=True, timeout=5,
+            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+        assert (ordinary.returncode, ordinary.stdout, ordinary.stderr) == (0, "hello\n", "")
+
+    completed, observed, _ = run(monkeypatch,
+        claim(source, entrypoint=entrypoint, extra_files=files), entrypoint=entrypoint)
+    assert len(completed) == 1 and len(observed) == 2
+    result = completed[0]
+    assert result["repository_test"]["entrypoint"] == "src/main.py"
+    assert result["repository_test"]["outcome"] == "passed", result["stderr"]
+    assert result["stdout"] == "hello\nবাংলা\n" and result["stderr"] == ""
 
 
 @pytest.mark.parametrize("source, failures, errors", [
@@ -303,6 +339,55 @@ def test_cancellation_before_next_case_stops_suite_and_cleans_private_files(monk
     with pytest.raises(worker.WorkerError, match="worker_interrupted"):
         worker.execute_claim(Client(), "stdio-worker", claim(), "/usr/bin/bwrap")
     assert len(observed) == 1
+    assert all(not item["source"].parent.exists() and not item["scratch"].exists() for item in observed)
+
+
+@pytest.mark.parametrize("after_cleanup", ["continue", "stop", "lost_response"])
+def test_final_source_cleanup_is_followed_by_fresh_control_before_any_receipt(monkeypatch, after_cleanup):
+    observed = local_launch(monkeypatch)
+    original = profile().tempfile.TemporaryDirectory
+    cleaned = False
+    final_controls, completed, children = [], [], []
+    spawn = profile().subprocess.Popen
+
+    class CleanupBoundary(original):
+        def __exit__(self, *args):
+            nonlocal cleaned
+            result = super().__exit__(*args)
+            if "shuddho-sandbox-source-" in self.name:
+                cleaned = True
+            return result
+
+    def track_child(*args, **kwargs):
+        process = spawn(*args, **kwargs)
+        children.append(process)
+        return process
+
+    monkeypatch.setattr(profile().tempfile, "TemporaryDirectory", CleanupBoundary)
+    monkeypatch.setattr(profile().subprocess, "Popen", track_child)
+
+    class Client:
+        def post(self, path, payload):
+            if path.endswith("/control"):
+                if cleaned:
+                    final_controls.append(payload)
+                    if after_cleanup == "lost_response":
+                        raise worker.WorkerError("sandbox_worker_api_unavailable")
+                    return {"action": after_cleanup}
+                return {"action": "continue"}
+            assert path.endswith("/complete")
+            completed.append(payload)
+            return {}
+
+    if after_cleanup == "continue":
+        worker.execute_claim(Client(), "stdio-worker", claim(), "/usr/bin/bwrap")
+        assert len(completed) == 1
+    else:
+        with pytest.raises(worker.WorkerError, match="^worker_interrupted$"):
+            worker.execute_claim(Client(), "stdio-worker", claim(), "/usr/bin/bwrap")
+        assert not completed
+    assert cleaned and len(final_controls) == 1
+    assert len(children) == 2 and all(process.poll() is not None for process in children)
     assert all(not item["source"].parent.exists() and not item["scratch"].exists() for item in observed)
 
 
@@ -415,7 +500,7 @@ def test_completed_child_cannot_hide_scratch_overrun_between_monitor_ticks(monke
         return child
     monkeypatch.setattr(profile().subprocess, "Popen", already_finished)
     monkeypatch.setattr(worker, "directory_size", lambda path, limit: limit + 1 if (path / "finished").exists() else 0)
-    source = "import sys\nfrom pathlib import Path\nPath('finished').write_text('done')\nsys.stdout.write(sys.stdin.read())\n"
+    source = "import os,sys\nfrom pathlib import Path\nPath(os.environ['TMPDIR'],'finished').write_text('done')\nsys.stdout.write(sys.stdin.read())\n"
     with pytest.raises(worker.WorkerError, match="sandbox_resource_limit"):
         run(monkeypatch, claim(source))
 

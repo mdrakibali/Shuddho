@@ -441,9 +441,15 @@ export type FlyPatchProposal = {
   review: { decision: "approve" | "reject"; review_sha256: string; expires_at: string; revoked_at: string | null } | null;
   created_at: string; expires_at: string; applied_revision: number | null; applied_manifest_sha256?: string | null;
 };
+export type FlyTestProfile = "python_unittest" | "python_stdio_v1";
+export type FlyStdioPlan = {
+  case_manifest_path: string; case_manifest_sha256: string; plan_sha256: string; entrypoint: string;
+  case_manifest_version_id: string; case_ids: string[]; declared_cases: number;
+};
 export type FlyRepositoryTest = Omit<SandboxExecution, "kind" | "state" | "result"> & {
   kind: "repository_test"; state: SandboxExecution["state"] | "expired";
-  session_id: string; fly_project_id: string; fly_workspace_revision: number; fly_manifest_sha256: string; fly_patch_proposal_id: string | null;
+  fly_project_id: string; fly_workspace_revision: number; fly_manifest_sha256: string; fly_patch_proposal_id: string | null;
+  test_profile?: FlyTestProfile | null; stdio_plan?: FlyStdioPlan | null;
   result: SandboxExecution["result"] & {
     stdout_sha256?: string; stderr_sha256?: string; executor_contract?: string;
     test_result_verified?: boolean; test_evidence_trust?: "untrusted_framework_report" | "trusted_stdio_supervisor";
@@ -455,7 +461,7 @@ export type FlyRepositoryTest = Omit<SandboxExecution, "kind" | "state" | "resul
         stderr_bytes: number; stderr_sha256: string; elapsed_ms: number; passed: boolean }> };
   };
 };
-export type FlyTestOptions = { profile: "python_unittest" | "python_stdio_v1"; case_manifest_path?: string };
+export type FlyTestOptions = { profile: FlyTestProfile; case_manifest_path?: string };
 export type FlyTestAdmission = { session_id: string; session: SandboxSession; execution: FlyRepositoryTest; idempotent: boolean };
 export type Workspace = {
   account_id: string; workspace_name: string; preferences: { language?: string; writing_goal?: string; tone_goal?: string; personal_dictionary?: string[] };
@@ -1338,7 +1344,8 @@ export class CoworkerClient {
   }
 
   async upload(file: File): Promise<SourceDocument> {
-    if (!/\.(txt|docx|pdf|csv|xlsx|pptx)$/i.test(file.name) || file.size < 1 || file.size > 8 * 1024 * 1024) {
+    if (!/\.(txt|docx|pdf|csv|xlsx|pptx)$/i.test(file.name) || file.size < 0 ||
+      (file.size === 0 && !/\.txt$/i.test(file.name)) || file.size > 8 * 1024 * 1024) {
       throw new WorkspaceError("Choose a TXT, DOCX, PDF, CSV, XLSX, or PPTX file up to 8 MB.");
     }
     const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
@@ -1383,7 +1390,9 @@ export class CoworkerClient {
 
   /** Download a source document through the same-origin owner-authenticated route. */
   async downloadSourceDocument(source: SourceDocument, signal?: AbortSignal): Promise<void> {
-    if (!Number.isSafeInteger(source.byte_size) || source.byte_size < 1 || source.byte_size > MAX_SOURCE_DOCUMENT_BYTES) {
+    const emptyText = source.filename.toLowerCase().endsWith(".txt") && (!source.kind || source.kind === "txt");
+    if (!Number.isSafeInteger(source.byte_size) || source.byte_size < 0 ||
+      (source.byte_size === 0 && !emptyText) || source.byte_size > MAX_SOURCE_DOCUMENT_BYTES) {
       throw new WorkspaceError("This source file exceeds the 8 MB download limit.");
     }
     if (source.sha256 && !/^[a-f0-9]{64}$/i.test(source.sha256)) {

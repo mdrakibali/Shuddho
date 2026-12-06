@@ -44,6 +44,46 @@ def _digest(value: dict) -> str:
 
 REPOSITORY_EXECUTOR_CONTRACT = "bwrap-python311-unittest-v2"
 REPOSITORY_CONTRACTS = {"python_unittest": REPOSITORY_EXECUTOR_CONTRACT, STDIO_PROFILE: STDIO_EXECUTOR_CONTRACT}
+_STDIO_PLAN_TEXT_FIELDS = (
+    "case_manifest_path", "case_manifest_sha256", "plan_sha256", "entrypoint", "case_manifest_version_id",
+)
+
+
+def _execution_test_identity(execution: SandboxExecution) -> tuple[str | None, dict | None]:
+    """Read only server-derived identity; never copy oracle input or expectations."""
+    if execution.kind != "repository_test":
+        return None, None
+    spec = execution.request_spec if isinstance(execution.request_spec, dict) else {}
+    result = execution.result if isinstance(execution.result, dict) else {}
+    profile = spec.get("fly_test_profile", result.get("test_profile"))
+    if profile is None:
+        contract = spec.get("repository_executor_contract", result.get("executor_contract"))
+        profile = next((name for name, value in REPOSITORY_CONTRACTS.items() if value == contract), None)
+    if not isinstance(profile, str) or profile not in REPOSITORY_CONTRACTS:
+        return None, None
+    if profile != STDIO_PROFILE:
+        return profile, None
+    plan = spec.get("fly_stdio", result.get("stdio_plan"))
+    if (not isinstance(plan, dict)
+            or any(type(plan.get(key)) is not str for key in _STDIO_PLAN_TEXT_FIELDS)
+            or type(plan.get("declared_cases")) is not int or not 1 <= plan["declared_cases"] <= 8
+            or not isinstance(plan.get("case_ids"), list) or len(plan["case_ids"]) != plan["declared_cases"]
+            or any(type(value) is not str for value in plan["case_ids"])):
+        return profile, None
+    return profile, {**{key: plan[key] for key in _STDIO_PLAN_TEXT_FIELDS},
+                     "case_ids": list(plan["case_ids"]), "declared_cases": plan["declared_cases"]}
+
+
+def _scrubbed_execution_spec(execution: SandboxExecution) -> dict:
+    profile, plan = _execution_test_identity(execution)
+    # Existing Python/unittest histories retain their exact scrub marker.
+    # Only the new profile keeps its bounded non-secret identity on cancellation.
+    scrubbed = {"source_scrubbed": True}
+    if profile == STDIO_PROFILE:
+        scrubbed["fly_test_profile"] = profile
+        if plan is not None:
+            scrubbed["fly_stdio"] = plan
+    return scrubbed
 
 
 def _repository_stdio_plan(files: list[dict], runners: list[dict], cpu_seconds: int) -> dict:
@@ -90,8 +130,8 @@ def _build_repository_test_source(files: list[dict], runners: list[dict], wall_s
             raise CoworkerError("fly_workspace_file_invalid", "A Fly test file is duplicated or not text.", 422)
         seen.add(path)
         raw = content.encode("utf-8")
-        if not raw or b"\x00" in raw or len(raw) > 262144:
-            raise CoworkerError("fly_workspace_file_invalid", "A Fly test file is empty, binary or oversized.", 422)
+        if b"\x00" in raw or len(raw) > 262144:
+            raise CoworkerError("fly_workspace_file_invalid", "A Fly test file is binary or oversized.", 422)
         total_bytes += len(raw)
         if total_bytes > 524288:
             raise CoworkerError("fly_workspace_too_large", "The Fly test snapshot exceeds its byte limit.", 413)
@@ -312,7 +352,7 @@ class SandboxRepository:
                             "output_trust": "untrusted"}
         execution.state = "failed"
         execution.error_code = code
-        execution.request_spec = {"source_scrubbed": True}
+        execution.request_spec = _scrubbed_execution_spec(execution)
         execution.finished_at = now
         execution.lease_until = None
         execution.claimed_by = None
@@ -344,7 +384,7 @@ class SandboxRepository:
                     row.cleanup_state = "required"
                 execution.state = "failed"
                 execution.error_code = "session_expired"
-                execution.request_spec = {"source_scrubbed": True}
+                execution.request_spec = _scrubbed_execution_spec(execution)
                 execution.finished_at = now
                 execution.lease_until = None
                 execution.claimed_by = None
@@ -380,10 +420,13 @@ class SandboxRepository:
 
     @staticmethod
     def _execution_dto(row: SandboxExecution) -> dict:
+        profile, plan = _execution_test_identity(row)
         return {
             "id": row.id,
             "sequence": row.sequence,
             "kind": row.kind,
+            "test_profile": profile,
+            "stdio_plan": plan,
             "source_sha256": row.source_sha256,
             "source_bytes": row.source_bytes,
             "state": row.state,
@@ -575,7 +618,7 @@ class SandboxRepository:
         was_running = execution.state == "running" and execution.claimed_by is not None
         execution.state = "failed"
         execution.error_code = reason
-        execution.request_spec = {"source_scrubbed": True}
+        execution.request_spec = _scrubbed_execution_spec(execution)
         execution.finished_at = now
         execution.lease_until = None
         execution.claimed_by = None
@@ -638,7 +681,7 @@ class SandboxRepository:
                 session = db.get(SandboxSession, execution.session_id)
                 execution.state = "failed"
                 execution.error_code = "sandbox_worker_lost"
-                execution.request_spec = {"source_scrubbed": True}
+                execution.request_spec = _scrubbed_execution_spec(execution)
                 execution.finished_at = now
                 execution.lease_until = None
                 execution.claimed_by = None
@@ -714,7 +757,7 @@ class SandboxRepository:
                             session.cleanup_state = "required"
                         execution.state = "failed"
                         execution.error_code = "sandbox_session_closed"
-                        execution.request_spec = {"source_scrubbed": True}
+                        execution.request_spec = _scrubbed_execution_spec(execution)
                         execution.finished_at = now
                         execution.lease_until = None
                         execution.claimed_by = None
@@ -843,7 +886,7 @@ class SandboxRepository:
                 ):
                     execution.state = "failed"
                     execution.error_code = "sandbox_source_integrity_failed"
-                    execution.request_spec = {"source_scrubbed": True}
+                    execution.request_spec = _scrubbed_execution_spec(execution)
                     execution.finished_at = now
                     execution.lease_until = None
                     execution.claimed_by = None
@@ -944,7 +987,7 @@ class SandboxRepository:
             if execution.state in {"prepared", "running"}:
                 execution.state = "cancelled"
                 execution.error_code = "session_cancelled"
-                execution.request_spec = {"source_scrubbed": True}
+                execution.request_spec = _scrubbed_execution_spec(execution)
                 execution.finished_at = now
                 execution.lease_until = None
                 execution.claimed_by = None
@@ -958,7 +1001,7 @@ class SandboxRepository:
             if execution.state in {"prepared", "running"}:
                 execution.state = "failed"
                 execution.error_code = "session_expired"
-                execution.request_spec = {"source_scrubbed": True}
+                execution.request_spec = _scrubbed_execution_spec(execution)
                 execution.finished_at = now
                 execution.lease_until = None
                 execution.claimed_by = None
@@ -970,7 +1013,7 @@ class SandboxRepository:
             if execution.state in {"prepared", "running"}:
                 execution.state = "failed"
                 execution.error_code = "sandbox_session_closed"
-                execution.request_spec = {"source_scrubbed": True}
+                execution.request_spec = _scrubbed_execution_spec(execution)
                 execution.finished_at = now
                 execution.lease_until = None
                 execution.claimed_by = None
@@ -1084,7 +1127,7 @@ class SandboxRepository:
                 else "session_expired" if expired
                 else "sandbox_session_closed"
             )
-            execution.request_spec = {"source_scrubbed": True}
+            execution.request_spec = _scrubbed_execution_spec(execution)
             execution.finished_at = now
             execution.lease_until = None
             execution.claimed_by = None
@@ -1315,7 +1358,7 @@ class SandboxRepository:
                     execution.result["test_evidence_trust"] = "trusted_stdio_supervisor"
             execution.state = "succeeded" if exit_code == 0 else "failed"
             execution.error_code = None if exit_code == 0 else "sandbox_nonzero_exit"
-            execution.request_spec = {"source_scrubbed": True, **({"completion_binding": {
+            execution.request_spec = {**_scrubbed_execution_spec(execution), **({"completion_binding": {
                 "worker_id": worker_id, "attempt": execution.attempts,
                 "sha256": self._stdio_completion_digest(observation),
             }} if expected_contract == STDIO_EXECUTOR_CONTRACT else {})}
@@ -1382,7 +1425,7 @@ class SandboxRepository:
             if stopped is None:
                 execution.state = "failed"
                 execution.error_code = error_code
-            execution.request_spec = {"source_scrubbed": True}
+            execution.request_spec = _scrubbed_execution_spec(execution)
             execution.finished_at = now
             execution.lease_until = None
             execution.claimed_by = None
@@ -1983,7 +2026,7 @@ class SandboxRepository:
                         row.cleanup_state = "required"
                     execution.state = "cancelled"
                     execution.error_code = "session_cancelled"
-                    execution.request_spec = {"source_scrubbed": True}
+                    execution.request_spec = _scrubbed_execution_spec(execution)
                     execution.finished_at = now
                     execution.lease_until = None
                     execution.claimed_by = None

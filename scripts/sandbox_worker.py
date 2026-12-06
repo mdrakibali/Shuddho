@@ -267,7 +267,7 @@ def build_bwrap_command(
         str(source),
         "/work/main.py",
         "--chdir",
-        "/work",
+        "/repo" if repository_path is not None else "/work",
         "--clearenv",
         "--setenv",
         "HOME",
@@ -345,7 +345,7 @@ def decode_repository_snapshot(source: str) -> dict:
                 raise ValueError("unsafe path")
             seen.add(path)
             raw = base64.b64decode(item["content_b64"], validate=True)
-            if (type(item["byte_size"]) is not int or not 1 <= len(raw) <= 262144
+            if (type(item["byte_size"]) is not int or len(raw) > 262144
                     or len(raw) != item["byte_size"] or b"\x00" in raw
                     or hashlib.sha256(raw).hexdigest() != item["sha256"]):
                 raise ValueError("invalid content")
@@ -385,22 +385,59 @@ import pathlib
 import sys
 import unittest
 
-root = pathlib.Path(sys.argv[1])
+root = pathlib.Path(sys.argv[1]).resolve()
 receipt_path = pathlib.Path(sys.argv[2])
 sys.path.insert(0, str(root))
 receipt = {"version": 1, "profile": "python_unittest", "tests_run": 0,
            "failures": 0, "errors": 0, "skipped": 0, "outcome": "failed"}
+
+def load_selected_module(name, path, *, package=False):
+    # Parent initializers or earlier selected files may already have imported
+    # this module. Reuse its matching snapshot origin, never a different file.
+    if name in sys.modules:
+        module = sys.modules[name]
+        spec = getattr(module, "__spec__", None)
+        origins = (getattr(module, "__file__", None), getattr(spec, "origin", None))
+        if any(not isinstance(origin, str) or pathlib.Path(origin).resolve() != path for origin in origins):
+            raise ImportError("Cached module does not match the selected snapshot")
+        if package and (
+            [pathlib.Path(item).resolve() for item in getattr(module, "__path__", ())] != [path.parent]
+            or [pathlib.Path(item).resolve() for item in (spec.submodule_search_locations or ())] != [path.parent]
+        ):
+            raise ImportError("Cached package does not match the selected snapshot")
+        return module
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("Unable to load a selected test file")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    parent, _, child = name.rpartition(".")
+    if parent:
+        setattr(sys.modules[parent], child, module)
+    return module
+
 try:
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     for relative in TEST_FILES:
-        module_name = "_fly_test_" + hashlib.sha256(relative.encode("utf-8")).hexdigest()[:16]
-        spec = importlib.util.spec_from_file_location(module_name, root.joinpath(*relative.split("/")))
-        if spec is None or spec.loader is None:
-            raise RuntimeError("Unable to load a selected test file")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = module
-        spec.loader.exec_module(module)
+        path = root.joinpath(*relative.split("/"))
+        packages = []
+        directory = path.parent
+        while directory != root and directory.name.isidentifier() and (directory / "__init__.py").is_file():
+            packages.append(directory)
+            directory = directory.parent
+        package_name = ""
+        for directory in reversed(packages):
+            package_name = (package_name + "." if package_name else "") + directory.name
+            module = load_selected_module(package_name, directory / "__init__.py", package=True)
+        if not package_name or path.name != "__init__.py":
+            # Keep arbitrary nonpackage filenames supported without discovering
+            # other test files. Only real package members need qualified names.
+            leaf = (path.stem if package_name and path.stem.isidentifier()
+                    else "_fly_test_" + hashlib.sha256(relative.encode("utf-8")).hexdigest()[:16])
+            module_name = (package_name + "." if package_name else "") + leaf
+            module = load_selected_module(module_name, path)
         suite.addTests(loader.loadTestsFromModule(module))
     result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2).run(suite)
     receipt.update(tests_run=result.testsRun, failures=len(result.failures) + len(result.unexpectedSuccesses),
