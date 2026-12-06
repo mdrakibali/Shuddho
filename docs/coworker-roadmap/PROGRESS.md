@@ -1,3 +1,9 @@
+## 6 December 2026 — Package 03 generation snapshot follow-up
+
+PR #1068 initial head `286e3fd63e656c1e1070002682d6ac2771ad470f`: [frontend CI](https://github.com/rumman52/Shuddho/actions/runs/47676531366/job/146167572463) passed 368 Web Editor, 4 Coworker and 37 Writing tests (zero failures/skips), including the A–B–A regression; all three builds passed. That evidence predates this follow-up.
+
+The captured generation callback could submit an obsolete instruction/editor snapshot and select a late result after local edits. Test-first commit `69fd1871c23c0966ee297e5f6f21dce446b81742`, correction `93755e2f137c3c8f499690e7826d116a72d74dde`. Recheck the live client, project, revision, manifest, instruction, dirty state, capability and parent-busy state before admission and result selection. The proposal itself remains inert and retrievable by refresh; approval/application are unchanged. Local extracted callback harness `node --test /tmp/rukh-generation-scope/scope.test.cjs`: RED 4 failed / 1 passed, GREEN 5 passed / 0 failed / 0 skipped. Four additional React regressions are committed but have not yet been observed on new-head CI. Local Git DNS remains unavailable. No independent review, staging, provider operations, or activation. Node repository runner remains disabled pending actual worker qualification.
+
 ## 6 December 2026 — Package 03 Fly proposal retry identity (Asia/Dhaka)
 
 Base `3ab63b77c91ea11ae5bb0d166b2fae3b6c314177`; bounded branch `fix/rukh-fly-generation-retry-identity-20261206`. The prior generation UI retained only its most recent request key. An uncertain A response followed by B and then A could submit a second identity for A. Preserve per-project/revision/manifest/instruction keys in the existing component lifetime, clearing on client/project scope reset, matching the existing test-admission identity approach. This does not change server approval, model budgets, worker authority, or profile eligibility.
