@@ -326,7 +326,7 @@ def container_double(monkeypatch, tmp_path, receipt, *, lost="", remove_fails=Fa
             containers[container_id]["running"] = True
             if lost == "start":
                 raise policy.PolicyError("docker response uncertain")
-            output = stdout if stdout is not None else b'{"cleanup":"verified"}\n'
+            output = stdout if stdout is not None else b'{"stdio_evidence":{"profile":"python_stdio_v1"}}\n{"cleanup":"verified"}\n'
         elif arguments[0] == "ps":
             output = "\n".join(containers).encode()
         elif arguments[0] == "inspect":
@@ -373,6 +373,7 @@ def test_successful_image_evidence_requires_destroyed_container_and_live_readbac
     state, containers, commands = container_double(monkeypatch, tmp_path, receipt)
     report = policy.run_container(state, "controlled-image:ci")
     assert not containers
+    assert report["stdio_evidence"] == {"profile": "python_stdio_v1"}
     assert report["cleanup"] == "verified"
     assert report["host_enforcement"]["container_id"] == "c" * 64
     assert report["host_enforcement"]["container_removed"] is True
@@ -382,14 +383,14 @@ def test_successful_image_evidence_requires_destroyed_container_and_live_readbac
 
 
 @pytest.mark.parametrize("stdout", [
-    b'',
-    b'{"cleanup":"verified"}\n{}\n',
-    b'null\n',
-    b'{"host_enforcement":{"container_removed":true}}\n',
-    b'{"stdio_evidence":{}}\n',
-    b'not-json\n',
+    b'{"cleanup":"verified"}\n',
+    b'{"stdio_evidence":{}}\n{"cleanup":"verified"}\n{}\n',
+    b'{"stdio_evidence":null}\n{"cleanup":"verified"}\n',
+    b'{"stdio_evidence":{}}\n{"host_enforcement":{"container_removed":true}}\n',
+    b'{"stdio_evidence":{}}\n{"stdio_evidence":{}}\n',
+    b'{"stdio_evidence":{}}\nnot-json\n',
 ])
-def test_image_reports_must_match_fixed_qualifier_and_cannot_supply_host_attestation(monkeypatch, tmp_path, receipt, stdout):
+def test_image_reports_cannot_omit_functional_receipts_or_supply_host_attestation(monkeypatch, tmp_path, receipt, stdout):
     state, containers, commands = container_double(monkeypatch, tmp_path, receipt, stdout=stdout)
     with pytest.raises(policy.PolicyError, match="image_report_invalid"):
         policy.run_container(state, "controlled-image:ci")

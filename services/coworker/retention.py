@@ -4,6 +4,7 @@ from datetime import timedelta
 from uuid import uuid4
 
 from sqlalchemy import delete, select
+from sqlalchemy.exc import OperationalError
 
 from .errors import CoworkerError
 from .models import Conversation, ConversationMessage, Project, ProjectResource, GitHubConnectAttempt, GitHubInstallation, GitHubRepositoryBinding
@@ -203,6 +204,22 @@ class RetentionService:
                     "Wait for AI replies to finish, cancel or finish other active work, close browser/sandbox sessions, and reconcile automation schedule deletion before erasing this account.",
                     409,
                 )
+
+            # Workers hold Session -> Execution before Account/Project and
+            # their audit-event FK may also need Account. Erasure already owns
+            # Account: never wait on a worker, even for an expired/terminal row.
+            # Lock the complete owned set before revocation or destructive work.
+            try:
+                for model in (SandboxSession, SandboxExecution):
+                    db.scalars(select(model.id).where(
+                        model.owner_id == owner,
+                    ).order_by(model.id).with_for_update(nowait=True)).all()
+            except OperationalError as error:
+                if getattr(error.orig, "sqlstate", None) != "55P03":
+                    raise
+                raise CoworkerError(
+                    "account_active", "Wait for sandbox worker cleanup before erasing this account.", 409,
+                ) from None
 
             # Revoke provider tokens before deleting their encrypted local
             # copies. If GitHub cannot confirm revocation, abort account

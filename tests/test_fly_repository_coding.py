@@ -157,6 +157,72 @@ def _fly_state(container, owner, project_id):
         )
 
 
+def test_empty_text_upload_keeps_exact_bytes_and_document_parser_guards(container, signed_client):
+    from services.coworker.extraction import extract_in_subprocess
+
+    owner = account(container)
+    client, headers = signed_client
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    response = client.post("/api/v1/documents", headers=headers(), json={
+        "filename": "package__init__.py.txt", "byte_size": 0, "sha256": empty_sha,
+    })
+    assert response.status_code == 201, response.text
+    document = response.json()
+    content_path = f"/api/v1/documents/{document['id']}/content"
+    assert client.put(content_path, headers=headers(), content=b"x").status_code == 413
+    assert container.repository.get_upload(owner, document["id"])["state"] == "awaiting_upload"
+    completed = client.put(content_path, headers=headers(), content=b"")
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["byte_size"] == 0
+    assert completed.json()["sha256"] == empty_sha
+    assert client.get(content_path, headers=headers()).content == b""
+    assert client.get(content_path, headers=headers("bob")).status_code == 404
+    stored = container.repository.get_upload(owner, document["id"])
+    assert container.storage.get(stored["object_key"], 0) == b""
+    for filename, size in [("empty.docx", 0), ("empty.csv", 0), ("negative.txt", -1)]:
+        assert client.post("/api/v1/documents", headers=headers(), json={
+            "filename": filename, "byte_size": size, "sha256": empty_sha,
+        }).status_code == 422
+    # Code snapshots may be empty; narrative document extraction still requires text.
+    with pytest.raises(CoworkerError) as error:
+        extract_in_subprocess(b"", "txt", 20000)
+    assert error.value.code == "empty_document"
+
+
+def test_empty_fly_files_survive_sync_exact_review_apply_and_replay(container):
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    owner, project_id, _ = _fly_workspace(container, contents={
+        "package/__init__.py": "", "package/app.py": "value = 1\n",
+    })
+    original = container.fly_workspace.get(owner, project_id)
+    empty = next(item for item in original["files"] if item["path"] == "package/__init__.py")
+    assert (empty["content"], empty["byte_size"], empty["sha256"]) == ("", 0, empty_sha)
+    proposal = _fly_proposal(container, owner, project_id, changes=[
+        {"path": "package/marker.py", "operation": "create", "content": "", "rationale": "Add an empty module."},
+        {"path": "package/app.py", "operation": "update", "content": "", "rationale": "Remove the obsolete implementation."},
+    ])
+    detail = container.fly_code.get_proposal(owner, project_id, proposal["id"])
+    assert {item["after_sha256"] for item in detail["changes"]} == {empty_sha}
+    before = _fly_state(container, owner, project_id)
+    with pytest.raises(CoworkerError) as error:
+        container.fly_code.apply(owner, project_id, proposal["id"], proposal["review_sha256"])
+    assert error.value.code == "fly_patch_approval_required"
+    _approve(container, owner, project_id, proposal)
+    assert _fly_state(container, owner, project_id) == before
+    applied = container.fly_code.apply(owner, project_id, proposal["id"], proposal["review_sha256"])
+    assert {item["path"] for item in applied["files"]} == {"package/__init__.py", "package/app.py", "package/marker.py"}
+    assert all((item["content"], item["byte_size"], item["sha256"]) == ("", 0, empty_sha) for item in applied["files"])
+    with container.repository.sessions() as db:
+        for item in applied["files"]:
+            version = db.get(DocumentVersion, item["version_id"])
+            assert container.storage.get(version.object_key, 0) == b""
+    after = _fly_state(container, owner, project_id)
+    assert after[3] == before[3] + 2
+    assert after[4] == before[4], "zero-byte versions consume a file slot, not invented storage bytes"
+    assert container.fly_code.apply(owner, project_id, proposal["id"], proposal["review_sha256"]) == applied
+    assert _fly_state(container, owner, project_id) == after
+
+
 def test_fly_exact_review_and_separate_atomic_apply_routes(container, signed_client):
     owner, project_id, _ = _fly_workspace(container, contents={"src/app.py": "value = 1\n", "old.py": "old = True\n"})
     proposal = _fly_proposal(container, owner, project_id, changes=[

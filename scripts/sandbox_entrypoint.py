@@ -62,7 +62,7 @@ def _root_owned_regular(path: Path) -> None:
 def check_image_environment() -> None:
     if (os.geteuid(), os.getegid()) != (65532, 65532):
         raise policy.PolicyError("sandbox_apparmor_worker_identity_required")
-    for filename in ("sandbox_entrypoint.py", "sandbox_apparmor.py", "sandbox_worker.py", "sandbox_image_qualification.py"):
+    for filename in ("sandbox_entrypoint.py", "sandbox_apparmor.py", "sandbox_worker.py", "fly_stdio_profile.py", "sandbox_image_qualification.py"):
         _root_owned_regular(IMAGE_ROOT / filename)
     for filename in policy.SOURCE_FILES:
         _root_owned_regular(IMAGE_ROOT / "apparmor" / filename)

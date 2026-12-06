@@ -341,13 +341,16 @@ def run_container(state: Path, image: str) -> dict:
         _write_json(state / "state.json", manifest)
         result = _docker(["start", "--attach", container_id], timeout=90)
         try:
-            # Candidate output is captured by the worker; only the fixed
-            # qualifier emits this single host-visible evidence envelope.
+            # Preserve both original, fixed qualifier reports. Candidate output
+            # is captured by the worker; it cannot add a host evidence envelope.
             reports = [json.loads(line) for line in result.stdout.decode().splitlines() if line.strip()]
-            if (len(reports) != 1 or not isinstance(reports[0], dict)
-                    or "host_enforcement" in reports[0] or "stdio_evidence" in reports[0]):
+            if (len(reports) != 2 or not isinstance(reports[0], dict)
+                    or set(reports[0]) != {"stdio_evidence"}
+                    or not isinstance(reports[0]["stdio_evidence"], dict)
+                    or not isinstance(reports[1], dict)
+                    or "stdio_evidence" in reports[1] or "host_enforcement" in reports[1]):
                 raise ValueError
-            report = reports[0]
+            report = dict(reports[1], stdio_evidence=reports[0]["stdio_evidence"])
         except (IndexError, ValueError, UnicodeError) as error:
             raise PolicyError("sandbox_apparmor_image_report_invalid") from error
     finally:

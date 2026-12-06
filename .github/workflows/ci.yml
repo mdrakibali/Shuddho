@@ -241,6 +241,7 @@ jobs:
           SHUDDHO_REQUIRE_FLY_WORKER_ISOLATION: "true"
           SHUDDHO_FLY_WORKER_APPARMOR_PROFILE: shuddho-sandbox-worker
           SHUDDHO_FLY_WORKER_EVIDENCE: /tmp/fly-repository-container-evidence.json
+          SHUDDHO_FLY_STDIO_EVIDENCE: /tmp/fly-stdio-container-evidence.json
         run: |
           uv run --locked --extra coworker pytest tests/test_fly_repository_container.py -q -rs --junitxml=/tmp/fly-repository-container.xml
           uv run --locked python -m scripts.mandatory_test_gate /tmp/fly-repository-container.xml --required-module tests.test_fly_repository_container
@@ -268,6 +269,7 @@ jobs:
           path: |
             /tmp/fly-repository-container.xml
             /tmp/fly-repository-container-evidence.json
+            /tmp/fly-stdio-container-evidence.json
             /tmp/fly-apparmor-source.xml
             /tmp/fly-apparmor-load.json
             /tmp/fly-apparmor-after.json
@@ -602,6 +604,8 @@ jobs:
             tests/test_fly_repository_coding.py \
             tests/test_fly_repository_execution.py \
             tests/test_fly_repository_worker.py \
+            tests/test_fly_stdio_profile.py \
+            tests/test_fly_stdio_repository.py \
             tests/test_sandbox_admission_locking.py \
             -q -rs --junitxml=/tmp/fly-repository-coding.xml
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_coworker
@@ -609,6 +613,8 @@ jobs:
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_coding
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_execution
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_worker
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_stdio_profile
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_stdio_repository
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_sandbox_admission_locking
       - name: Keep Fly repository coding test evidence
         if: always()

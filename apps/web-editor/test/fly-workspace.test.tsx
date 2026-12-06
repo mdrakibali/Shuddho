@@ -61,6 +61,140 @@ async function repositoryWorkspace(run: (tree: ReactTestRenderer, state: any) =>
   } finally { if (tree) await act(async () => tree.unmount()); globalThis.window = oldWindow; }
 }
 
+async function holdRepositoryImport(tree: ReactTestRenderer, state: any, boundary: "download" | "integrity") {
+  const originOwner = tree.root.findByType(FlyWorkspace).props.accountId;
+  const content = "def imported_helper():\n    return 7\n";
+  const incoming = { repository: "acme/demo", branch: "main", commit_sha: "a".repeat(40), path: "src/extra.py", content,
+    byte_size: new TextEncoder().encode(content).length, sha256: createHash("sha256").update(content).digest("hex"), blob_sha: "e".repeat(40) };
+  state.client.githubRepositoryTree = async () => ({ repository: incoming.repository, branch: incoming.branch, commit_sha: incoming.commit_sha,
+    files: [{ path: incoming.path, size: incoming.byte_size, sha: incoming.blob_sha }], truncated: false });
+  await act(async () => { action(tree.root, "Refresh files").props.onClick(); });
+  await act(async () => {
+    tree.root.findByType(FlyRepositoryPanel).findByProps({ type: "checkbox" }).props.onChange({ target: { checked: true } });
+  });
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let entered!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const wait = async () => { entered(); await held; };
+  const digest = globalThis.crypto.subtle.digest;
+  const pendingHashes: Promise<ArrayBuffer>[] = [];
+  state.client.githubRepositoryFile = async (projectId: string, path: string, commit: string) => {
+    assert.equal(projectId, state.projectId);
+    assert.equal(path, "src/extra.py");
+    assert.equal(commit, "a".repeat(40));
+    if (boundary === "download") await wait();
+    return incoming;
+  };
+  globalThis.crypto.subtle.digest = (algorithm, data) => {
+    const pending = (async () => {
+      if (boundary === "integrity") await wait();
+      return digest.call(globalThis.crypto.subtle, algorithm, data);
+    })();
+    pendingHashes.push(pending);
+    return pending;
+  };
+  await act(async () => { action(tree.root, "Add 1 file(s) to Fly").props.onClick(); await started; });
+  let completion: Promise<void> | undefined;
+  const finish = () => completion ??= (async () => {
+    try {
+      await act(async () => { release(); });
+      await act(async () => { await Promise.all(pendingHashes); });
+      // CoworkerGate remounts the workspace for a different authenticated owner;
+      // an old child has no visible completion notice in the replacement tree.
+      if (tree.root.findByType(FlyWorkspace).props.accountId !== originOwner) return;
+      const deadline = Date.now() + 2000;
+      while (true) {
+        const panel = tree.root.findByType(FlyRepositoryPanel);
+        const done = panel.findAllByProps({ role: "alert" }).length > 0 ||
+          panel.findAllByProps({ role: "status" }).some(node => node.children.some(text => typeof text === "string" && text.startsWith("Imported ")));
+        if (done) return;
+        assert.ok(Date.now() < deadline, "the real repository import must finish");
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 1)); });
+      }
+    } finally { globalThis.crypto.subtle.digest = digest; }
+  })();
+  return { incoming, finish };
+}
+
+for (const boundary of ["download", "integrity"] as const) {
+  for (const change of ["draft", "project", "owner", "repository"] as const) {
+    test(`Fly repository import keeps the current draft when the ${change} changes during ${boundary}`, async () => {
+      await repositoryWorkspace(async (tree, state) => {
+        const originalKey = "rukh-fly-workspace:v1:owner:project:" + state.projectId;
+        const originalDraft = JSON.parse(state.storage.get(originalKey));
+        const { finish } = await holdRepositoryImport(tree, state, boundary);
+        try {
+          let currentKey = originalKey;
+          if (change === "draft") {
+            const editor = tree.root.findByProps({ "aria-label": "Code editor" });
+            assert.equal(editor.props.disabled, false, "typing remains available while the repository import awaits");
+            await act(async () => editor.props.onChange({ target: { value: "def answer():\n    return 999 # NEWER_EDIT\n" } }));
+          } else if (change === "project") {
+            const project = tree.root.findByProps({ "aria-label": "Attach saved files to project" });
+            assert.equal(project.props.disabled, false, "project switching remains available while the repository import awaits");
+            const other = "00000000-0000-4000-8000-000000000099";
+            await act(async () => project.props.onChange({ target: { value: other } }));
+            await act(async () => tree.root.findByProps({ "aria-label": "Code editor" }).props.onChange({ target: { value: "# OTHER_PROJECT_PRIVATE_DRAFT\n" } }));
+            currentKey = "rukh-fly-workspace:v1:owner:project:" + other;
+          } else if (change === "owner") {
+            currentKey = "rukh-fly-workspace:v1:other-owner";
+            state.storage.set(currentKey, JSON.stringify({ activeId: "other-source", files: [
+              { id: "other-source", name: "other.py", language: "python", content: "# OTHER_OWNER_PRIVATE_DRAFT\n" },
+            ] }));
+            await act(async () => tree.update(<FlyWorkspace key="other-owner" client={state.client as CoworkerClient} accountId="other-owner" />));
+          } else {
+            // A refreshed binding can arrive independently of the held import.
+            // Keep owner, project and the exact draft unchanged in this case.
+            const refreshed = { ...state.client,
+              githubRepository: async () => ({ repository: { project_id: state.projectId, full_name: "acme/other", default_branch: "main", can_read_contents: true } }),
+              githubRepositoryTree: async () => ({ repository: "acme/other", branch: "main", commit_sha: "f".repeat(40), files: [], truncated: false }),
+            };
+            await act(async () => tree.update(<FlyWorkspace client={refreshed as CoworkerClient} accountId="owner" />));
+            assert.ok(JSON.stringify(tree.toJSON()).includes("acme/other"));
+          }
+          const expected = JSON.parse(state.storage.get(currentKey));
+          await finish();
+          assert.deepEqual(JSON.parse(state.storage.get(currentKey)), expected,
+            "a late import must not restore old bytes or insert another scope's source");
+          if (change === "project" || change === "owner") {
+            assert.deepEqual(JSON.parse(state.storage.get(originalKey)), originalDraft, "the originating draft is preserved too");
+          }
+          const panel = tree.root.findByType(FlyRepositoryPanel);
+          if (change === "owner") {
+            assert.equal(panel.findAllByProps({ role: "alert" }).length, 0,
+              "an old owner's import notice must not leak into the remounted workspace");
+          } else {
+            assert.ok(panel.findAllByProps({ role: "alert" }).some(node => /changed.*import|import.*changed/i.test(node.children.join(""))),
+              "a discarded import must show a retryable error in the repository panel");
+          }
+          assert.deepEqual(state.documents, [], "import must remain read-only until an explicit save or sync");
+          assert.deepEqual(state.syncs, []);
+        } finally { await finish(); }
+      });
+    });
+  }
+}
+
+test("Fly repository import appends a verified pinned file when its originating scope stays current", async () => {
+  await repositoryWorkspace(async (tree, state) => {
+    const key = "rukh-fly-workspace:v1:owner:project:" + state.projectId;
+    const before = JSON.parse(state.storage.get(key));
+    const { incoming, finish } = await holdRepositoryImport(tree, state, "download");
+    await finish();
+    const after = JSON.parse(state.storage.get(key));
+    assert.equal(after.files.length, 2);
+    assert.deepEqual(after.files[0], before.files[0], "import preserves the existing file and its provenance");
+    assert.equal(after.files[1].content, "def imported_helper():\n    return 7\n");
+    assert.deepEqual(after.files[1].origin, { repository: "acme/demo", path: "src/extra.py", branch: "main",
+      commitSha: "a".repeat(40), repositorySha: "e".repeat(40), sourceSha256: incoming.sha256 });
+    assert.equal(after.activeId, after.files[1].id);
+    assert.equal(tree.root.findByType(FlyRepositoryPanel).findAllByProps({ role: "alert" }).length, 0);
+    assert.deepEqual(state.documents, []);
+    assert.deepEqual(state.syncs, []);
+  });
+});
+
 test("Fly sync preserves repository paths and hydrates the editor from the verified server manifest", async () => {
   await repositoryWorkspace(async (tree, state) => {
     await act(async () => { await action(tree.root, "Sync workspace").props.onClick(); });
@@ -72,6 +206,29 @@ test("Fly sync preserves repository paths and hydrates the editor from the verif
     assert.equal(imported.origin.source_sha256, state.digest);
     assert.equal(tree.root.findByProps({ "aria-label": "Code editor" }).props.value, state.source);
     assert.ok(JSON.stringify(tree.toJSON()).includes("Saved revision"));
+  });
+});
+
+test("Fly sync preserves imported empty package files without adding placeholder bytes", async () => {
+  await repositoryWorkspace(async (tree, state) => {
+    const emptyDigest = createHash("sha256").update("").digest("hex");
+    await act(async () => tree.root.findByType(FlyRepositoryPanel).props.onImportFiles([{
+      repository: "acme/demo", branch: "main", commit_sha: "a".repeat(40),
+      path: "src/__init__.py", content: "", byte_size: 0, sha256: emptyDigest, blob_sha: "d".repeat(40),
+    }]));
+    assert.equal(action(tree.root, "Save").props.disabled, false);
+    await act(async () => { await action(tree.root, "Save").props.onClick(); });
+    assert.equal(state.documents.at(-1).content, "");
+    await act(async () => { await action(tree.root, "Sync workspace").props.onClick(); });
+    assert.equal(state.syncs.length, 1);
+    const saved = state.syncs[0].files.find((item: any) => item.path === "src/__init__.py");
+    assert.ok(saved, "empty package files remain part of the reviewed snapshot");
+    assert.equal(saved.byte_size, 0);
+    assert.equal(saved.sha256, emptyDigest);
+    assert.equal(saved.origin.source_sha256, emptyDigest);
+    assert.equal(state.documents.find((item: any) => item.document_id === saved.document_id).content, "");
+    assert.equal(tree.root.findByProps({ "aria-label": "Code editor" }).props.value, "");
+    assert.equal(tree.root.findByType(FlyCodePanel).props.localChanges, false);
   });
 });
 
@@ -155,6 +312,47 @@ test("Fly ignores saved metadata from an earlier owner even when editor identiti
     } finally { await act(async () => { release(); await saving; }); }
   });
 });
+
+for (const boundary of ["catalog", "project"] as const) {
+  for (const change of ["draft", "owner"] as const) {
+    test(`Fly sync stops before further writes when the ${change} changes during the ${boundary} read`, async () => {
+      await repositoryWorkspace(async (tree, state) => {
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        let entered!: () => void;
+        const started = new Promise<void>(resolve => { entered = resolve; });
+        const method = boundary === "catalog" ? "workspaceManifest" : "project";
+        const original = state.client[method];
+        state.client[method] = async (...args: any[]) => { entered(); await held; return original(...args); };
+        const uploads: string[] = [];
+        const links: string[] = [];
+        const upload = state.client.upload;
+        state.client.upload = async (file: File) => { uploads.push(await file.text()); return upload(file); };
+        state.client.linkProjectResource = async (...args: string[]) => { links.push(args.join(":")); };
+        let syncing!: Promise<void>;
+        await act(async () => { syncing = action(tree.root, "Sync workspace").props.onClick(); await started; });
+        try {
+          if (change === "owner") {
+            await act(async () => tree.update(<FlyWorkspace client={state.client as CoworkerClient} accountId="other-owner" />));
+          } else {
+            // An editor event can already be queued when the sync disables its control.
+            await act(async () => tree.root.findByProps({ "aria-label": "Code editor" }).props.onChange({
+              target: { value: "def answer():\n    return 9001\n" },
+            }));
+          }
+          await act(async () => { release(); await syncing; });
+          assert.equal(uploads.length, boundary === "catalog" ? 0 : 1,
+            "a superseded sync cannot upload more source snapshots");
+          assert.deepEqual(links, [], "a superseded sync cannot attach obsolete files to the project");
+          assert.deepEqual(state.syncs, [], "the obsolete snapshot cannot become the saved workspace");
+          if (change === "draft") {
+            assert.equal(tree.root.findByProps({ "aria-label": "Code editor" }).props.value, "def answer():\n    return 9001\n");
+          }
+        } finally { await act(async () => { release(); await syncing; }); }
+      });
+    });
+  }
+}
 
 test("Fly renders an agent-first Codex-style workspace with explicit runtime boundaries", () => {
   const html = renderToString(<FlyWorkspace client={{} as CoworkerClient} accountId="test-account" />);
