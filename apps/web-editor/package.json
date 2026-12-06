@@ -16,7 +16,7 @@
     "@rukh/auth": "0.1.0",
     "@rukh/coworker-client": "0.1.0",
     "@supabase/supabase-js": "^2.116.0",
-    "@tiptap/core": "^2.10.0",
+    "@tiptap/core": "^2.27.3",
     "@tiptap/react": "^2.10.0",
     "@tiptap/starter-kit": "^2.10.0",
     "react": "^18.3.1",
