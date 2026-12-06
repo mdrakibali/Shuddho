@@ -141,12 +141,12 @@ class Day2API:
             value = json.loads(request.content)
             assert value["sha256"] == hashlib.sha256(self.source).hexdigest()
             self.document_filename = value["filename"]
-            return res(201, {"id": DOC_ID, "state": "pending"})
+            return res(201, {"id": DOC_ID, "version_id": VERSION_ID, "state": "pending"})
         if method == "PUT" and path == f"/api/v1/documents/{DOC_ID}/content":
             if user == TOKEN_B:
                 return res(404, {})
             self.uploaded = request.content
-            return res(200, {"id": DOC_ID, "state": "uploaded"})
+            return res(200, {"id": DOC_ID, "version_id": VERSION_ID, "state": "uploaded"})
         if method == "GET" and path == f"/api/v1/documents/{DOC_ID}/content":
             return res(404, {}) if user == TOKEN_B else res(200, content=self.uploaded)
         if method == "GET" and path == "/api/v1/documents":
@@ -309,6 +309,7 @@ def test_day2_real_document_artifact_and_owner_denial_contract(monkeypatch):
     result = exercise(monkeypatch, api)
     assert result["task_id"] == TASK_ID
     assert result["document_id"] == DOC_ID
+    assert result["document_version_id"] == VERSION_ID
     assert result["artifact_id"] == ART_ID
     assert result["artifact_sha256"] == hashlib.sha256(ARTIFACT).hexdigest()
     assert result["model_attempts"] == 1
@@ -317,6 +318,109 @@ def test_day2_real_document_artifact_and_owner_denial_contract(monkeypatch):
     assert api.task_payload["output_language"] == "en"
     assert any(c == ("GET", f"/api/v1/artifacts/{ART_ID}/download", TOKEN_B) for c in api.calls)
     assert any(c == ("GET", f"/api/v1/documents/{DOC_ID}/content", TOKEN_B) for c in api.calls)
+
+
+@pytest.mark.parametrize("version", [None, "", "not-a-version", 7, {"id": VERSION_ID}])
+def test_day2_requires_upload_version_before_sending_document_bytes(monkeypatch, version):
+    class InvalidVersionAPI(BidirectionalDay2API):
+        def __call__(self, request):
+            response = super().__call__(request)
+            if (request.method == "POST" and request.url.path == "/api/v1/documents"
+                    and request.headers.get("Authorization") == "Bearer " + TOKEN_A):
+                body = response.json()
+                if version is None:
+                    body.pop("version_id")
+                else:
+                    body["version_id"] = version
+                return httpx.Response(201, json=body, request=request)
+            return response
+
+    api = InvalidVersionAPI()
+    with pytest.raises(day2.Day2Failure, match="version identity"):
+        exercise(monkeypatch, api)
+    assert not any(method == "PUT" for method, _, _ in api.calls)
+    assert not any(method == "POST" and path == "/api/v1/tasks" for method, path, _ in api.calls)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("id", "99999999-9999-4999-8999-999999999999"),
+    ("version_id", "99999999-9999-4999-8999-999999999999"),
+    ("version_id", None),
+    ("state", "pending"),
+])
+def test_day2_requires_upload_completion_to_preserve_source_identity(monkeypatch, field, value):
+    class ChangedUploadAPI(BidirectionalDay2API):
+        def __call__(self, request):
+            response = super().__call__(request)
+            if (request.method == "PUT" and request.url.path == f"/api/v1/documents/{DOC_ID}/content"
+                    and response.status_code == 200):
+                return httpx.Response(200, json={**response.json(), field: value}, request=request)
+            return response
+
+    api = ChangedUploadAPI()
+    with pytest.raises(day2.Day2Failure, match="upload.*identity"):
+        exercise(monkeypatch, api)
+    assert not any(method == "POST" and path == "/api/v1/tasks" for method, path, _ in api.calls)
+
+
+@pytest.mark.parametrize("reported_task", [None, "99999999-9999-4999-8999-999999999999"])
+def test_day2_rejects_completion_for_another_task(monkeypatch, reported_task):
+    class ChangedTaskAPI(BidirectionalDay2API):
+        def __call__(self, request):
+            response = super().__call__(request)
+            if (request.method == "GET" and request.url.path == f"/api/v1/tasks/{TASK_ID}"
+                    and response.status_code == 200):
+                return httpx.Response(200, json={**response.json(), "id": reported_task}, request=request)
+            return response
+
+    api = ChangedTaskAPI()
+    with pytest.raises(day2.Day2Failure, match="task identity"):
+        exercise(monkeypatch, api)
+    assert ("GET", f"/api/v1/artifacts/{ART_ID}/content", TOKEN_A) not in api.calls
+
+
+def test_day2_rejects_source_version_different_from_upload_even_when_cited(monkeypatch):
+    class ChangedSourceAPI(BidirectionalDay2API):
+        def __call__(self, request):
+            response = super().__call__(request)
+            if (request.method == "GET" and request.url.path == f"/api/v1/tasks/{TASK_ID}"
+                    and response.status_code == 200):
+                body = response.json()
+                other_version = "99999999-9999-4999-8999-999999999999"
+                body["sources"][0]["id"] = other_version
+                body["draft"]["report"]["sections"][0]["source_ids"] = [other_version]
+                return httpx.Response(200, json=body, request=request)
+            return response
+
+    api = ChangedSourceAPI()
+    with pytest.raises(day2.Day2Failure, match="selected-document version provenance"):
+        exercise(monkeypatch, api)
+    assert ("GET", f"/api/v1/artifacts/{ART_ID}/content", TOKEN_A) not in api.calls
+
+
+def test_day2_records_the_actual_uploaded_version_when_every_readback_matches(monkeypatch):
+    version = "99999999-9999-4999-8999-999999999999"
+
+    class MatchingVersionAPI(BidirectionalDay2API):
+        def __call__(self, request):
+            response = super().__call__(request)
+            if response.status_code in {200, 201} and (
+                request.method == "POST" and request.url.path == "/api/v1/documents"
+                or request.method == "PUT" and request.url.path == f"/api/v1/documents/{DOC_ID}/content"
+            ):
+                return httpx.Response(response.status_code, json={**response.json(), "version_id": version}, request=request)
+            if (request.method == "GET" and request.url.path == f"/api/v1/tasks/{TASK_ID}"
+                    and response.status_code == 200):
+                body = response.json()
+                body["sources"][0]["id"] = version
+                body["draft"]["report"]["sections"][0]["source_ids"] = [version]
+                return httpx.Response(200, json=body, request=request)
+            return response
+
+    result = exercise(monkeypatch, MatchingVersionAPI())
+    assert result["status"] == "passed"
+    assert result["task_id"] == TASK_ID
+    assert result["document_version_id"] == version
 
 
 def test_day2_pdf_source_uses_pdf_extension_and_original_bytes(monkeypatch):
