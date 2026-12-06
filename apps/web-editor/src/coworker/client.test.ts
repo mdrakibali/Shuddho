@@ -4,6 +4,52 @@ import { createHash } from "node:crypto";
 import { CoworkerClient, WorkspaceError, parseProgress, sourceLink, trustedBase } from "./client";
 import { publicAuthConfig } from "./authConfig";
 
+test("Fly client binds review, application and test admissions to explicit owned identities", async () => {
+  const original = globalThis.fetch;
+  const seen: Array<{ url: string; options?: RequestInit }> = [];
+  const project = "00000000-0000-4000-8000-000000000001";
+  const proposal = "00000000-0000-4000-8000-000000000002";
+  const execution = "00000000-0000-4000-8000-000000000003";
+  const digest = "a".repeat(64);
+  globalThis.fetch = (async (url, options) => {
+    seen.push({ url: String(url), options });
+    return new Response(JSON.stringify({ revision: 2, sha256: digest }), { headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "fly-owner-token");
+    await client.flyCodeStatus();
+    await client.flyWorkspace(project);
+    await client.syncFlyWorkspace(project, { expected_revision: 1, repository: "acme/demo", branch: "main", commit_sha: "b".repeat(40), files: [] });
+    await client.generateFlyPatch(project, 2, "Fix the বাংলা test", "fly-patch-once");
+    await client.reviewFlyPatch(project, proposal, digest, "approve");
+    assert.equal(seen.filter(item => item.url.endsWith("/apply")).length, 0, "approval sends no application");
+    await client.applyFlyPatch(project, proposal, digest);
+    await client.runFlyRepositoryTests(project, 2, "fly-tests-once", proposal);
+    await client.cancelFlyRepositoryTest(project, execution);
+    await client.generateFlyRepair(project, execution, "fly-repair-once");
+    await client.runFlyRepositoryTests(project, 2, "fly-functional-once", proposal,
+      { profile: "python_stdio_v1", case_manifest_path: "বাংলা/fly-tests.json" });
+    assert.deepEqual(JSON.parse(String(seen[2].options?.body)), { expected_revision: 1, repository: "acme/demo", branch: "main", commit_sha: "b".repeat(40), files: [] });
+    assert.deepEqual(JSON.parse(String(seen[3].options?.body)), { expected_revision: 2, instruction: "Fix the বাংলা test" });
+    assert.equal(new Headers(seen[3].options?.headers).get("Idempotency-Key"), "fly-patch-once");
+    assert.deepEqual(JSON.parse(String(seen[4].options?.body)), { review_sha256: digest, decision: "approve" });
+    assert.deepEqual(JSON.parse(String(seen[5].options?.body)), { review_sha256: digest });
+    assert.deepEqual(JSON.parse(String(seen[6].options?.body)), { expected_revision: 2, patch_proposal_id: proposal });
+    assert.equal(new Headers(seen[6].options?.headers).get("Idempotency-Key"), "fly-tests-once");
+    assert.equal(seen[7].options?.method, "DELETE");
+    assert.equal(seen[8].url, `/backend/api/v1/projects/${project}/fly/tests/${execution}/repair`);
+    assert.equal(new Headers(seen[8].options?.headers).get("Idempotency-Key"), "fly-repair-once");
+    assert.deepEqual(JSON.parse(String(seen[9].options?.body)), { expected_revision: 2, patch_proposal_id: proposal,
+      profile: "python_stdio_v1", case_manifest_path: "বাংলা/fly-tests.json" });
+    assert.equal(new Headers(seen[9].options?.headers).get("Idempotency-Key"), "fly-functional-once");
+    assert.ok(seen.every(item => new Headers(item.options?.headers).get("Authorization") === "Bearer fly-owner-token"));
+    assert.ok(seen.every(item => item.options?.redirect === "error" && item.options?.cache === "no-store"));
+    assert.throws(() => client.applyFlyPatch(project, proposal, "changed-digest"));
+    assert.throws(() => client.flyWorkspace("../foreign-project"));
+    assert.equal(seen.length, 10);
+  } finally { globalThis.fetch = original; }
+});
+
 test("notification digest client uses authenticated bounded inbox routes and exact members", async () => {
   const original = globalThis.fetch;
   const seen: { url: string; options?: RequestInit }[] = [];
@@ -71,6 +117,178 @@ test("source uploads accept all six advertised formats without accepting unknown
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test("Writing upload carries one persisted identity with the exact bytes on every retry", async () => {
+  const original = globalThis.fetch;
+  const seen: Array<{ url: string; options?: RequestInit }> = [];
+  const id = "00000000-0000-4000-8000-000000000001";
+  const file = new File(["বাংলা exact copy\n"], "edited.txt", { type: "text/plain" });
+  globalThis.fetch = (async (url, options) => {
+    seen.push({ url: String(url), options });
+    return new Response(JSON.stringify({ id, version_id: id }), { headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "writing-owner-token");
+    await client.upload(file, "persisted-upload-request");
+    await client.upload(file, "persisted-upload-request");
+    assert.equal(seen.length, 4);
+    for (const index of [0, 2]) {
+      assert.equal(new Headers(seen[index].options?.headers).get("Idempotency-Key"), "persisted-upload-request");
+      assert.deepEqual(JSON.parse(String(seen[index].options?.body)), {
+        filename: file.name, byte_size: file.size, sha256: createHash("sha256").update(await file.text()).digest("hex"),
+      });
+      assert.equal(seen[index + 1].options?.body, file);
+    }
+    await assert.rejects(client.upload(file, "bad key"), /request key/i);
+    assert.equal(seen.length, 4);
+  } finally { globalThis.fetch = original; }
+});
+
+test("Writing metadata reads use direct owned endpoints and preserve precise project conflicts", async () => {
+  const original = globalThis.fetch;
+  const seen: Array<{ url: string; options?: RequestInit }> = [];
+  const id = "00000000-0000-4000-8000-000000000001";
+  globalThis.fetch = (async (url, options) => {
+    seen.push({ url: String(url), options });
+    return new Response(JSON.stringify(options?.method === "POST"
+      ? { error: { code: "project_revision_conflict", message: "Project changed." } }
+      : { id }), { status: options?.method === "POST" ? 409 : 200, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "metadata-owner-token");
+    await client.artifact(id); await client.document(id); await client.conversation(id);
+    assert.deepEqual(seen.map(item => item.url), ["artifacts", "documents", "conversations"].map(kind => `/backend/api/v1/${kind}/${id}`));
+    for (const request of seen) {
+      assert.equal(new Headers(request.options?.headers).get("Authorization"), "Bearer metadata-owner-token");
+      assert.equal(request.options?.redirect, "error");
+      assert.equal(request.options?.credentials, "omit");
+    }
+    assert.throws(() => client.artifact("../foreign-artifact"));
+    await assert.rejects(client.linkProjectResource(id, "conversation", id, 7), error =>
+      error instanceof WorkspaceError && error.status === 409 && error.code === "project_revision_conflict");
+  } finally { globalThis.fetch = original; }
+});
+
+test("empty TXT code snapshots upload exact zero bytes and retain the owner token", async () => {
+  const original = globalThis.fetch;
+  const seen: Array<{ url: string; options?: RequestInit }> = [];
+  const id = "00000000-0000-4000-8000-000000000001";
+  globalThis.fetch = (async (url, options) => {
+    seen.push({ url: String(url), options });
+    return new Response(JSON.stringify({ id }), { headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "owner-test-token");
+    const source = new File([], "package__init__.py.txt", { type: "text/plain" });
+    assert.equal((await client.upload(source)).id, id);
+    assert.equal(seen.length, 2);
+    assert.deepEqual(JSON.parse(String(seen[0].options?.body)), {
+      filename: source.name, byte_size: 0, sha256: createHash("sha256").update("").digest("hex"),
+    });
+    assert.equal(seen[1].options?.body, source);
+    assert.equal(new Headers(seen[1].options?.headers).get("Authorization"), "Bearer owner-test-token");
+  } finally { globalThis.fetch = original; }
+});
+
+for (const [filename, kind, body] of [
+  ["package__init__.py.txt", "txt", ""],
+  ["legacy-empty.TXT", undefined, ""],
+  ["existing.pdf", "pdf", "%PDF-controlled"],
+] as const) {
+  test(`source download preserves exact bytes and owner authentication for ${filename}`, async () => {
+    const originalFetch = globalThis.fetch;
+    const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const originalTimeout = globalThis.setTimeout;
+    const requests: Array<{ url: string; options?: RequestInit }> = [];
+    const blobs: Blob[] = [];
+    const revoked: string[] = [];
+    let cleanup: (() => void) | undefined;
+    let clicked = 0;
+    let removed = 0;
+    let appended = 0;
+    const anchor = { href: "", download: "", rel: "", click: () => { clicked += 1; }, remove: () => { removed += 1; } };
+    const id = "00000000-0000-4000-8000-000000000001";
+    const bytes = new TextEncoder().encode(body);
+    globalThis.fetch = (async (url, options) => {
+      requests.push({ url: String(url), options });
+      return new Response(bytes);
+    }) as typeof fetch;
+    Object.defineProperty(globalThis, "document", { configurable: true, value: {
+      createElement: (tag: string) => { assert.equal(tag, "a"); return anchor; },
+      body: { append: (value: unknown) => { assert.equal(value, anchor); appended += 1; } },
+    } });
+    URL.createObjectURL = blob => { blobs.push(blob as Blob); return "blob:controlled-source"; };
+    URL.revokeObjectURL = value => { revoked.push(value); };
+    globalThis.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+      if (timeout === 10000) { cleanup = handler as () => void; return 0; }
+      return originalTimeout(handler, timeout, ...args);
+    }) as typeof setTimeout;
+    try {
+      const client = new CoworkerClient("/backend", async () => "owner-download-token");
+      await client.downloadSourceDocument({ id, filename, kind, state: "uploaded", byte_size: bytes.length,
+        sha256: createHash("sha256").update(bytes).digest("hex") });
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].url, `/backend/api/v1/documents/${id}/content`);
+      assert.equal(new Headers(requests[0].options?.headers).get("Authorization"), "Bearer owner-download-token");
+      assert.equal(requests[0].options?.credentials, "omit");
+      assert.equal(requests[0].options?.redirect, "error");
+      assert.equal(requests[0].options?.cache, "no-store");
+      assert.equal(blobs.length, 1);
+      assert.deepEqual(new Uint8Array(await blobs[0].arrayBuffer()), bytes);
+      assert.deepEqual([appended, clicked, removed], [1, 1, 1]);
+      assert.equal(anchor.href, "blob:controlled-source");
+      assert.equal(anchor.download, filename);
+      assert.equal(anchor.rel, "noreferrer");
+      assert.ok(cleanup);
+      cleanup();
+      assert.deepEqual(revoked, ["blob:controlled-source"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
+      else Reflect.deleteProperty(globalThis, "document");
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+      globalThis.setTimeout = originalTimeout;
+    }
+  });
+}
+
+test("source download rejects invalid sizes and empty non-TXT documents before requesting content", async () => {
+  const original = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = (async () => { requests += 1; return new Response(); }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "owner-download-token");
+    const source = { id: "00000000-0000-4000-8000-000000000001", filename: "source.txt", kind: "txt", state: "uploaded", byte_size: 0 };
+    for (const byte_size of [-1, 8 * 1024 * 1024 + 1, Number.NaN, 0.5]) {
+      await assert.rejects(client.downloadSourceDocument({ ...source, byte_size }), /download limit/);
+    }
+    for (const kind of ["pdf", "docx", "csv", "xlsx", "pptx"]) {
+      await assert.rejects(client.downloadSourceDocument({ ...source, filename: `source.${kind}`, kind }), /download limit/);
+    }
+    await assert.rejects(client.downloadSourceDocument({ ...source, kind: "pdf" }), /download limit/);
+    assert.equal(requests, 0);
+  } finally { globalThis.fetch = original; }
+});
+
+test("an empty TXT download rejects a nonempty response before creating a browser download", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalCreate = URL.createObjectURL;
+  let requests = 0;
+  let downloads = 0;
+  globalThis.fetch = (async () => { requests += 1; return new Response("unexpected bytes"); }) as typeof fetch;
+  URL.createObjectURL = () => { downloads += 1; return "blob:unexpected"; };
+  try {
+    const client = new CoworkerClient("/backend", async () => "owner-download-token");
+    await assert.rejects(client.downloadSourceDocument({ id: "00000000-0000-4000-8000-000000000001",
+      filename: "source.txt", kind: "txt", state: "uploaded", byte_size: 0,
+      sha256: createHash("sha256").update("").digest("hex") }), /size does not match/);
+    assert.equal(requests, 1);
+    assert.equal(downloads, 0);
+  } finally { globalThis.fetch = originalFetch; URL.createObjectURL = originalCreate; }
 });
 
 test("research links cannot become script, local, credential-bearing, or nonstandard-port links", () => {

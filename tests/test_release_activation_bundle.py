@@ -355,21 +355,12 @@ def test_schema_v16_rejects_tampered_activation_attestation_reference(
 
 
 def quality_file(tmp_path: Path, rollout_path: Path) -> Path:
+    from live_evaluation_fixtures import quality_evidence
     return write_json(
         tmp_path / "quality.json",
         {
-            "mode": "live",
-            "release_id": RELEASE_ID,
+            **quality_evidence(release_id=RELEASE_ID, rollout_sha256=file_hash(rollout_path)),
             "generated_at": "2026-09-24T12:01:00+00:00",
-            "provider_model": "deepseek-flash",
-            "source_revision": "1" * 40,
-            "fixture_sha256": "a" * 64,
-            "rollout_manifest_sha256": file_hash(rollout_path),
-            "gate_decision": "PASS",
-            "failures": [],
-            "gate_failures": [],
-            "pass_rate": 1.0,
-            "required_fact_recall": 1.0,
         },
     )
 
@@ -434,22 +425,27 @@ def test_schema_v16_rejects_different_quality_evidence(tmp_path, monkeypatch):
 
 
 def model_file(tmp_path: Path, rollout_path: Path) -> Path:
+    from live_evaluation_fixtures import model_evidence
     return write_json(
         tmp_path / "model.json",
-        {
-            "mode": "live",
-            "release_id": RELEASE_ID,
-            "generated_at": "2026-09-24T12:00:00+00:00",
-            "provider_model": "deepseek-flash",
-            "source_revision": "1" * 40,
-            "fixture_sha256": "c" * 64,
-            "rollout_manifest_sha256": file_hash(rollout_path),
-            "gate_decision": "PASS",
-            "failures": [],
-            "gate_failures": [],
-            "pass_rate": 1.0,
-        },
+        model_evidence(release_id=RELEASE_ID, rollout_sha256=file_hash(rollout_path)),
     )
+
+
+@pytest.mark.parametrize("kind", ["quality", "model"])
+def test_activation_bundle_rejects_live_summary_without_original_results(tmp_path, monkeypatch, kind):
+    rollout, staging, activation, ledger = bundle_files(tmp_path)
+    report_path = quality_file(tmp_path, rollout) if kind == "quality" else model_file(tmp_path, rollout)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report.update(cases=0, evaluated_cases=0, results=[])
+    write_json(report_path, report)
+    monkeypatch.setenv("SHUDDHO_RELEASE_LEDGER_HMAC_KEY", KEY.decode("ascii"))
+    with pytest.raises(ReleaseActivationBundleError, match="Final controlled-cohort gate is not GO"):
+        verify_activation_bundle(
+            rollout_path=rollout, staging_evidence_path=staging,
+            ledger_path=ledger, activation_paths={"action_proposals": activation},
+            current_stage=STAGE, **{kind + "_evidence_path": report_path},
+        )
 
 
 def test_activation_bundle_binds_exact_model_evidence(tmp_path, monkeypatch):

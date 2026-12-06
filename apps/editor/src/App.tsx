@@ -8,20 +8,12 @@ import WritingAssistant from "../../web-editor/src/App";
 import ThemeToggle from "../../web-editor/src/components/ThemeToggle";
 import { ErrorBoundary } from "../../web-editor/src/components/ErrorBoundary";
 import { CoworkerClient, isTextArtifact, type Artifact, type CoworkerTask, type ConversationRecord, type SourceDocument } from "../../web-editor/src/coworker/client";
-import { clearEditorDraft, persistEditorCopy, readEditorDraft, writeEditorDraft, type EditorDraftRecord } from "./persistence.mjs";
+import { clearEditorDraft, clearEditorOperations, readEditorDraft, readEditorOperation, verifyEditorCopy, writeEditorDraft, writeEditorOperation, type EditorDraftRecord, type SavedEditorCopy } from "./persistence.mjs";
+import { editorCopyFilename, handoffEditorCopy, saveEditorCopy, type HandoffAttempt, type SaveAttempt } from "./handoff";
 
 type ArtifactItem = { artifact: Artifact; task: CoworkerTask };
-type HandoffAttempt = {
-  fingerprint: string;
-  createKey: string;
-  messageKey: string;
-  uploaded?: SourceDocument;
-  sourceVersionId?: string;
-  conversationId?: string;
-};
-type SaveAttempt = { fingerprint: string; uploaded?: SourceDocument };
-type SavedEditorRecord = { text: string; documentId: string; sha256: string; name: string };
-type PendingSavedDocument = { id: string; sha256: string; text: string; name: string };
+type SavedEditorRecord = SavedEditorCopy & { text: string; verified: boolean };
+type PendingSavedDocument = { id: string; versionId?: string | null; sha256: string; text: string; name: string };
 
 type LibraryView = "documents" | "history" | "trash";
 type WritingLibraryItem =
@@ -67,6 +59,7 @@ export default function App() {
   const [busy, setBusy] = useState("");
   const [reload, setReload] = useState(0);
   const [initialText, setInitialText] = useState<string | undefined>("");
+  const [documentRevision, setDocumentRevision] = useState(0);
   const [openedArtifact, setOpenedArtifact] = useState("");
   const [mobileLibraryOpen, setMobileLibraryOpen] = useState(false);
   const [editorContextOpen, setEditorContextOpen] = useState(false);
@@ -78,32 +71,46 @@ export default function App() {
   const [openedArtifactId, setOpenedArtifactId] = useState("");
   const [originConversationId, setOriginConversationId] = useState<string | null>(() => typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("conversation") : null);
   const [originProjectId, setOriginProjectId] = useState<string | null>(() => typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("project") : null);
-  const [draftRestored, setDraftRestored] = useState(false);
+  const [originArtifactId, setOriginArtifactId] = useState<string | null>(null);
+  const [restoredUserId, setRestoredUserId] = useState<string | null>(null);
+  const draftRestored = Boolean(session?.user.id && restoredUserId === session.user.id);
   const [savedDocumentId, setSavedDocumentId] = useState("");
+  const [savedVersionId, setSavedVersionId] = useState("");
   const [savedSha256, setSavedSha256] = useState("");
   const [savedDocumentName, setSavedDocumentName] = useState("");
   const [saveStatus, setSaveStatus] = useState("");
   const [saveError, setSaveError] = useState("");
+  const [handoffError, setHandoffError] = useState("");
   const [pendingSavedDocument, setPendingSavedDocument] = useState<PendingSavedDocument | null>(null);
   const handoffAttempt = useRef<HandoffAttempt | null>(null);
   const saveAttempt = useRef<SaveAttempt | null>(null);
   const previousUserId = useRef<string | null>(null);
+  const activeUserId = useRef<string | null>(null);
+  const draftGeneration = useRef(0);
+  const currentEditorText = useRef("");
   const artifactQueryHandled = useRef(false);
   const lastSavedRecord = useRef<SavedEditorRecord | null>(null);
   const pendingSavedDocumentRef = useRef<PendingSavedDocument | null>(null);
   const onTextChange = useCallback((value: string) => {
+    if (currentEditorText.current !== value) {
+      currentEditorText.current = value;
+      draftGeneration.current++;
+      setHandoffError("");
+    }
     setEditorText(value);
     if (pendingSavedDocumentRef.current?.text === value) return;
     const saved = lastSavedRecord.current;
     if (saved && saved.text === value) {
       setSavedDocumentId(saved.documentId);
+      setSavedVersionId(saved.versionId);
       setSavedSha256(saved.sha256);
       setSavedDocumentName(saved.name);
-      setSaveStatus("Saved to workspace");
+      setSaveStatus(saved.verified ? "Saved to workspace" : "Save status unavailable");
     } else {
       pendingSavedDocumentRef.current = null;
       setPendingSavedDocument(null);
       setSavedDocumentId("");
+      setSavedVersionId("");
       setSavedSha256("");
       setSavedDocumentName("");
       setSaveStatus(value.trim() ? "Unsaved changes" : "");
@@ -124,6 +131,7 @@ export default function App() {
     let alive = true;
     auth.auth.getSession().then(({ data, error }) => {
       if (!alive) return;
+      activeUserId.current = data.session?.user.id ?? null;
       setSession(data.session);
       setAuthLoading(false);
       if (error) setLibraryError("Your sign-in session could not be restored. Open Coworker and sign in again.");
@@ -135,6 +143,17 @@ export default function App() {
     });
     const { data } = auth.auth.onAuthStateChange((_event, next) => {
       if (!alive) return;
+      const nextOwner = next?.user.id ?? null;
+      if (activeUserId.current !== nextOwner) {
+        activeUserId.current = nextOwner;
+        draftGeneration.current++;
+        currentEditorText.current = "";
+        setEditorText("");
+        setInitialText("");
+        setEditorOpen(!coworkerEnabled);
+        setRestoredUserId(null);
+        setBusy("");
+      }
       setSession(next);
       setTasks([]);
       setSourceDocuments([]);
@@ -146,20 +165,29 @@ export default function App() {
 
   useEffect(() => {
     const userId = session?.user.id ?? null;
+    draftGeneration.current++;
+    setHandoffError("");
     const previousId = previousUserId.current;
     if (previousId && previousId !== userId && typeof window !== "undefined") {
-      try { clearEditorDraft(window.sessionStorage, previousId); } catch { /* Storage may be unavailable. */ }
+      try {
+        clearEditorDraft(window.sessionStorage, previousId);
+        clearEditorOperations(window.sessionStorage, previousId);
+      } catch { /* Storage may be unavailable. */ }
       lastSavedRecord.current = null;
       saveAttempt.current = null;
+      handoffAttempt.current = null;
+      artifactQueryHandled.current = false;
     }
     previousUserId.current = userId;
     if (!userId || typeof window === "undefined") {
-      setDraftRestored(false);
+      setRestoredUserId(null);
+      currentEditorText.current = "";
       setEditorText("");
-      setInitialText(undefined);
+      setInitialText("");
       setOpenedArtifact("");
       setOpenedArtifactId("");
       setSavedDocumentId("");
+      setSavedVersionId("");
       setSavedSha256("");
       setSavedDocumentName("");
       setSaveStatus("");
@@ -167,41 +195,62 @@ export default function App() {
       setPendingSavedDocument(null);
       pendingSavedDocumentRef.current = null;
       lastSavedRecord.current = null;
-      if (!userId) { setOriginConversationId(null); setOriginProjectId(null); }
+      if (!userId) { setOriginConversationId(null); setOriginProjectId(null); setOriginArtifactId(null); }
       return;
     }
     const params = new URLSearchParams(window.location.search);
     try {
       const restored = readEditorDraft(window.sessionStorage, userId);
       if (restored) {
+        currentEditorText.current = restored.text;
         setEditorText(restored.text);
         setInitialText(restored.text);
         setOpenedArtifact(restored.openedArtifact);
         setOpenedArtifactId(restored.openedArtifactId);
         setOriginConversationId(params.get("conversation") ?? restored.originConversationId);
         setOriginProjectId(params.get("project") ?? restored.originProjectId);
+        setOriginArtifactId(params.get("artifact_id") ?? restored.originArtifactId ?? null);
         if (restored.savedDocumentId && restored.savedSha256) {
-          const pending = { id: restored.savedDocumentId, sha256: restored.savedSha256, text: restored.text, name: restored.savedDocumentName };
+          const pending = { id: restored.savedDocumentId, versionId: restored.savedVersionId, sha256: restored.savedSha256, text: restored.text, name: restored.savedDocumentName };
+          // Keep the identity even if later verification fails: a deleted or
+          // expired copy must not become an implicit request for another upload.
+          lastSavedRecord.current = { text: restored.text, documentId: pending.id, versionId: pending.versionId ?? "", sha256: pending.sha256, name: pending.name, verified: false };
           pendingSavedDocumentRef.current = pending;
           setPendingSavedDocument(pending);
           setSavedDocumentId(restored.savedDocumentId);
+          setSavedVersionId(restored.savedVersionId ?? "");
           setSavedSha256(restored.savedSha256);
           setSavedDocumentName(restored.savedDocumentName);
           setSaveStatus("Verifying saved copy…");
         } else {
           setSavedDocumentId("");
+          setSavedVersionId("");
           setSavedSha256("");
           setSavedDocumentName("");
           setSaveStatus(restored.text.trim() ? "Unsaved changes" : "");
         }
       } else {
+        currentEditorText.current = "";
+        setEditorText("");
+        setInitialText("");
+        setOpenedArtifact("");
+        setOpenedArtifactId("");
+        setSavedDocumentId("");
+        setSavedVersionId("");
+        setSavedSha256("");
+        setSavedDocumentName("");
+        setPendingSavedDocument(null);
+        pendingSavedDocumentRef.current = null;
+        setSaveStatus("");
+        setSaveError("");
         setOriginConversationId(params.get("conversation"));
         setOriginProjectId(params.get("project"));
+        setOriginArtifactId(params.get("artifact_id"));
       }
     } catch {
       setSaveError("The editor draft could not be restored in this tab.");
     }
-    setDraftRestored(true);
+    setRestoredUserId(userId);
   }, [session?.user.id]);
 
   useEffect(() => {
@@ -212,13 +261,15 @@ export default function App() {
       openedArtifactId,
       originConversationId,
       originProjectId,
+      originArtifactId,
       savedDocumentId: savedDocumentId || null,
+      savedVersionId: savedVersionId || null,
       savedSha256: savedSha256 || null,
       savedDocumentName,
     };
     try { writeEditorDraft(window.sessionStorage, session.user.id, record); }
     catch { setSaveError("This browser could not preserve the editor draft in this tab."); }
-  }, [session?.user.id, draftRestored, editorText, openedArtifact, openedArtifactId, originConversationId, originProjectId, savedDocumentId, savedSha256, savedDocumentName]);
+  }, [session?.user.id, draftRestored, editorText, openedArtifact, openedArtifactId, originConversationId, originProjectId, originArtifactId, savedDocumentId, savedVersionId, savedSha256, savedDocumentName]);
 
   useEffect(() => {
     if (!client) { setTasks([]); setLibraryLoading(false); return; }
@@ -278,41 +329,32 @@ export default function App() {
   useEffect(() => {
     if (!client || !pendingSavedDocument || editorText !== pendingSavedDocument.text) return;
     let active = true;
+    const userId = session?.user.id;
+    const generation = draftGeneration.current;
     void (async () => {
       try {
-        const [manifest, listing] = await Promise.all([client.workspaceManifest(), client.documents()]);
-        if (!active) return;
-        const manifestRecord = manifest.documents.find(item => item.document_id === pendingSavedDocument.id && item.available && item.sha256 === pendingSavedDocument.sha256);
-        const listedRecord = listing.documents.find(item => item.id === pendingSavedDocument.id && item.state === "available");
-        if (manifestRecord || listedRecord) {
-          const record: SavedEditorRecord = {
-            text: pendingSavedDocument.text,
-            documentId: pendingSavedDocument.id,
-            sha256: pendingSavedDocument.sha256,
-            name: manifestRecord?.name ?? listedRecord?.filename ?? pendingSavedDocument.name,
-          };
-          lastSavedRecord.current = record;
-          setSavedDocumentId(record.documentId);
-          setSavedSha256(record.sha256);
-          setSavedDocumentName(record.name);
-          setSaveStatus("Saved to workspace");
-          setSaveError("");
-        } else {
-          setSavedDocumentId("");
-          setSavedSha256("");
-          setSavedDocumentName("");
-          setSaveStatus("Unsaved changes");
-        }
+        const verified = await verifyEditorCopy(client, {
+          documentId: pendingSavedDocument.id,
+          versionId: pendingSavedDocument.versionId,
+          sha256: pendingSavedDocument.sha256,
+          name: pendingSavedDocument.name,
+        }, pendingSavedDocument.text);
+        if (!active || activeUserId.current !== userId || draftGeneration.current !== generation) return;
+        const record: SavedEditorRecord = { text: pendingSavedDocument.text, verified: true, ...verified };
+        lastSavedRecord.current = record;
+        setSavedDocumentId(record.documentId);
+        setSavedVersionId(record.versionId);
+        setSavedSha256(record.sha256);
+        setSavedDocumentName(record.name);
+        setSaveStatus("Saved to workspace");
+        setSaveError("");
       } catch (error) {
-        if (active) {
-          setSavedDocumentId("");
-          setSavedSha256("");
-          setSavedDocumentName("");
+        if (active && activeUserId.current === userId && draftGeneration.current === generation) {
           setSaveStatus("Save status unavailable");
           setSaveError(error instanceof Error ? error.message : "The saved copy could not be verified.");
         }
       } finally {
-        if (active) {
+        if (active && activeUserId.current === userId && draftGeneration.current === generation) {
           pendingSavedDocumentRef.current = null;
           setPendingSavedDocument(null);
         }
@@ -413,61 +455,96 @@ export default function App() {
     return () => media.removeListener?.(closeOnDesktop);
   }, []);
 
-  async function openArtifact(item: ArtifactItem): Promise<boolean> {
+  async function openArtifact(artifactId: string, hints?: { conversationId: string | null; projectId: string | null }): Promise<boolean> {
     if (!client || busy) return false;
-    if (isTextArtifact(item.artifact) && editorText.trim() && saveStatus !== "Saved to workspace" && !window.confirm("Replace the text currently in the editor with this saved file?")) return false;
-    setBusy(item.artifact.id);
+    if (editorText.trim() && saveStatus !== "Saved to workspace" && !window.confirm("Replace the text currently in the editor with this saved file?")) return false;
+    const userId = session?.user.id;
+    const generation = draftGeneration.current;
+    setBusy(artifactId);
     setLibraryError("");
     setNotice("");
     setSaveError("");
+    setHandoffError("");
     try {
-      if (isTextArtifact(item.artifact)) {
-        const content = await client.readTextArtifact(item.artifact);
+      const detail = await client.artifact(artifactId);
+      if ((hints?.conversationId && hints.conversationId !== detail.origin.conversation_id)
+        || (hints?.projectId && hints.projectId !== detail.origin.project_id)) {
+        throw new Error("The requested conversation or project does not match this artifact's verified origin.");
+      }
+      const artifact = detail.artifact;
+      if (isTextArtifact(artifact)) {
+        const content = await client.readTextArtifact(artifact);
+        if (activeUserId.current !== userId || draftGeneration.current !== generation) return false;
+        draftGeneration.current++;
+        currentEditorText.current = content;
         lastSavedRecord.current = null;
         pendingSavedDocumentRef.current = null;
+        saveAttempt.current = null;
+        handoffAttempt.current = null;
         setPendingSavedDocument(null);
         setSavedDocumentId("");
+        setSavedVersionId("");
         setSavedSha256("");
         setSavedDocumentName("");
         setSaveStatus(content.trim() ? "Unsaved changes" : "");
         setInitialText(content);
+        setDocumentRevision(value => value + 1);
         setEditorOpen(true);
         setLibraryView("documents");
         setEditorContextOpen(false);
         setEditorText(content);
-        setOpenedArtifact(item.artifact.filename);
-        setOpenedArtifactId(item.artifact.id);
+        setOpenedArtifact(artifact.filename);
+        setOpenedArtifactId(artifact.id);
+        setOriginArtifactId(artifact.id);
+        setOriginConversationId(detail.origin.conversation_id);
+        setOriginProjectId(detail.origin.project_id);
+        const next = new URL(window.location.href);
+        next.searchParams.delete("artifact_id");
+        for (const [key, value] of [["conversation", detail.origin.conversation_id], ["project", detail.origin.project_id]]) {
+          if (value) next.searchParams.set(key!, value); else next.searchParams.delete(key!);
+        }
+        window.history.replaceState({}, "", next.toString());
         setMobileLibraryOpen(false);
-        setNotice(`Opened ${item.artifact.filename}. Save a new workspace copy to keep your edits; the original artifact is unchanged.`);
+        setNotice(`Opened ${artifact.filename}. Save a new workspace copy to keep your edits; the original artifact is unchanged.`);
       } else {
-        await client.download(item.artifact);
+        await client.download(artifact);
         setMobileLibraryOpen(false);
-        setNotice(`Download started for ${item.artifact.filename}.`);
+        setNotice(`Download started for ${artifact.filename}.`);
       }
       return true;
     } catch (error) {
-      setLibraryError(error instanceof Error ? error.message : "The file could not be opened.");
+      if (activeUserId.current === userId) setLibraryError(error instanceof Error ? error.message : "The file could not be opened.");
       return false;
     } finally {
-      setBusy("");
+      if (activeUserId.current === userId) setBusy("");
     }
   }
 
   function createNewDocument() {
     if (editorText.trim() && saveStatus !== "Saved to workspace" && !window.confirm("Start a new document? Your current unsaved editor draft will be replaced in this tab.")) return;
     lastSavedRecord.current = null;
+    draftGeneration.current++;
+    currentEditorText.current = "";
     pendingSavedDocumentRef.current = null;
     saveAttempt.current = null;
+    handoffAttempt.current = null;
+    if (session) {
+      try { clearEditorOperations(window.sessionStorage, session.user.id); } catch { /* New attempt will report unavailable storage. */ }
+    }
     setPendingSavedDocument(null);
     setInitialText("");
+    setDocumentRevision(value => value + 1);
     setEditorText("");
     setOpenedArtifact("");
     setOpenedArtifactId("");
+    setOriginArtifactId(null);
     setSavedDocumentId("");
+    setSavedVersionId("");
     setSavedSha256("");
     setSavedDocumentName("");
     setSaveStatus("");
     setSaveError("");
+    setHandoffError("");
     setNotice("");
     setDocumentsError("");
     setLibraryView("documents");
@@ -490,23 +567,34 @@ export default function App() {
       return false;
     }
     if (editorText.trim() && saveStatus !== "Saved to workspace" && !window.confirm("Replace the text currently in the editor with this uploaded file?")) return false;
+    const userId = session?.user.id;
+    const generation = draftGeneration.current;
     setBusy(source.id);
     setDocumentsError("");
     setNotice("");
     setSaveError("");
+    setHandoffError("");
     try {
       const content = await client.readTextDocument(source);
+      if (activeUserId.current !== userId || draftGeneration.current !== generation) return false;
+      draftGeneration.current++;
+      currentEditorText.current = content;
       lastSavedRecord.current = null;
       pendingSavedDocumentRef.current = null;
       setPendingSavedDocument(null);
       setSavedDocumentId("");
+      setSavedVersionId("");
       setSavedSha256("");
       setSavedDocumentName("");
       setSaveStatus(content.trim() ? "Unsaved changes" : "");
       setInitialText(content);
+      setDocumentRevision(value => value + 1);
       setEditorText(content);
       setOpenedArtifact(source.filename);
       setOpenedArtifactId(source.id);
+      setOriginArtifactId(null);
+      saveAttempt.current = null;
+      handoffAttempt.current = null;
       setEditorOpen(true);
       setLibraryView("documents");
       setEditorContextOpen(false);
@@ -514,10 +602,10 @@ export default function App() {
       setNotice("Opened " + source.filename + ". Save your changes as a new copy; the uploaded original remains unchanged.");
       return true;
     } catch (error) {
-      setDocumentsError(error instanceof Error ? error.message : "The uploaded file could not be opened.");
+      if (activeUserId.current === userId) setDocumentsError(error instanceof Error ? error.message : "The uploaded file could not be opened.");
       return false;
     } finally {
-      setBusy("");
+      if (activeUserId.current === userId) setBusy("");
     }
   }
 
@@ -591,26 +679,17 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (artifactQueryHandled.current || !client || libraryLoading || !draftRestored || typeof window === "undefined") return;
-    const artifactId = new URLSearchParams(window.location.search).get("artifact_id");
+    if (artifactQueryHandled.current || !client || !draftRestored || typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const artifactId = params.get("artifact_id");
     if (!artifactId) { artifactQueryHandled.current = true; return; }
-    const item = artifacts.find(entry => entry.artifact.id === artifactId);
-    if (!item) {
-      if (!libraryError) setLibraryError("The requested text artifact is not available in this workspace.");
-      artifactQueryHandled.current = true;
-      return;
-    }
     artifactQueryHandled.current = true;
-    void openArtifact(item).then(opened => {
-      if (!opened) return;
-      const next = new URL(window.location.href);
-      next.searchParams.delete("artifact_id");
-      window.history.replaceState({}, "", next.toString());
-    });
-  }, [client, artifacts, libraryLoading, draftRestored, libraryError]);
+    void openArtifact(artifactId, { conversationId: params.get("conversation"), projectId: params.get("project") });
+  }, [client, draftRestored]);
 
   async function saveToWorkspace() {
-    if (!client) {
+    if (busy) return;
+    if (!client || !session) {
       setSaveStatus("Sign-in required");
       setSaveError("Sign in to AI Coworker before saving this editor copy to your workspace.");
       return;
@@ -620,73 +699,76 @@ export default function App() {
       setSaveError("Add text to the editor before saving.");
       return;
     }
-    const baseName = (openedArtifact || "Untitled document").replace(/\.[^.]+$/, "");
-    const safeName = baseName.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^\.+/, "").slice(0, 88) || "rukh-editor-draft";
-    const filename = openedArtifact ? `${safeName}-edited.txt` : `${safeName}.txt`;
-    const fingerprint = JSON.stringify({ userId: session?.user.id, text: editorText, filename });
-    if (saveAttempt.current?.fingerprint !== fingerprint) saveAttempt.current = { fingerprint };
-    const attempt = saveAttempt.current;
-    if (!attempt) { setSaveError("The save could not be initialized. Try again."); return; }
-
+    const userId = session.user.id;
+    const generation = draftGeneration.current;
+    const assertCurrent = () => {
+      if (activeUserId.current !== userId || draftGeneration.current !== generation) {
+        throw new Error("The editor changed during this save. Review the current draft before retrying.");
+      }
+    };
+    const filename = editorCopyFilename(openedArtifact);
+    const origin = { conversationId: originConversationId, projectId: originProjectId, artifactId: originArtifactId };
+    const fingerprint = JSON.stringify({ userId, text: editorText, filename, origin, openedArtifactId });
     setBusy("save");
     setSaveStatus("Saving to workspace…");
     setSaveError("");
     try {
-      const saved = await persistEditorCopy(client, editorText, filename, attempt);
-      if (originProjectId) {
-        const project = await client.project(originProjectId);
-        await client.linkProjectResource(project.id, "document", saved.documentId, project.revision);
+      if (saveAttempt.current?.fingerprint !== fingerprint) {
+        saveAttempt.current = readEditorOperation<SaveAttempt>(window.sessionStorage, userId, "save", fingerprint)
+          ?? { fingerprint, uploadKey: crypto.randomUUID() };
       }
-      const record: SavedEditorRecord = { text: editorText, ...saved };
+      const attempt = saveAttempt.current;
+      const checkpoint = () => { assertCurrent(); writeEditorOperation(window.sessionStorage, userId, "save", attempt); };
+      checkpoint();
+      const existing = lastSavedRecord.current?.text === editorText ? lastSavedRecord.current : undefined;
+      const saved = await saveEditorCopy(client, { text: editorText, filename, origin, saved: existing }, attempt, checkpoint, assertCurrent);
+      assertCurrent();
+      const record: SavedEditorRecord = { text: editorText, verified: true, ...saved };
       lastSavedRecord.current = record;
       pendingSavedDocumentRef.current = null;
       setPendingSavedDocument(null);
       setSavedDocumentId(saved.documentId);
+      setSavedVersionId(saved.versionId);
       setSavedSha256(saved.sha256);
       setSavedDocumentName(saved.name);
       setSaveStatus("Saved to workspace");
       setSaveError("");
       setNotice(`Saved ${saved.name} as a new workspace copy. The original artifact was not overwritten.`);
       setReload(value => value + 1);
-      saveAttempt.current = null;
     } catch (error) {
-      setSaveStatus("Save failed");
-      setSaveError(error instanceof Error ? error.message : "The editor copy could not be saved.");
+      if (activeUserId.current === userId) {
+        setSaveStatus(draftGeneration.current === generation ? "Save failed" : currentEditorText.current.trim() ? "Unsaved changes" : "");
+        setSaveError(error instanceof Error ? error.message : "The editor copy could not be saved.");
+      }
     } finally {
-      setBusy("");
+      if (activeUserId.current === userId) setBusy("");
     }
   }
 
   async function sendToCoworker() {
     if (!coworkerEnabled || busy) return;
-    if (!client) {
-      setNotice("Sign in to Coworker in a new tab, then return here. Your editor text will remain in this tab.");
+    if (!client || !session) {
+      setHandoffError("Sign in to Coworker in a new tab, then return here. Your editor text will remain in this tab.");
       return;
     }
     const content = editorText.trim();
     if (!content) {
-      setLibraryError("Add some text to the editor before sending it to Coworker.");
+      setHandoffError("Add some text to the editor before sending it to Coworker.");
       return;
     }
 
-    const fingerprint = JSON.stringify({ userId: session?.user.id, text: editorText, originConversationId });
-    if (handoffAttempt.current?.fingerprint !== fingerprint) {
-      handoffAttempt.current = {
-        fingerprint,
-        createKey: crypto.randomUUID(),
-        messageKey: crypto.randomUUID(),
-      };
-    }
-    const attempt = handoffAttempt.current;
-    if (!attempt) {
-      setLibraryError("The handoff could not be initialized. Try again.");
-      return;
-    }
-    const firstLine = content.split(/\r?\n/).find(line => line.trim())?.trim() ?? "Editor draft";
-    const title = firstLine.slice(0, 80) || "Editor draft";
-
+    const userId = session.user.id;
+    const generation = draftGeneration.current;
+    const assertCurrent = () => {
+      if (activeUserId.current !== userId || draftGeneration.current !== generation) {
+        throw new Error("The editor changed during this handoff. Review the current draft before sending it.");
+      }
+    };
+    const filename = editorCopyFilename(openedArtifact);
+    const origin = { conversationId: originConversationId, projectId: originProjectId, artifactId: originArtifactId };
+    const fingerprint = JSON.stringify({ userId, text: editorText, filename, origin, openedArtifactId });
     setBusy("handoff");
-    setLibraryError("");
+    setHandoffError("");
     setNotice("");
     try {
       // Validate the destination before uploading anything or creating server records.
@@ -698,48 +780,30 @@ export default function App() {
         throw new Error("Coworker must use the same origin as Editor so the authenticated workspace session is shared.");
       }
 
-      // Preserve each successful stage across retries. The create/message idempotency
-      // keys also make retries safe when a server committed but its response was lost.
-      if (!attempt.uploaded) {
-        const file = new File([editorText], "rukh-editor-draft.txt", { type: "text/plain" });
-        attempt.uploaded = await client.upload(file);
+      if (handoffAttempt.current?.fingerprint !== fingerprint) {
+        handoffAttempt.current = readEditorOperation<HandoffAttempt>(window.sessionStorage, userId, "handoff", fingerprint)
+          ?? { fingerprint, uploadKey: crypto.randomUUID(), createKey: crypto.randomUUID(), messageKey: crypto.randomUUID() };
       }
-      const uploaded = attempt.uploaded;
-      if (!uploaded) throw new Error("The draft upload did not return a document record.");
-
-      if (!attempt.sourceVersionId) {
-        const manifest = await client.workspaceManifest();
-        const source = manifest.documents.find(item => item.document_id === uploaded.id && item.available);
-        if (!source) throw new Error("The uploaded draft is not yet available as a verified workspace source. Retry after the workspace manifest refreshes.");
-        attempt.sourceVersionId = source.version_id;
-      }
-      const sourceVersionId = attempt.sourceVersionId;
-      if (!sourceVersionId) throw new Error("The uploaded draft has no verified source version.");
-
-      if (!attempt.conversationId) {
-        if (originConversationId) attempt.conversationId = originConversationId;
-        else {
-          const conversation = await client.createConversation(title, attempt.createKey);
-          attempt.conversationId = conversation.id;
-        }
-      }
-      const conversationId = attempt.conversationId;
-      if (!conversationId) throw new Error("The Coworker conversation was not created.");
-
-      await client.appendConversationMessage(
-        conversationId,
-        "I am handing off this editor draft for help. Please review the attached source, ask for missing context, and suggest the next useful step. Do not perform external actions without my explicit approval.",
-        attempt.messageKey,
-        [sourceVersionId],
-      );
-      destination.searchParams.set("conversation", conversationId);
-      if (originProjectId) destination.searchParams.set("project", originProjectId);
+      const attempt = handoffAttempt.current;
+      const checkpoint = () => { assertCurrent(); writeEditorOperation(window.sessionStorage, userId, "handoff", attempt); };
+      checkpoint();
+      const existing = lastSavedRecord.current?.text === editorText ? lastSavedRecord.current : undefined;
+      const result = await handoffEditorCopy(client, { text: editorText, filename, origin, saved: existing }, attempt, checkpoint, assertCurrent);
+      assertCurrent();
+      lastSavedRecord.current = { text: editorText, verified: true, ...result.saved };
+      setSavedDocumentId(result.saved.documentId);
+      setSavedVersionId(result.saved.versionId);
+      setSavedSha256(result.saved.sha256);
+      setSavedDocumentName(result.saved.name);
+      setSaveStatus("Saved to workspace");
+      destination.searchParams.set("conversation", result.conversationId);
+      if (result.projectId) destination.searchParams.set("project", result.projectId);
+      else destination.searchParams.delete("project");
       window.location.assign(destination.toString());
-      handoffAttempt.current = null;
     } catch (error) {
-      setLibraryError(error instanceof Error ? error.message : "The handoff could not be completed.");
+      if (activeUserId.current === userId) setHandoffError(error instanceof Error ? error.message : "The handoff could not be completed.");
     } finally {
-      setBusy("");
+      if (activeUserId.current === userId) setBusy("");
     }
   }
 
@@ -771,12 +835,13 @@ export default function App() {
                 {coworkerEnabled && <>
                   {saveStatus && <span className="rukh-editor-save-status" role="status">{saveStatus}</span>}
                   {saveError && <span className="rukh-editor-save-error" role="alert">{saveError}</span>}
+                  {handoffError && <span className="rukh-editor-save-error" role="alert">{handoffError}</span>}
                   <button type="button" className="rukh-save-workspace-button" onClick={() => void saveToWorkspace()}
-                    disabled={!editorText.trim() || busy === "save" || saveStatus === "Verifying saved copy…" || (Boolean(savedDocumentId) && saveStatus === "Saved to workspace")}
+                    disabled={!editorText.trim() || Boolean(busy) || saveStatus === "Verifying saved copy…" || (Boolean(savedDocumentId) && saveStatus === "Saved to workspace")}
                     aria-label="Save editor copy to workspace">
                     {busy === "save" ? "Saving…" : saveStatus === "Verifying saved copy…" ? "Verifying…" : savedDocumentId && saveStatus === "Saved to workspace" ? "Saved" : "Save to workspace"}
                   </button>
-                  <button type="button" className="rukh-handoff-button" onClick={() => void sendToCoworker()} disabled={busy === "handoff"}>
+                  <button type="button" className="rukh-handoff-button" onClick={() => void sendToCoworker()} disabled={Boolean(busy) || saveStatus === "Verifying saved copy…"}>
                     {busy === "handoff" ? "Sending…" : "Send to AI Coworker ↗"}
                   </button>
                   <a href={coworkerReturnUrl} className="rukh-coworker-link">{originConversationId ? "Return to Coworker" : "AI Coworker"}</a>
@@ -849,7 +914,7 @@ export default function App() {
               {client && artifacts.length > 0 && <ul className="rukh-artifact-list">
                 {artifacts.map(item => <li key={item.artifact.id}>
                   <div><strong>{item.artifact.filename}</strong><small>{item.task.instruction} · {new Date(item.artifact.created_at ?? item.task.created_at).toLocaleDateString()}</small></div>
-                  <button type="button" disabled={Boolean(busy)} onClick={() => void openArtifact(item)}>
+                  <button type="button" disabled={Boolean(busy)} onClick={() => void openArtifact(item.artifact.id)}>
                     {busy === item.artifact.id ? "Opening…" : isTextArtifact(item.artifact) ? "Open" : "Download"}
                   </button>
                 </li>)}
@@ -919,7 +984,7 @@ export default function App() {
                                     if (canOpen) void openSourceDocument(item.source);
                                     else void downloadSourceDocument(item.source);
                                   } else {
-                                    void openArtifact(item.artifactItem);
+                                    void openArtifact(item.artifactItem.artifact.id);
                                   }
                                 }}>{busyForItem ? "Working…" : canOpen ? "Open" : "Download"}</button>
                               <button type="button" className="rukh-document-card__icon-action" aria-label={"Download " + item.filename} title="Download"
@@ -967,7 +1032,7 @@ export default function App() {
           {mobileLibraryOpen && <button className="rukh-editor-mobile-backdrop" type="button" aria-hidden="true" tabIndex={-1} onClick={() => setMobileLibraryOpen(false)} />}
           <section className="rukh-editor-canvas" aria-label="Writing editor" hidden={!editorOpen} aria-hidden={mobileLibraryOpen || !editorOpen ? true : undefined}>
             <div className="rukh-writing-mode">
-            <WritingAssistant initialText={initialText} onTextChange={onTextChange} documentTitle={savedDocumentName || openedArtifact || "Untitled document"} />
+            <WritingAssistant initialText={initialText} key={`${session?.user.id ?? "local"}:${documentRevision}`} onTextChange={onTextChange} documentTitle={savedDocumentName || openedArtifact || "Untitled document"} />
             </div>
           </section>
         </div>
@@ -978,7 +1043,7 @@ export default function App() {
           <section><span>PROJECT CONTEXT</span><p>{originProjectId ? "This writing session was opened with project context." : "No project is linked to this writing session."}</p></section>
           <section><span>COWORKER CONVERSATION</span><p>{originConversationId ? "This editor was opened from a Coworker conversation." : "No Coworker conversation is linked yet."}</p><a href={coworkerReturnUrl}>Open Coworker</a></section>
           <section><span>RECENT OUTPUTS</span>
-            {artifacts.length === 0 ? <p>No generated outputs are available yet.</p> : <ul>{artifacts.slice(0, 3).map(item => <li key={item.artifact.id}><button type="button" disabled={Boolean(busy)} onClick={() => void openArtifact(item)}>{item.artifact.filename}</button></li>)}</ul>}
+            {artifacts.length === 0 ? <p>No generated outputs are available yet.</p> : <ul>{artifacts.slice(0, 3).map(item => <li key={item.artifact.id}><button type="button" disabled={Boolean(busy)} onClick={() => void openArtifact(item.artifact.id)}>{item.artifact.filename}</button></li>)}</ul>}
           </section>
           <p className="rukh-editor-context-note">Writing Assistant keeps your text in a private workspace. Save a copy or send it to AI Coworker when you are ready.</p>
         </aside>}
