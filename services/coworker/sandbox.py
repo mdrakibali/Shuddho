@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import json
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from urllib.parse import quote
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -356,11 +356,15 @@ class SandboxRepository:
         execution.finished_at = now
         execution.lease_until = None
         execution.claimed_by = None
-        session.state = "failed"
-        session.cleanup_state = "required" if cleanup_required else "not_required"
+        session.state = "expired" if code == "session_expired" else "failed"
+        if code == "session_expired":
+            session.cancel_requested = True
+        session.cleanup_state = "required" if cleanup_required or session.cleanup_state == "required" else "not_required"
         session.updated_at = now
         db.add(AuditEvent(id=str(uuid4()), owner_id=execution.owner_id,
-                         resource_id=session.id, action="fly_repository_tests.source_rejected"))
+                         resource_id=session.id, action=(
+                             "sandbox_session.expired" if code == "session_expired"
+                             else "fly_repository_tests.source_rejected")))
 
     def _expire_stale_sessions(self, db, owner: str | None = None) -> None:
         now = utcnow()
@@ -716,7 +720,7 @@ class SandboxRepository:
                 .with_for_update(of=SandboxSession, skip_locked=True)
             ).all()
             candidates: list[tuple[SandboxExecution, SandboxSession, dict]] = []
-            source_deadlines = {}
+            source_deadlines: dict[str, datetime] = {}
             for execution in rows:
                 # The join locks only Session. Re-read Execution after its own
                 # lock so a stale join snapshot cannot steal a renewed claim.
@@ -856,12 +860,16 @@ class SandboxRepository:
                         # These exact versions are already locked/verified.
                         # Their natural expiry still advances during later
                         # candidates, even while row mutation is excluded.
-                        source_deadline = db.scalar(select(func.min(DocumentVersion.expires_at)).where(
+                        version_ids = {item["version_id"] for item in current_manifest.files}
+                        version_count, source_deadline = db.execute(select(
+                            func.count(DocumentVersion.id), func.min(DocumentVersion.expires_at),
+                        ).where(
                             DocumentVersion.owner_id == execution.owner_id,
-                            DocumentVersion.id.in_([item["version_id"] for item in current_manifest.files]),
-                        ))
-                        fly_metadata_valid = source_deadline is not None
-                        if source_deadline is not None:
+                            DocumentVersion.id.in_(version_ids),
+                            DocumentVersion.state == "uploaded",
+                        )).one()
+                        fly_metadata_valid = version_count == len(version_ids) and source_deadline is not None
+                        if fly_metadata_valid:
                             source_deadlines[execution.id] = aware(source_deadline)
                 try:
                     encoded = source.encode("utf-8") if isinstance(source, str) else None
@@ -927,16 +935,29 @@ class SandboxRepository:
             now = utcnow()
             claimed: list[dict] = []
             for execution, session, value in candidates:
-                if execution.id in source_deadlines and source_deadlines[execution.id] <= now:
+                # A sibling can close the shared session during source checks.
+                # Preserve its terminal state and any outstanding cleanup.
+                if session.state in TERMINAL_SANDBOX_STATES or session.cancel_requested:
+                    self._worker_stop_reason(execution, session, now)
+                    continue
+                if aware(session.expires_at) <= now:
+                    if execution.kind == "repository_test":
+                        self._reject_repository_execution(
+                            db, execution, session, now, "session_expired", cleanup_required=True,
+                        )
+                    else:
+                        self._worker_stop_reason(execution, session, now)
+                    continue
+                if execution.kind == "repository_test" and (
+                    execution.id not in source_deadlines or source_deadlines[execution.id] <= now
+                ):
                     self._reject_repository_execution(
                         db, execution, session, now, "fly_workspace_source_expired", cleanup_required=True,
                     )
                     continue
-                if (session.state in TERMINAL_SANDBOX_STATES or session.cancel_requested
-                        or aware(session.expires_at) <= now):
-                    self._worker_stop_reason(execution, session, now)
-                    continue
                 execution.lease_until = now + timedelta(seconds=self.settings.sandbox_worker_lease_seconds)
+                if execution.kind == "repository_test" and execution.attempts == 1:
+                    execution.started_at = now
                 session.updated_at = now
                 claimed.append(value)
             return claimed
@@ -953,7 +974,7 @@ class SandboxRepository:
         session = db.scalar(select(SandboxSession).where(
             SandboxSession.id == binding.session_id,
             SandboxSession.owner_id == binding.owner_id,
-        ).with_for_update())
+        ).with_for_update().execution_options(populate_existing=True))
         if session is None:
             raise not_found()
         execution = db.scalar(select(SandboxExecution).where(
@@ -1182,6 +1203,14 @@ class SandboxRepository:
             if rejection is not None:
                 self._reject_repository_execution(db, execution, session, now, rejection, cleanup_required=True)
                 return {"_rejected_session_closed": True}
+            if execution.kind == "repository_test":
+                # Private source verification may have consumed the deadline.
+                # Reject before processing a late result; the existing final
+                # authority check still fences subsequent database/storage work.
+                now = utcnow()
+                if self._reject_closed_completion(db, execution, session, now):
+                    return {"_rejected_session_closed": True}
+                self._require_worker_claim(execution, worker_id, observation.get("attempt"), now)
             expected_contract = (
                 _repository_contract(spec)
                 if execution.kind == "repository_test"
