@@ -15,7 +15,7 @@ class StrictModel(BaseModel):
 
 class UploadRequest(StrictModel):
     filename: str = Field(min_length=1, max_length=160)
-    byte_size: int = Field(gt=0, le=8 * 1024 * 1024)
+    byte_size: int = Field(ge=0, le=8 * 1024 * 1024)
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
     @field_validator("filename")
@@ -26,6 +26,14 @@ class UploadRequest(StrictModel):
         if not value.lower().endswith((".txt", ".docx", ".pdf", ".csv", ".xlsx", ".pptx")):
             raise ValueError("Unsupported source file type")
         return value
+
+    @model_validator(mode="after")
+    def empty_text_snapshot(self):
+        # Fly stores exact source bytes as TXT, including empty package files.
+        # Document extraction still rejects sources with no readable text.
+        if self.byte_size == 0 and not self.filename.lower().endswith(".txt"):
+            raise ValueError("Only plain-text source snapshots may be empty")
+        return self
 
 
 class ResearchOptions(StrictModel):

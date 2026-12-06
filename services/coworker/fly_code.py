@@ -15,6 +15,7 @@ from .agent_planning_model import DeepSeekAgentPlanner, PlannerFailure
 from .config import Settings
 from .errors import CoworkerError
 from .fly_code_schemas import FlyPatchGenerateRequest, FlyPatchModelOutput, FlyPatchReviewRequest
+from .fly_repository_tests import FlyRepositoryTestsMixin
 from .fly_workspace import canonical_json, canonical_sha256, validate_fly_path
 from .models import (
     Account,
@@ -35,7 +36,7 @@ from .time import aware, utcnow
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
-class FlyCodeService:
+class FlyCodeService(FlyRepositoryTestsMixin):
     """Human-gated repository patch generation, review and application."""
 
     def __init__(self, sessions, settings: Settings, storage, workspace, sandbox=None, planner=None):
@@ -49,6 +50,70 @@ class FlyCodeService:
     def _require_generation(self) -> None:
         if not self.settings.fly_code_generation_enabled:
             raise CoworkerError("fly_code_generation_disabled", "Fly repository code generation is not enabled.", 503)
+
+    @staticmethod
+    def _lock_account(db, owner: str) -> Account:
+        account = db.scalar(select(Account).where(Account.id == owner).with_for_update())
+        if account is None:
+            raise CoworkerError("account_not_found", "The owner account was not found.", 404)
+        return account
+
+    def _cleanup_unreferenced_objects(self, keys: list[str], *, owner: str, project_id: str) -> None:
+        """Reconcile an uncertain write before deleting its private objects.
+
+        A commit or PUT may have succeeded before its response was lost. If the
+        original transaction is still in flight, its account/project locks must
+        resolve before references are read. If locking or reconciliation fails,
+        retain objects for the existing age-bounded orphan sweeper.
+        """
+        candidates = {key for key in keys if key}
+        if not candidates:
+            return
+        try:
+            with self.sessions() as db, db.begin():
+                self._lock_account(db, owner)
+                self._project(db, owner, project_id, lock=True)
+                referenced = set(db.scalars(select(DocumentVersion.object_key).where(
+                    DocumentVersion.object_key.in_(candidates),
+                )))
+                referenced.update(db.scalars(select(FlyPatchProposal.patch_object_key).where(
+                    FlyPatchProposal.patch_object_key.in_(candidates),
+                )))
+                for key in candidates - referenced:
+                    try:
+                        self.storage.delete(key)
+                    except Exception:
+                        # Retention can retry deletion of unreferenced keys.
+                        pass
+        except Exception:
+            return
+
+    def _check_workspace_limits(self, files) -> None:
+        values = list(files)
+        if len(values) > self.settings.fly_max_workspace_files:
+            raise CoworkerError("fly_workspace_file_limit", "Applying this patch would exceed the workspace file limit.", 413)
+        if sum(item["byte_size"] for item in values) > self.settings.fly_max_workspace_bytes:
+            raise CoworkerError("fly_workspace_too_large", "Applying this patch would exceed the workspace size limit.", 413)
+
+    def _applied_result(self, owner: str, project_id: str, proposal_id: str, review_sha256: str) -> dict:
+        """Return the stable application receipt alongside the current workspace.
+
+        A later sync must never be described as the result of replaying this
+        proposal. The immutable receipt remains the same after further edits.
+        """
+        with self.sessions() as db:
+            self._project(db, owner, project_id)
+            proposal = self._proposal(db, owner, project_id, proposal_id)
+            if proposal.review_sha256 != review_sha256:
+                raise CoworkerError("fly_review_digest_mismatch", "The approval does not match this exact patch.", 409)
+            if proposal.state != "applied":
+                raise CoworkerError("fly_patch_not_applied", "This patch has no completed application receipt.", 409)
+            receipt = {
+                "proposal_id": proposal.id, "review_sha256": proposal.review_sha256,
+                "applied_revision": proposal.applied_revision,
+                "applied_manifest_sha256": proposal.applied_manifest_sha256,
+            }
+        return {**self.workspace.get(owner, project_id), "application": receipt}
 
     def _project(self, db, owner: str, project_id: str, *, lock: bool = False) -> Project:
         query = select(Project).where(
@@ -138,8 +203,8 @@ class FlyCodeService:
             after_bytes = 0
             if change.operation in {"create", "update"}:
                 encoded = (after_content or "").encode("utf-8")
-                if not encoded or len(encoded) > self.settings.fly_max_workspace_file_bytes or b"\x00" in encoded:
-                    raise CoworkerError("fly_patch_file_limit", f"{path} has empty, binary or oversized replacement content.", 413)
+                if len(encoded) > self.settings.fly_max_workspace_file_bytes or b"\x00" in encoded:
+                    raise CoworkerError("fly_patch_file_limit", f"{path} has binary or oversized replacement content.", 413)
                 if before is not None and before["content"] == after_content:
                     raise CoworkerError("fly_patch_noop", f"{path} contains no effective change.", 422)
                 after_sha256 = hashlib.sha256(encoded).hexdigest()
@@ -164,6 +229,13 @@ class FlyCodeService:
             })
         if len(changes) > self.settings.fly_max_patch_files or total_after_bytes > self.settings.fly_max_patch_bytes:
             raise CoworkerError("fly_patch_size_limit", "The generated multi-file patch exceeds its configured limits.", 413)
+        resulting_files = dict(current)
+        for item in changes:
+            if item["operation"] == "delete":
+                resulting_files.pop(item["path"], None)
+            else:
+                resulting_files[item["path"]] = {"byte_size": item["after_byte_size"]}
+        self._check_workspace_limits(resulting_files.values())
         snapshot = {
             "schema_version": 1,
             "proposal_id": proposal_id,
@@ -207,6 +279,8 @@ class FlyCodeService:
             len(item["path"].encode("utf-8")) + len(item["content"].encode("utf-8"))
             for item in files
         )
+        if repair_context is not None:
+            context_bytes += len(canonical_json(repair_context))
         if context_bytes > self.settings.fly_max_model_context_bytes:
             raise CoworkerError("fly_model_context_limit", "The selected Fly files exceed the model context limit. Reduce the workspace selection and retry.", 413)
         fingerprint = canonical_sha256({
@@ -220,10 +294,12 @@ class FlyCodeService:
         reserve = self.settings.fly_model_reservation_tokens
         existing_id = None
         with self.sessions() as db, db.begin():
+            self._lock_account(db, owner)
             self._project(db, owner, project_id, lock=True)
             manifest = self._manifest(db, owner, project_id, lock=True)
             if manifest.revision != payload.expected_revision or manifest.sha256 != workspace["sha256"]:
                 raise CoworkerError("fly_workspace_revision_conflict", "The Fly workspace changed during proposal preparation.", 409)
+            self.workspace.validate_manifest_sources(db, owner, project_id, manifest, lock=True)
             existing = db.scalar(select(FlyPatchProposal).where(
                 FlyPatchProposal.owner_id == owner,
                 FlyPatchProposal.project_id == project_id,
@@ -237,6 +313,10 @@ class FlyCodeService:
                 else:
                     raise CoworkerError("fly_proposal_replay", "This Fly proposal key already has a terminal or in-progress result. Use a new key to retry.", 409)
             else:
+                if repair_of_execution_id:
+                    repair_root_proposal_id, repair_attempt = self._prepare_repair_admission(
+                        db, owner, project_id, manifest, repair_of_execution_id, repair_context,
+                    )
                 proposal = FlyPatchProposal(
                     id=proposal_id,
                     owner_id=owner,
@@ -271,7 +351,6 @@ class FlyCodeService:
 
         usage_tokens = None
         object_key = ""
-        stored = False
         ready = False
         try:
             output, usage_tokens = await self.planner.propose_repository_patch(
@@ -279,6 +358,10 @@ class FlyCodeService:
                 files,
                 repair_context=repair_context,
             )
+            if repair_context and repair_context.get("profile") == "python_stdio_v1":
+                oracle_path = repair_context["test_evidence"]["case_manifest_path"]
+                if any(validate_fly_path(change.path) == oracle_path for change in output.changes):
+                    raise CoworkerError("fly_repair_oracle_change", "Automatic repair must preserve the original case manifest. Review any new test expectations as a separate workspace change.", 409)
             snapshot, summaries = self._make_snapshot(proposal_id, payload.instruction, workspace, output)
             patch_bytes = canonical_json(snapshot)
             if len(patch_bytes) > self.settings.fly_max_patch_bytes:
@@ -290,10 +373,11 @@ class FlyCodeService:
             )
             object_key = f"{owner}/fly-patches/{proposal_id}/{patch_sha256}.json"
             self.storage.put(object_key, patch_bytes, "application/json")
-            stored = True
             with self.sessions() as db, db.begin():
-                proposal = self._proposal(db, owner, project_id, proposal_id, lock=True)
+                self._lock_account(db, owner)
+                self._project(db, owner, project_id, lock=True)
                 manifest = self._manifest(db, owner, project_id, lock=True)
+                proposal = self._proposal(db, owner, project_id, proposal_id, lock=True)
                 if (
                     proposal.state != "generating"
                     or manifest.revision != proposal.base_revision
@@ -301,6 +385,13 @@ class FlyCodeService:
                     or aware(proposal.expires_at) <= utcnow()
                 ):
                     raise CoworkerError("fly_workspace_revision_conflict", "The Fly workspace changed while the model was generating the patch.", 409)
+                self.workspace.validate_manifest_sources(db, owner, project_id, manifest, lock=True)
+                if repair_of_execution_id:
+                    current_context, _root = self._repair_context_locked(
+                        db, owner, project_id, repair_of_execution_id, manifest,
+                    )
+                    if canonical_sha256(current_context) != canonical_sha256(repair_context):
+                        raise CoworkerError("fly_repair_result_changed", "The recorded test result changed while generating the repair.", 409)
                 proposal.summary = output.summary
                 proposal.file_summaries = summaries
                 proposal.patch_object_key = object_key
@@ -310,11 +401,8 @@ class FlyCodeService:
                 proposal.state = "unreviewed"
             ready = True
         except BaseException:
-            if stored and object_key and not ready:
-                try:
-                    self.storage.delete(object_key)
-                except Exception:
-                    pass
+            if object_key and not ready:
+                self._cleanup_unreferenced_objects([object_key], owner=owner, project_id=project_id)
             with self.sessions() as db, db.begin():
                 proposal = db.scalar(select(FlyPatchProposal).where(
                     FlyPatchProposal.id == proposal_id,
@@ -396,6 +484,7 @@ class FlyCodeService:
             "created_at": proposal.created_at.isoformat(),
             "expires_at": proposal.expires_at.isoformat(),
             "applied_revision": proposal.applied_revision,
+            "applied_manifest_sha256": proposal.applied_manifest_sha256,
         }
 
     def _load_patch(self, proposal: FlyPatchProposal) -> dict:
@@ -445,6 +534,7 @@ class FlyCodeService:
                     before["version_id"],
                     expected_sha256=before["sha256"],
                     max_bytes=self.settings.fly_max_workspace_file_bytes,
+                    project_id=project_id,
                 )
                 before_text = before_bytes.decode("utf-8")
             after_text = item.get("after_content") or ""
@@ -466,20 +556,31 @@ class FlyCodeService:
         return summary | {"changes": changes}
 
     def review(self, owner: str, project_id: str, proposal_id: str, request) -> dict:
+        self._require_generation()
         payload = request if isinstance(request, FlyPatchReviewRequest) else FlyPatchReviewRequest.model_validate(request)
         object_to_delete = ""
-        now = utcnow()
         with self.sessions() as db, db.begin():
+            self._lock_account(db, owner)
             self._project(db, owner, project_id, lock=True)
             manifest = self._manifest(db, owner, project_id, lock=True)
             proposal = self._proposal(db, owner, project_id, proposal_id, lock=True)
+            now = utcnow()
             if proposal.state != "unreviewed" or aware(proposal.expires_at) <= now:
                 raise CoworkerError("fly_patch_not_reviewable", "This Fly patch is no longer available for review.", 409)
             if manifest.revision != proposal.base_revision or manifest.sha256 != proposal.base_manifest_sha256:
                 raise CoworkerError("fly_workspace_revision_conflict", "The workspace changed after this patch was generated. Generate a fresh patch.", 409)
             if payload.review_sha256 != proposal.review_sha256:
                 raise CoworkerError("fly_review_digest_mismatch", "The reviewed digest does not match the exact patch.", 409)
-            review = db.get(FlyPatchReview, proposal_id)
+            self._load_patch(proposal)
+            self.workspace.validate_manifest_sources(db, owner, project_id, manifest, lock=True)
+            review = db.scalar(select(FlyPatchReview).where(
+                FlyPatchReview.proposal_id == proposal_id,
+                FlyPatchReview.owner_id == owner,
+                FlyPatchReview.project_id == project_id,
+            ).with_for_update())
+            now = utcnow()
+            if aware(proposal.expires_at) <= now:
+                raise CoworkerError("fly_patch_not_reviewable", "This Fly patch expired during review.", 409)
             if review is not None and aware(review.expires_at) > now:
                 if review.decision == payload.decision and review.review_sha256 == payload.review_sha256 and review.revoked_at is None:
                     return self._summary(proposal, review)
@@ -515,19 +616,19 @@ class FlyCodeService:
             ))
             result = self._summary(proposal, review)
         if object_to_delete:
-            try:
-                self.storage.delete(object_to_delete)
-            except Exception:
-                pass
+            self._cleanup_unreferenced_objects([object_to_delete], owner=owner, project_id=project_id)
         return result
 
     def apply(self, owner: str, project_id: str, proposal_id: str, review_sha256: str) -> dict:
+        self._require_generation()
         if not isinstance(review_sha256, str) or not _SHA256.fullmatch(review_sha256):
             raise CoworkerError("fly_review_digest_invalid", "The exact review digest is required to apply this patch.", 422)
         preflight_applied = False
         with self.sessions() as db:
             self._project(db, owner, project_id)
             proposal = self._proposal(db, owner, project_id, proposal_id)
+            if proposal.review_sha256 != review_sha256:
+                raise CoworkerError("fly_review_digest_mismatch", "The approval does not match this exact patch.", 409)
             if proposal.state == "applied":
                 preflight_applied = True
             review = db.get(FlyPatchReview, proposal_id) if not preflight_applied else None
@@ -539,16 +640,21 @@ class FlyCodeService:
                 if aware(review.expires_at) <= utcnow() or aware(proposal.expires_at) <= utcnow():
                     raise CoworkerError("fly_patch_approval_expired", "The patch approval expired. Review the exact diff again.", 409)
                 snapshot = self._load_patch(proposal)
+                manifest = self._manifest(db, owner, project_id)
+                if manifest.revision != proposal.base_revision or manifest.sha256 != proposal.base_manifest_sha256:
+                    raise CoworkerError("fly_workspace_revision_conflict", "The workspace changed after review. Generate a fresh patch.", 409)
+                self.workspace.validate_manifest_sources(db, owner, project_id, manifest)
             else:
                 snapshot = None
 
         if preflight_applied:
-            return self.workspace.get(owner, project_id)
+            return self._applied_result(owner, project_id, proposal_id, review_sha256)
 
         planned_objects: list[dict] = []
         uploaded_keys: list[str] = []
         already_applied = False
         applied = False
+        retired_patch_key = ""
         try:
             for item in snapshot["changes"]:
                 if item["operation"] == "delete":
@@ -565,8 +671,9 @@ class FlyCodeService:
                     raise CoworkerError("fly_patch_integrity_failed", f"{item['path']} no longer matches its generated after-digest.", 409)
                 version_id = str(uuid4())
                 object_key = f"{owner}/inputs/{version_id}/{digest}"
-                self.storage.put(object_key, data, "text/plain; charset=utf-8")
+                # Record attempted writes: a failed PUT response can still leave bytes.
                 uploaded_keys.append(object_key)
+                self.storage.put(object_key, data, "text/plain; charset=utf-8")
                 planned_objects.append({
                     "path": item["path"],
                     "operation": item["operation"],
@@ -580,16 +687,20 @@ class FlyCodeService:
                     "origin": item["before"].get("origin") if item.get("before") else None,
                 })
 
-            now = utcnow()
-            retain_until = now + timedelta(seconds=self.settings.fly_workspace_file_ttl_seconds)
             with self.sessions() as db, db.begin():
-                account = db.scalar(select(Account).where(Account.id == owner).with_for_update())
-                if account is None:
-                    raise CoworkerError("account_not_found", "The owner account was not found.", 404)
+                account = self._lock_account(db, owner)
                 project = self._project(db, owner, project_id, lock=True)
                 manifest = self._manifest(db, owner, project_id, lock=True)
                 proposal = self._proposal(db, owner, project_id, proposal_id, lock=True)
-                review = db.get(FlyPatchReview, proposal_id)
+                review = db.scalar(select(FlyPatchReview).where(
+                    FlyPatchReview.proposal_id == proposal_id,
+                    FlyPatchReview.owner_id == owner,
+                    FlyPatchReview.project_id == project_id,
+                ).with_for_update())
+                now = utcnow()
+                retain_until = now + timedelta(seconds=self.settings.fly_workspace_file_ttl_seconds)
+                if proposal.review_sha256 != review_sha256:
+                    raise CoworkerError("fly_review_digest_mismatch", "The approval does not match this exact patch.", 409)
                 if proposal.state == "applied":
                     already_applied = True
                 else:
@@ -602,6 +713,11 @@ class FlyCodeService:
                         raise CoworkerError("fly_patch_approval_required", "A current approval for the exact diff is required.", 403)
                     if manifest.revision != proposal.base_revision or manifest.sha256 != proposal.base_manifest_sha256:
                         raise CoworkerError("fly_workspace_revision_conflict", "The workspace changed after review. Generate a fresh patch.", 409)
+                    self.workspace.validate_manifest_sources(db, owner, project_id, manifest, lock=True)
+                    # Object verification can take time; expiry is checked at use.
+                    now = utcnow()
+                    if aware(proposal.expires_at) <= now or aware(review.expires_at) <= now:
+                        raise CoworkerError("fly_patch_approval_expired", "The patch approval expired during application.", 409)
                     current = {item["path"]: item for item in (manifest.files or [])}
                     planned_by_path = {item["path"]: item for item in planned_objects}
                     updated_files = dict(current)
@@ -636,6 +752,7 @@ class FlyCodeService:
                                 or current_item["document_id"] != before["document_id"]
                                 or current_item["version_id"] != before["version_id"]
                                 or current_item["sha256"] != before["sha256"]
+                                or current_item["byte_size"] != before["byte_size"]
                             ):
                                 raise CoworkerError("fly_workspace_source_changed", f"{path} changed after the patch was generated.", 409)
                         if change["operation"] == "delete":
@@ -709,6 +826,7 @@ class FlyCodeService:
                             "origin": plan["origin"],
                         }
 
+                    self._check_workspace_limits(updated_files.values())
                     manifest.files = sorted(updated_files.values(), key=lambda value: value["path"])
                     manifest.revision += 1
                     manifest.sha256 = canonical_sha256({
@@ -725,6 +843,8 @@ class FlyCodeService:
                     proposal.applied_revision = manifest.revision
                     proposal.applied_manifest_sha256 = manifest.sha256
                     proposal.applied_at = now
+                    retired_patch_key = proposal.patch_object_key
+                    proposal.patch_object_key = ""
                     db.add(AuditEvent(
                         id=str(uuid4()),
                         owner_id=owner,
@@ -734,20 +854,14 @@ class FlyCodeService:
                     db.flush()
                     applied = True
         except BaseException:
-            for key in uploaded_keys:
-                try:
-                    self.storage.delete(key)
-                except Exception:
-                    pass
+            self._cleanup_unreferenced_objects(uploaded_keys + [retired_patch_key], owner=owner, project_id=project_id)
             raise
 
         if already_applied or not applied:
-            for key in uploaded_keys:
-                try:
-                    self.storage.delete(key)
-                except Exception:
-                    pass
-        return self.workspace.get(owner, project_id)
+            self._cleanup_unreferenced_objects(uploaded_keys, owner=owner, project_id=project_id)
+        if retired_patch_key:
+            self._cleanup_unreferenced_objects([retired_patch_key], owner=owner, project_id=project_id)
+        return self._applied_result(owner, project_id, proposal_id, review_sha256)
 
     @staticmethod
     def _document_filename(proposal_id: str, path: str) -> str:

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 
 const fixture = "http://127.0.0.1:8000/fixture/agent";
 
@@ -23,6 +24,71 @@ async function waitFor(check, description, timeoutMs = 15000) {
     await new Promise(resolve => setTimeout(resolve, 150));
   }
   throw new Error(`Timed out waiting for ${description}. Last value: ${JSON.stringify(lastValue)}`);
+}
+
+async function verifyRunFiles(turn, run, taskResponses) {
+  const showProgress = turn.getByRole("button", { name: "Show coworker progress", exact: true });
+  if (await showProgress.isVisible()) await showProgress.click();
+  const progress = turn.getByRole("region", { name: "Coworker progress", exact: true });
+  await progress.getByRole("status").filter({ hasText: /^Completed$/ }).waitFor();
+
+  const receipt = run.tool_receipts[0];
+  assert.equal(receipt.status, "completed");
+  assert.equal(receipt.resource_type, "task");
+  const response = await waitFor(() => taskResponses.get(receipt.resource_id),
+    `the public task response for ${run.goal}`);
+  assert.equal(response.ok(), true, `Task read failed: ${response.status()}`);
+  const task = await response.json();
+  assert.equal(task.id, receipt.resource_id, "inline files must belong to this run's persisted task receipt");
+  assert.equal(task.state, "completed");
+  assert.deepEqual(task.artifacts.map(artifact => artifact.filename).sort(),
+    ["document.docx", "document.pdf", "document.txt", "source-manifest.json"]);
+
+  const files = progress.getByRole("region", { name: "Verified output files", exact: true });
+  await files.waitFor();
+  const rows = files.locator("[data-artifact-id]");
+  await waitFor(async () => await rows.count() === task.artifacts.length,
+    `all persisted files in ${run.goal}'s own conversation turn`);
+  assert.deepEqual((await rows.evaluateAll(elements => elements.map(element => element.dataset.artifactId))).sort(),
+    task.artifacts.map(artifact => artifact.id).sort(), "file identities must not leak across conversation turns");
+  for (const artifact of task.artifacts) {
+    const row = files.locator(`[data-artifact-id="${artifact.id}"]`);
+    assert.equal(await row.getByRole("button", { name: `Download ${artifact.filename}`, exact: true }).isVisible(), true);
+    const writing = row.getByRole("link", { name: "Open in Writing Assistant", exact: true });
+    if (artifact.filename === "document.txt") {
+      assert.equal(artifact.content_type.split(";")[0], "text/plain");
+      assert.equal(await writing.isVisible(), true);
+      assert.equal(await writing.getAttribute("href"), `/writing?artifact_id=${artifact.id}`);
+    } else {
+      assert.equal(await writing.count(), 0, "native and manifest files must not open as plain text");
+    }
+  }
+  return { ...task, artifacts: [...task.artifacts].sort((left, right) => left.id.localeCompare(right.id)) };
+}
+
+async function verifyFileDownload(page, turn, artifact) {
+  const pendingDownload = page.waitForEvent("download");
+  await turn.locator(`[data-artifact-id="${artifact.id}"]`)
+    .getByRole("button", { name: `Download ${artifact.filename}`, exact: true }).click();
+  const download = await pendingDownload;
+  assert.equal(download.suggestedFilename(), artifact.filename);
+  const stream = await download.createReadStream();
+  assert.ok(stream, "the real download must provide file bytes");
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+  const bytes = Buffer.concat(chunks);
+  assert.equal(await download.failure(), null);
+  assert.equal(bytes.length, artifact.byte_size);
+  assert.equal(createHash("sha256").update(bytes).digest("hex"), artifact.sha256,
+    "button downloads must match the persisted artifact's integrity receipt");
+}
+
+async function verifyCancelledFiles(turn) {
+  const progress = turn.getByRole("region", { name: "Coworker progress", exact: true });
+  await progress.getByRole("status").filter({ hasText: /^Cancelled$/ }).waitFor();
+  assert.equal(await turn.getByRole("region", { name: "Verified output files", exact: true }).count(), 0);
+  assert.equal(await turn.getByRole("button", { name: /^Download / }).count(), 0);
+  assert.equal(await turn.getByRole("link", { name: "Open in Writing Assistant", exact: true }).count(), 0);
 }
 
 // The Day 4 admission boundary is review -> validated digest -> explicit confirmation.
@@ -70,6 +136,17 @@ export async function verifyConversationAgentContinuity(page) {
   const conversationMessage = text => page.getByLabel("Conversation messages", { exact: true }).getByText(text, { exact: true });
 
   await postJson(page, "/enable-v3");
+  // Observe the real authenticated task reads made by the public conversation UI.
+  // The fixture supplies run receipts; it does not invent the files shown below.
+  const taskResponses = new Map();
+  const rememberTaskResponse = response => {
+    const url = new URL(response.url());
+    const taskPath = /^\/api\/v1\/tasks\/([0-9a-f-]{36})$/i.exec(url.pathname);
+    if (url.origin === new URL(fixture).origin && response.request().method() === "GET" && taskPath) {
+      taskResponses.set(taskPath[1], response);
+    }
+  };
+  page.on("response", rememberTaskResponse);
   try {
     // The visible "+" is decorative; aria-label defines the accessible name.
     const newChatButton = page.getByRole("button", { name: "New chat", exact: true });
@@ -187,6 +264,46 @@ export async function verifyConversationAgentContinuity(page) {
     assert.equal(completedA.steering_instructions.at(-1).instruction, steering);
     assert.equal(completedC.steering_revision, 0);
 
+    await waitFor(async () => await page.getByRole("button", { name: "Cancel Agent work", exact: true }).count() === 0,
+      "all three terminal task states reaching the conversation");
+    const turnA = conversationMessage(taskA).locator("xpath=ancestor::li");
+    const turnB = conversationMessage(taskB).locator("xpath=ancestor::li");
+    const turnC = conversationMessage(taskC).locator("xpath=ancestor::li");
+    const filesA = await verifyRunFiles(turnA, completedA, taskResponses);
+    const filesC = await verifyRunFiles(turnC, completedC, taskResponses);
+    assert.notEqual(filesA.id, filesC.id, "independent runs must retain independent task identities");
+    assert.equal(filesA.artifacts.some(file => filesC.artifacts.some(other => other.id === file.id)), false);
+    await verifyCancelledFiles(turnB);
+    await verifyFileDownload(page, turnA, filesA.artifacts.find(file => file.filename === "document.docx"));
+    await verifyFileDownload(page, turnC, filesC.artifacts.find(file => file.filename === "document.docx"));
+
+    // Reload discards component state. Older terminal turns must reopen lazily
+    // and resolve the same owner-scoped files, while the newest turn stays eager.
+    taskResponses.clear();
+    await page.reload();
+    await composer.waitFor();
+    await conversationMessage(taskA).waitFor();
+    await conversationMessage(taskB).waitFor();
+    await conversationMessage(taskC).waitFor();
+    await turnA.getByRole("button", { name: "Show coworker progress", exact: true }).waitFor();
+    await turnB.getByRole("button", { name: "Show coworker progress", exact: true }).waitFor();
+    assert.equal(await turnA.getByRole("button", { name: /^Download / }).count(), 0);
+    assert.equal(await turnB.getByRole("button", { name: /^Download / }).count(), 0);
+    const restoredA = await verifyRunFiles(turnA, completedA, taskResponses);
+    const restoredC = await verifyRunFiles(turnC, completedC, taskResponses);
+    assert.deepEqual(restoredA.artifacts, filesA.artifacts, "refresh must preserve Task A's exact artifact identities and hashes");
+    assert.deepEqual(restoredC.artifacts, filesC.artifacts, "refresh must preserve Task C's exact artifact identities and hashes");
+    await turnB.getByRole("button", { name: "Show coworker progress", exact: true }).click();
+    await verifyCancelledFiles(turnB);
+    await verifyFileDownload(page, turnA, restoredA.artifacts.find(file => file.filename === "document.txt"));
+    await verifyFileDownload(page, turnC, restoredC.artifacts.find(file => file.filename === "document.txt"));
+    const restoredRuns = (await getJson(page, "/runs")).runs;
+    for (const original of [completedA, cancelledB, completedC]) {
+      assert.deepEqual(restoredRuns.find(run => run.id === original.id), original,
+        "reading, downloading and refreshing files must not dispatch or resume Agent work");
+      assert.equal(restoredRuns.filter(run => run.goal === original.goal).length, 1);
+    }
+
     const calls = (await getJson(page, "/planner-calls")).calls;
     const callsA = calls.filter(call => call.goal === taskA);
     const callsB = calls.filter(call => call.goal === taskB);
@@ -200,6 +317,7 @@ export async function verifyConversationAgentContinuity(page) {
     assert.equal(callsB.length, 1, "the cancelled task must not re-enter model planning");
     assert.ok(callsC.some(call => call.observation_count === 1), "Task C must complete from its own verified observation");
   } finally {
+    page.off("response", rememberTaskResponse);
     // Always release held fixture inference so a failed assertion cannot strand a worker.
     await postJson(page, "/release-planner").catch(() => undefined);
     await postJson(page, "/disable-v3").catch(() => undefined);

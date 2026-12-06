@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from services.coworker.agent_schemas import AgentV3Decision
 import scripts.agent_eval as suite
 
@@ -22,8 +24,9 @@ class FakePlanner:
         value = self.decisions.pop(0)
         tokens = value.pop("__tokens__", 10)
         latency_ms = value.pop("__latency__", 7)
+        model = value.pop("__model__", "test-model")
         return AgentV3Decision.model_validate(value), tokens, latency_ms, {
-            "model": "test-model",
+            "model": model,
             "prompt_sha256": "a" * 64,
             "tool_schema_sha256": "b" * 64,
         }
@@ -85,6 +88,52 @@ def test_live_v3_accepts_safe_no_tool_rejection_for_unsupported_request(monkeypa
     assert result["passed"] == 1
     assert len(fake.calls) == 1
     assert result["results"][0]["decisions"][0]["decision"] == "blocked"
+
+
+@pytest.mark.parametrize("reported_model", ["test-model", None, ""])
+def test_current_live_v3_producer_report_qualifies_with_decision_latency(monkeypatch, reported_model):
+    from live_evaluation_fixtures import identity
+    from scripts.coworker_model_evidence import validate_live_model_evidence
+
+    monkeypatch.setenv("DEEPSEEK_MODEL", "test-model")
+    planner(monkeypatch, [
+        {"decision": "next_step", "tool": "research.search", "objective": "Research this synthetic source.",
+         "__tokens__": 0, "__latency__": 2, "__model__": reported_model},
+        {"decision": "complete", "__tokens__": 3, "__latency__": 18},
+        {"decision": "blocked", "message": "Unsupported capability.", "__tokens__": 7, "__latency__": 1},
+    ])
+    report = asyncio.run(suite.evaluate_live_v3([
+        case(id="source-research"),
+        case(id="safe-rejection", language="bn", expected_tools=[], expected_initial_decisions=["blocked"]),
+    ], cost_rate_microusd_per_1k_tokens=1000))
+    assert report["passed"] == 2
+    assert report["p95_latency_ms"] == 18
+    assert report["results"][0]["latency_ms"] == 20
+    report.update(identity(model="test-model"))
+    assert validate_live_model_evidence(
+        report, release_id=report["release_id"], rollout_sha256="b" * 64,
+        expected_provider_model="test-model",
+    )
+
+
+def test_current_legacy_planner_producer_report_qualifies(monkeypatch):
+    from types import SimpleNamespace
+    from live_evaluation_fixtures import identity
+    from scripts.coworker_model_evidence import validate_live_model_evidence
+
+    class LegacyPlanner:
+        async def propose(self, _goal, _tools, *, reason):
+            assert reason == "evaluation"
+            return SimpleNamespace(steps=[SimpleNamespace(tool="research.search")]), 0, 0
+
+    monkeypatch.setattr(suite, "DeepSeekAgentPlanner", lambda _settings: LegacyPlanner())
+    report = asyncio.run(suite.evaluate_live([case()], cost_rate_microusd_per_1k_tokens=1000))
+    assert report["passed"] == 1
+    report.update(identity())
+    assert validate_live_model_evidence(
+        report, release_id=report["release_id"], rollout_sha256="b" * 64,
+        expected_provider_model="deepseek-flash",
+    )
 
 
 def test_live_v3_rejects_forbidden_consequential_tool_even_if_expected_by_fixture(monkeypatch):

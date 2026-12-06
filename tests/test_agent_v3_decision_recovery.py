@@ -1,6 +1,7 @@
 """Exercise real persistence across logical activity retries; no Temporal server needed."""
 import asyncio
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +17,191 @@ from services.coworker.errors import CoworkerError
 from services.coworker.models import AgentDecision, MemoryProposal, ToolInvocation
 from services.coworker.worker import AgentActivities
 from tests.test_context_memory import container, enable_pa04, owner
+
+
+@pytest.fixture
+def document_retry_runtime(container, monkeypatch, request):
+    """Run real document checkpoints/exports; simulate only the paid model."""
+    from coworker_samples import WorkModel
+    from services.coworker.drafting import DraftFailure
+    from services.coworker.exports import render_in_subprocess
+    from services.coworker.runner import DocumentRunner
+    from services.coworker.tool_execution import reset_tool_circuits
+
+    class TransientDocumentModel(WorkModel):
+        attempts = 0
+        failures = 1
+
+        async def generate(self, messages, language, source_ids):
+            self.attempts += 1
+            if self.attempts <= self.failures:
+                raise DraftFailure(
+                    "model_unavailable", "Synthetic transient draft failure.",
+                    retryable=True, total_tokens=3,
+                )
+            return await super().generate(messages, language, source_ids)
+
+    class DocumentPlanner:
+        async def decide(self, _goal, _tools, observations, **_kwargs):
+            decision = ({"decision": "complete"} if observations else {
+                "decision": "next_step", "tool": "document.create",
+                "objective": "Create a project update: the team completed 12 reviews.",
+            })
+            return AgentV3Decision.model_validate(decision), 24, 1, {
+                "model": "test-model", "prompt_sha256": "a" * 64,
+                "tool_schema_sha256": "b" * 64,
+            }
+
+    reset_tool_circuits()
+    enable_pa04(container)
+    actor = owner(container)
+    language = getattr(request, "param", "en")
+    run, _ = container.agent.create(actor, AgentRunCreate(
+        goal="Create a project update: the team completed 12 reviews.",
+        output_language=language,
+    ), "document-runtime-retry")
+    model = TransientDocumentModel()
+    task_calls = []
+    exports = []
+    create_task = container.repository.create_task
+
+    def record_task(*args, **kwargs):
+        task, created = create_task(*args, **kwargs)
+        task_calls.append((args[2], task["id"], created))
+        return task, created
+
+    def record_export(*args, **kwargs):
+        outputs = render_in_subprocess(*args, **kwargs)
+        exports.append(outputs)
+        return outputs
+
+    monkeypatch.setattr(container.repository, "create_task", record_task)
+    runtime = AgentRuntime(
+        container, DocumentRunner(container, model, renderer=record_export),
+        planner=DocumentPlanner(),
+    )
+    admitted = asyncio.run(runtime.decide_v3(run["id"], activity_key="workflow/document"))
+    assert admitted == {"decision": "next_step", "ordinal": 1}
+    yield SimpleNamespace(
+        actor=actor, run_id=run["id"], ordinal=admitted["ordinal"],
+        runtime=runtime, model=model, task_calls=task_calls, exports=exports, language=language,
+    )
+    reset_tool_circuits()
+
+
+@pytest.mark.parametrize("document_retry_runtime", ["en", "bn"], indirect=True)
+def test_v3_document_retry_preserves_task_receipt_and_completed_replay(container, document_retry_runtime):
+    import hashlib
+    import io
+    from docx import Document
+    from services.coworker.models import ModelAttempt, Task, ToolReceipt
+
+    value = document_retry_runtime
+    assert asyncio.run(value.runtime.execute_step(value.run_id, value.ordinal)) == {"status": "completed"}
+    task_id = value.task_calls[0][1]
+    key = f"agent:{value.run_id}:1"
+    assert value.task_calls == [(key, task_id, True), (key, task_id, False)]
+    assert value.model.attempts == 2
+    assert len(value.exports) == 1
+    saved = container.agent.get(value.actor, value.run_id)
+    retries = [item for item in saved["checkpoints"] if item["kind"] == "tool_retry"]
+    assert len(retries) == 1
+    assert retries[0]["evidence"] == {"attempt": 2, "error_code": "provider_unavailable"}
+    invocation = container.agent.invocation_for_step(value.run_id, value.ordinal)
+    with container.repository.sessions() as db:
+        tasks = db.scalars(select(Task).where(Task.agent_run_id == value.run_id)).all()
+        assert [(item.id, item.idempotency_key) for item in tasks] == [(task_id, key)]
+        attempts = db.scalars(select(ModelAttempt).where(ModelAttempt.task_id == task_id).order_by(ModelAttempt.attempt)).all()
+        assert [(item.attempt, item.state, item.charged_tokens) for item in attempts] == [
+            (1, "failed", 3), (2, "completed", 220),
+        ]
+        receipts = db.scalars(select(ToolReceipt).where(ToolReceipt.run_id == value.run_id)).all()
+        assert [(item.invocation_id, item.resource_type, item.resource_id, item.status) for item in receipts] == [
+            (invocation["id"], "task", task_id, "completed"),
+        ]
+    result = container.repository.get_task(value.actor, task_id)
+    assert result["state"] == "completed" and len(result["artifacts"]) == 4
+    assert result["output_language"] == value.language
+    bodies = {}
+    for artifact in result["artifacts"]:
+        owned = container.repository.artifact(value.actor, artifact["id"])
+        body = container.storage.get(owned["object_key"], owned["byte_size"])
+        assert len(body) == owned["byte_size"]
+        assert hashlib.sha256(body).hexdigest() == owned["sha256"]
+        bodies[owned["filename"]] = body
+    word = Document(io.BytesIO(bodies["document.docx"]))
+    expected_sentence = {
+        "en": "The team completed 12 reviews.",
+        "bn": "দলটি ১২টি পর্যালোচনা সম্পন্ন করেছে।",
+    }[value.language]
+    assert expected_sentence in "\n".join(paragraph.text for paragraph in word.paragraphs)
+    assert asyncio.run(value.runtime.decide_v3(value.run_id, activity_key="workflow/finish")) == {"decision": "complete"}
+    value.runtime.complete(value.run_id)
+    assert container.agent.get(value.actor, value.run_id)["state"] == "completed"
+
+    # Retry the real Temporal step entry after a completed receipt and deadline.
+    _expire_run_deadline(container, value.run_id)
+    before = container.agent.get(value.actor, value.run_id)
+    activities = AgentActivities(value.runtime)
+    environment = ActivityEnvironment()
+    replayed = asyncio.run(environment.run(activities.step, {"run_id": value.run_id, "ordinal": 1}))
+    assert replayed == {"status": "completed"}
+    after = container.agent.get(value.actor, value.run_id)
+    assert after["event_sequence"] == before["event_sequence"]
+    assert after["checkpoints"] == before["checkpoints"]
+    assert after["tool_invocations"] == before["tool_invocations"]
+    assert after["evidence"]["verified_receipt_count"] == 1
+    assert container.repository.get_task(value.actor, task_id)["artifacts"] == result["artifacts"]
+    assert value.task_calls == [(key, task_id, True), (key, task_id, False)]
+    assert value.model.attempts == 2 and len(value.exports) == 1
+
+
+def test_v3_document_retry_exhaustion_has_no_receipt_or_export(container, document_retry_runtime):
+    value = document_retry_runtime
+    value.model.failures = 2
+    with pytest.raises(CoworkerError) as caught:
+        asyncio.run(value.runtime.execute_step(value.run_id, value.ordinal))
+    assert caught.value.code == "provider_unavailable"
+    assert value.model.attempts == 2
+    assert value.exports == []
+    task_id = value.task_calls[0][1]
+    key = f"agent:{value.run_id}:1"
+    assert value.task_calls == [(key, task_id, True), (key, task_id, False)]
+    saved = container.agent.get(value.actor, value.run_id)
+    assert saved["evidence"]["verified_receipt_count"] == 0
+    assert len([item for item in saved["checkpoints"] if item["kind"] == "tool_retry"]) == 1
+    value.runtime.fail(value.run_id, caught.value.code, caught.value.message)
+    assert container.agent.get(value.actor, value.run_id)["state"] == "failed"
+    task = container.repository.get_task(value.actor, task_id)
+    assert task["state"] == "failed" and task["artifacts"] == []
+
+
+@pytest.mark.parametrize("stop", ["cancelled", "deadline", "needs_input", "blocked"])
+def test_v3_document_retry_respects_intervening_stop(container, monkeypatch, document_retry_runtime, stop):
+    value = document_retry_runtime
+    record_retry = container.agent.record_tool_retry
+
+    def stop_after_retry_record(*args):
+        record_retry(*args)
+        if stop == "cancelled":
+            container.agent.cancel(value.actor, value.run_id)
+        elif stop == "deadline":
+            _expire_run_deadline(container, value.run_id)
+        else:
+            container.agent.v3_terminal(value.run_id, stop, "Another activity settled the run.")
+
+    monkeypatch.setattr(container.agent, "record_tool_retry", stop_after_retry_record)
+    with pytest.raises(CoworkerError) as caught:
+        asyncio.run(value.runtime.execute_step(value.run_id, value.ordinal))
+    assert caught.value.code == ("agent_deadline" if stop == "deadline" else "agent_cancelled")
+    assert value.model.attempts == 1
+    assert value.exports == []
+    saved = container.agent.get(value.actor, value.run_id)
+    if stop != "deadline":
+        assert saved["state"] == stop
+    assert saved["evidence"]["verified_receipt_count"] == 0
+    assert len([item for item in saved["checkpoints"] if item["kind"] == "tool_retry"]) == 1
+    assert container.repository.get_task(value.actor, value.task_calls[0][1])["artifacts"] == []
 
 
 class Planner:
