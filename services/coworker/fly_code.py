@@ -203,8 +203,8 @@ class FlyCodeService(FlyRepositoryTestsMixin):
             after_bytes = 0
             if change.operation in {"create", "update"}:
                 encoded = (after_content or "").encode("utf-8")
-                if not encoded or len(encoded) > self.settings.fly_max_workspace_file_bytes or b"\x00" in encoded:
-                    raise CoworkerError("fly_patch_file_limit", f"{path} has empty, binary or oversized replacement content.", 413)
+                if len(encoded) > self.settings.fly_max_workspace_file_bytes or b"\x00" in encoded:
+                    raise CoworkerError("fly_patch_file_limit", f"{path} has binary or oversized replacement content.", 413)
                 if before is not None and before["content"] == after_content:
                     raise CoworkerError("fly_patch_noop", f"{path} contains no effective change.", 422)
                 after_sha256 = hashlib.sha256(encoded).hexdigest()
@@ -358,6 +358,10 @@ class FlyCodeService(FlyRepositoryTestsMixin):
                 files,
                 repair_context=repair_context,
             )
+            if repair_context and repair_context.get("profile") == "python_stdio_v1":
+                oracle_path = repair_context["test_evidence"]["case_manifest_path"]
+                if any(validate_fly_path(change.path) == oracle_path for change in output.changes):
+                    raise CoworkerError("fly_repair_oracle_change", "Automatic repair must preserve the original case manifest. Review any new test expectations as a separate workspace change.", 409)
             snapshot, summaries = self._make_snapshot(proposal_id, payload.instruction, workspace, output)
             patch_bytes = canonical_json(snapshot)
             if len(patch_bytes) > self.settings.fly_max_patch_bytes:

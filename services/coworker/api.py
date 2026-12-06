@@ -1713,6 +1713,7 @@ def claim_sandbox_executions(
             payload.limit,
             payload.supported_kinds,
             payload.repository_executor_contract,
+            payload.repository_executor_contracts,
         )
     }
 
