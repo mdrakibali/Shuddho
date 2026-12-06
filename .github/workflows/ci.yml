@@ -204,6 +204,7 @@ jobs:
       # default 30s HTTP timeout on a slow GitHub-hosted runner. Keep the
       # dependency install fail-closed while allowing bounded network slowness.
       UV_HTTP_TIMEOUT: "120"
+      SHUDDHO_FLY_APPARMOR_STATE: /tmp/shuddho-fly-apparmor-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -219,26 +220,43 @@ jobs:
           sudo apt-get update && sudo apt-get install -y
           libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0
           fonts-noto-core fonts-noto-cjk fonts-dejavu-core
-          libreoffice-impress libreoffice-calc poppler-utils apparmor ripgrep
+          libreoffice-impress libreoffice-calc poppler-utils ripgrep
       - name: Install coworker dependencies
         run: uv sync --frozen --group dev --extra coworker
       - name: Build isolated sandbox worker image
         run: docker build -f Dockerfile.sandbox-worker -t shuddho-sandbox-worker:ci .
-      - name: Load the constrained worker AppArmor profile
+      - name: Verify host policy attestation and lifecycle without skips
         run: |
-          sudo apparmor_parser --skip-kernel-load --skip-cache infra/sandbox-worker.apparmor
-          sudo apparmor_parser --replace --skip-cache infra/sandbox-worker.apparmor
-          sudo cat /sys/kernel/security/apparmor/profiles | rg -x 'shuddho-sandbox-worker \(enforce\)'
-          sha256sum infra/sandbox-worker.apparmor > /tmp/fly-worker-apparmor.sha256
+          command -v apparmor_parser
+          uv run --locked --extra coworker pytest tests/test_sandbox_apparmor_policy.py -q -rs --junitxml=/tmp/fly-apparmor-source.xml
+          uv run --locked python -m scripts.mandatory_test_gate /tmp/fly-apparmor-source.xml --required-module tests.test_sandbox_apparmor_policy
+      - name: Add and attest the exact constrained worker AppArmor profile
+        id: fly_apparmor_load
+        run: |
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -I -S scripts/sandbox_apparmor.py load \
+            --state-dir "$SHUDDHO_FLY_APPARMOR_STATE" > /tmp/fly-apparmor-load.json
       - name: Qualify isolated Fly Python repository runner without skips
         env:
           SHUDDHO_FLY_WORKER_IMAGE: shuddho-sandbox-worker:ci
           SHUDDHO_REQUIRE_FLY_WORKER_ISOLATION: "true"
           SHUDDHO_FLY_WORKER_APPARMOR_PROFILE: shuddho-sandbox-worker
           SHUDDHO_FLY_WORKER_EVIDENCE: /tmp/fly-repository-container-evidence.json
+          SHUDDHO_FLY_STDIO_EVIDENCE: /tmp/fly-stdio-container-evidence.json
         run: |
           uv run --locked --extra coworker pytest tests/test_fly_repository_container.py -q -rs --junitxml=/tmp/fly-repository-container.xml
           uv run --locked python -m scripts.mandatory_test_gate /tmp/fly-repository-container.xml --required-module tests.test_fly_repository_container
+      - name: Read back the exact enforced profile after qualification
+        if: always() && steps.fly_apparmor_load.outcome == 'success'
+        run: |
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -I -S scripts/sandbox_apparmor.py readback \
+            --state-dir "$SHUDDHO_FLY_APPARMOR_STATE" > /tmp/fly-apparmor-after.json
+      - name: Remove the owned container before unloading its exact policy
+        if: always()
+        run: |
+          if [ -f "$SHUDDHO_FLY_APPARMOR_STATE/state.json" ]; then
+            sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -I -S scripts/sandbox_apparmor.py unload \
+              --state-dir "$SHUDDHO_FLY_APPARMOR_STATE" > /tmp/fly-apparmor-cleanup.json
+          fi
       - name: Keep bounded worker AppArmor diagnostics
         if: always()
         run: |
@@ -251,7 +269,12 @@ jobs:
           path: |
             /tmp/fly-repository-container.xml
             /tmp/fly-repository-container-evidence.json
-            /tmp/fly-worker-apparmor.sha256
+            /tmp/fly-stdio-container-evidence.json
+            /tmp/fly-apparmor-source.xml
+            /tmp/fly-apparmor-load.json
+            /tmp/fly-apparmor-after.json
+            /tmp/fly-apparmor-cleanup.json
+            ${{ env.SHUDDHO_FLY_APPARMOR_STATE }}/**
             /tmp/fly-worker-apparmor-denials.log
       # The lightweight Python suite skips SQLAlchemy-dependent cohort health tests.
       # Require the actual health STOP/CONTINUE and rollout-reader regressions with
@@ -581,6 +604,8 @@ jobs:
             tests/test_fly_repository_coding.py \
             tests/test_fly_repository_execution.py \
             tests/test_fly_repository_worker.py \
+            tests/test_fly_stdio_profile.py \
+            tests/test_fly_stdio_repository.py \
             tests/test_sandbox_admission_locking.py \
             -q -rs --junitxml=/tmp/fly-repository-coding.xml
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_coworker
@@ -588,6 +613,8 @@ jobs:
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_coding
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_execution
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_worker
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_stdio_profile
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_stdio_repository
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_sandbox_admission_locking
       - name: Keep Fly repository coding test evidence
         if: always()

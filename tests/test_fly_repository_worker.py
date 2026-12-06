@@ -316,6 +316,132 @@ def local_repository_launch(monkeypatch):
     return observed
 
 
+def execute_context_fixture(repository, monkeypatch, files, selected, *, kind="repository_test"):
+    """Exercise the real supervisor and cwd contract without claiming isolation."""
+    observed = {}
+    build_command = worker.build_bwrap_command
+    wrapper = ("import os, runpy, sys\n"
+               "os.chdir(sys.argv[1])\n"
+               "sys.argv = sys.argv[2:]\n"
+               "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+    def build(source_path, scratch_path, policy, **kwargs):
+        command = build_command(source_path, scratch_path, policy, **kwargs)
+        cwd = command[command.index("--chdir") + 1]
+        mapped_cwd = {"/work": source_path.parent, "/repo": kwargs.get("repository_path")}[cwd]
+        observed.update(source=source_path, scratch=scratch_path, cwd=cwd)
+        local = [sys.executable, "-I", "-S", "-B", "-c", wrapper,
+                 str(mapped_cwd), str(kwargs["launcher_path"]), str(source_path)]
+        if kind == "repository_test":
+            local.extend([str(kwargs["repository_path"]), str(scratch_path / "shuddho-repository-result.json")])
+        return local
+    monkeypatch.setattr(worker, "build_bwrap_command", build)
+    policy = repository["container"].sandbox._repository_policy()
+    if kind == "repository_test":
+        source = _build_repository_test_source(
+            [{"path": path, "content": content} for path, content in files.items()],
+            [{"kind": "python_unittest", "files": selected}], 5)
+    else:
+        source = files["main.py"]
+        policy = dict(policy, executor=dict(policy["executor"], contract=worker.PYTHON_EXECUTOR_CONTRACT))
+    completions = []
+    class Client:
+        def post(self, path, value):
+            if path.endswith("/control"):
+                return {"action": "continue"}
+            assert path.endswith("/complete")
+            assert not observed["source"].parent.exists()
+            assert not observed["scratch"].exists()
+            completions.append(value)
+            return {}
+    worker.execute_claim(Client(), "qualified-worker", {
+        "id": "repository-context", "kind": kind, "runtime": "python311", "attempt": 1,
+        "purpose": "code_task", "source": source, "source_bytes": len(source.encode()),
+        "source_sha256": hashlib.sha256(source.encode()).hexdigest(), "policy": policy,
+    }, "/usr/bin/bwrap")
+    assert len(completions) == 1
+    SandboxWorkerCompletion.model_validate(completions[0])
+    return completions[0], observed
+
+
+@pytest.mark.parametrize("files, selected", [
+    ({"tests/__init__.py": "# Test package.\n", "tests/unit/__init__.py": "# Nested package.\n",
+      "tests/helper.py": "VALUE = 42\n", "tests/unit/test_value.py":
+          "import unittest\nfrom ..helper import VALUE\n"
+          "class Value(unittest.TestCase):\n def test_value(self):\n  self.assertEqual(VALUE, 42)\n"},
+     "tests/unit/test_value.py"),
+    ({"data/value.txt": "42\n", "test_value.py":
+          "import unittest\nfrom pathlib import Path\n"
+          "class Value(unittest.TestCase):\n def test_value(self):\n"
+          "  self.assertEqual(Path('data/value.txt').read_text(), '42\\n')\n"},
+     "test_value.py"),
+], ids=["package-relative-import", "repository-relative-data"])
+def test_repository_runner_preserves_file_context(repository, monkeypatch, tmp_path, files, selected):
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    for relative, content in files.items():
+        target = reference / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    ordinary = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover"],
+        cwd=reference, text=True, capture_output=True, timeout=10, check=False)
+    assert ordinary.returncode == 0 and "Ran 1 test" in ordinary.stderr, ordinary.stderr
+    result, observed = execute_context_fixture(repository, monkeypatch, files, [selected])
+    assert result["exit_code"] == 0, result
+    assert result["repository_test"] == receipt()
+    assert observed["cwd"] == "/repo"
+
+
+@pytest.mark.parametrize("cached_name, decoy_path", [
+    ("tests.test_selected", "decoy.py"), ("tests", "decoy/__init__.py"),
+], ids=["selected-module", "parent-package"])
+def test_repository_runner_rejects_foreign_cached_origins(repository, monkeypatch, cached_name, decoy_path):
+    seed = ("import importlib.util, pathlib, sys\n"
+            f"spec = importlib.util.spec_from_file_location({cached_name!r}, pathlib.Path(__file__).parent / {decoy_path!r})\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            f"sys.modules[{cached_name!r}] = module\n"
+            "spec.loader.exec_module(module)\n")
+    files = {"test_seed.py": seed, decoy_path: "# A different source was already imported.\n",
+        "tests/__init__.py": "# Test package.\n",
+        "tests/test_selected.py": "import unittest\nprint('SELECTED_BODY_EXECUTED')\n"
+            "class Selected(unittest.TestCase):\n def test_selected(self):\n  self.assertTrue(True)\n"}
+    result, _ = execute_context_fixture(repository, monkeypatch, files, ["test_seed.py", "tests/test_selected.py"])
+    assert result["exit_code"] != 0, result
+    assert result["repository_test"]["outcome"] == "failed"
+    assert result["repository_test"]["errors"] == 1
+    assert "SELECTED_BODY_EXECUTED" not in result["stdout"]
+
+
+def test_repository_runner_accepts_matching_cached_package_and_module(repository, monkeypatch):
+    files = {"tests/__init__.py": "from . import test_selected\n", "tests/helper.py": "VALUE = 42\n",
+        "tests/test_selected.py": "import builtins, unittest\nfrom .helper import VALUE\n"
+            "assert not getattr(builtins, '_selected_loaded', False), 'Selected module executed twice'\n"
+            "builtins._selected_loaded = True\n"
+            "class Selected(unittest.TestCase):\n def test_selected(self):\n  self.assertEqual(VALUE, 42)\n"}
+    result, _ = execute_context_fixture(repository, monkeypatch, files, ["tests/test_selected.py"])
+    assert result["exit_code"] == 0, result
+    assert result["repository_test"] == receipt()
+
+
+@pytest.mark.parametrize("selected", ["test odd-name.py", "loose/test-file.py", "test.case.py"])
+def test_repository_runner_selects_only_explicit_files_with_arbitrary_names(repository, monkeypatch, selected):
+    files = {selected: "import unittest\nclass Selected(unittest.TestCase):\n"
+            " def test_selected(self):\n  self.assertTrue(True)\n",
+        "test_unselected.py": "raise AssertionError('Unselected test module imported')\n"}
+    result, _ = execute_context_fixture(repository, monkeypatch, files, [selected])
+    assert result["exit_code"] == 0, result
+    assert result["repository_test"] == receipt()
+
+
+def test_direct_python_keeps_work_directory(repository, monkeypatch):
+    result, observed = execute_context_fixture(repository, monkeypatch, {
+        "main.py": "from pathlib import Path\nassert Path('main.py').is_file()\nprint('WORK_DIRECTORY_OK')\n",
+    }, [], kind="python")
+    assert observed["cwd"] == "/work"
+    assert result["exit_code"] == 0, result
+    assert "WORK_DIRECTORY_OK" in result["stdout"]
+    assert "repository_test" not in result
+
+
 @pytest.mark.parametrize("kind", ["repository_test", "python"])
 def test_worker_bootstraps_with_same_uid_siblings_then_blocks_project_processes(repository, monkeypatch, kind):
     # These checks run immediately when untrusted source is loaded, including
@@ -400,10 +526,12 @@ def test_worker_bootstraps_with_same_uid_siblings_then_blocks_project_processes(
     (PASSING, "passed", 1),
     (PASSING.replace(", 5)", ", 99)"), "failed", 1),
     ("# no cases\n", "failed", 0),
+    ("", "failed", 0),
     ("raise SystemExit(0)\n", "failed", 0),
 ])
 def test_real_python_profile_reports_cases_and_never_passes_zero_tests(repository, monkeypatch, source, expected, count):
     files = [{"path": "app.py", "content": "def add(a, b):\n    return a + b\n"},
+        {"path": "package/__init__.py", "content": ""},
         {"path": "test_app.py", "content": source}]
     payload = _build_repository_test_source(files, repository["runners"], 5)
     policy = repository["container"].sandbox._repository_policy()
@@ -746,7 +874,9 @@ def test_repository_deadlines_are_checked_after_blocking_verification(
             assert execution.request_spec == {"source_scrubbed": True}
             assert execution.lease_until is None and execution.claimed_by is None
             assert aware(execution.finished_at) >= deadline_time
-            assert session.cleanup_state == ("not_required" if boundary == "claim" else "required")
+            # The current lifecycle contract retains conservative cleanup
+            # even when expiry prevents the first claim from being published.
+            assert session.cleanup_state == "required"
         else:
             # A stale attempt cannot renew, complete, or close the still-live
             # session; the normal lease recovery path remains available.
@@ -831,13 +961,16 @@ def test_repository_batch_grant_rechecks_pinned_source_expiry_without_object_rer
         assert [item["id"] for item in claims] == [item["execution"]["id"] for item in prepared]
     else:
         with sandbox.sessions() as db:
-            for item in prepared:
+            for index, item in enumerate(prepared):
                 execution = db.get(SandboxExecution, item["execution"]["id"])
                 session = db.get(SandboxSession, item["session_id"])
                 assert execution.state == "failed" and execution.error_code == "fly_workspace_source_expired"
                 assert execution.request_spec == {"source_scrubbed": True}
                 assert execution.lease_until is None and execution.claimed_by is None
-                assert session.state == "failed" and session.cleanup_state == "not_required"
+                assert session.state == "failed"
+                # The first candidate was verified before later reads crossed
+                # expiry; the second failed during its own source verification.
+                assert session.cleanup_state == ("required" if index == 0 else "not_required")
 
 
 def test_repository_batch_revokes_earlier_claim_when_later_sibling_fails(repository):
@@ -853,7 +986,7 @@ def test_repository_batch_revokes_earlier_claim_when_later_sibling_fails(reposit
         first = db.get(SandboxExecution, earlier["execution"]["id"])
         second = db.get(SandboxExecution, later["id"])
         session = db.get(SandboxSession, earlier["session_id"])
-        assert session.state == "failed" and session.cleanup_state == "not_required"
+        assert session.state == "failed" and session.cleanup_state == "required"
         assert first.state == "failed" and first.error_code == "sandbox_session_closed"
         assert first.request_spec == {"source_scrubbed": True}
         assert first.lease_until is None and first.claimed_by is None

@@ -227,8 +227,8 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   const lineGutter = useRef<HTMLPreElement>(null);
   const highlightLayer = useRef<HTMLPreElement>(null);
   const reviewAttempt = useRef<ReviewAttempt | null>(null);
-  const currentScope = useRef({ accountId, projectId: selectedProject, draft, busy });
-  currentScope.current = { accountId, projectId: selectedProject, draft, busy };
+  const currentScope = useRef({ accountId, projectId: selectedProject, draft, repositoryName, busy });
+  currentScope.current = { accountId, projectId: selectedProject, draft, repositoryName, busy };
   const files = draft.files;
   const active = files.find(file => file.id === draft.activeId) ?? files[0];
   const latestExecution = executions[0] ?? null;
@@ -280,7 +280,18 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
 
   const importRepositoryFiles = useCallback(async (items: GitHubRepositoryFile[]) => {
     if (!items.length) return;
-    const scope = currentScope.current;
+    // The child retains this callback while downloading the selected files.
+    // Bind to that render, not the possibly newer scope when download finishes.
+    const scope = { accountId, projectId: selectedProject, draft, repositoryName };
+    const assertCurrent = () => {
+      const current = currentScope.current;
+      if (current.accountId !== scope.accountId || current.projectId !== scope.projectId ||
+          current.draft !== scope.draft || current.repositoryName !== scope.repositoryName) {
+        throw new Error("The editor or repository changed while files were importing. Your local files were kept; import again.");
+      }
+    };
+    assertCurrent();
+    const files = scope.draft.files;
     const replaceStarter = files.length === 1 && files[0].id === DEFAULT_FILE.id && files[0].content === DEFAULT_FILE.content && !files[0].saved && !files[0].origin;
     const retainedFiles = replaceStarter ? [] : files;
     const expectedCommit = items[0].commit_sha;
@@ -303,7 +314,9 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
       if (!/^[a-f0-9]{40}$/i.test(item.commit_sha) || !/^[a-f0-9]{40}$/i.test(item.blob_sha) || !/^[a-f0-9]{64}$/i.test(item.sha256)) {
         throw new Error(item.path + " is missing valid GitHub source provenance.");
       }
-      if (await sha256(item.content) !== item.sha256) throw new Error(item.path + " failed its SHA-256 integrity check.");
+      const digest = await sha256(item.content);
+      assertCurrent();
+      if (digest !== item.sha256) throw new Error(item.path + " failed its SHA-256 integrity check.");
       imported.push({
         id: "github-" + globalThis.crypto.randomUUID(),
         name: safeFilename(item.path.replace(/\//g, "__")),
@@ -319,9 +332,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
         },
       });
     }
-    if (currentScope.current.accountId !== scope.accountId || currentScope.current.projectId !== scope.projectId || currentScope.current.draft !== scope.draft) {
-      throw new Error("The editor changed while repository files were importing. Your local files were kept; import again.");
-    }
+    assertCurrent();
     setDraft({ files: [...retainedFiles, ...imported], activeId: imported[0].id });
     setSavedSnapshots(current => ({
       ...current,
@@ -329,7 +340,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
     }));
     setWorkspacePanel("editor");
     setNotice("Imported " + imported.length + " repository file(s) from commit " + fresh[0].commit_sha.slice(0, 12) + ". Fly will save verified private snapshots before attaching them to the Agent.");
-  }, [files, repositoryName]);
+  }, [accountId, selectedProject, draft, repositoryName]);
 
   useEffect(() => {
     if (draftOwner !== accountId) return;
@@ -498,6 +509,11 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   async function syncCodeWorkspace(current: FlyWorkspaceManifest): Promise<FlyWorkspaceManifest> {
     const scope = currentScope.current;
     if (!scope.projectId || scope.projectId !== current.project_id) throw new Error("Choose the workspace project before syncing.");
+    const assertCurrent = () => {
+      if (currentScope.current.accountId !== scope.accountId || currentScope.current.projectId !== scope.projectId || currentScope.current.draft !== scope.draft) {
+        throw new Error("The editor changed during preparation. Your local files were kept; sync again.");
+      }
+    };
     const snapshot = scope.draft.files;
     if (snapshot.length > MAX_FILES) throw new Error("Fly supports up to 12 workspace files.");
     const origins = snapshot.flatMap(file => file.origin ? [file.origin] : []);
@@ -515,25 +531,32 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
       const path = workspacePath(file);
       const size = encodedBytes(file.content);
       total += size;
-      if (!size || size > MAX_REPOSITORY_FILE_BYTES || total > 512 * 1024 || file.content.includes("\x00")) throw new Error(path + " is empty, binary, or exceeds the workspace limit.");
+      if (size > MAX_REPOSITORY_FILE_BYTES || total > 512 * 1024 || file.content.includes("\x00")) throw new Error(path + " is binary or exceeds the workspace limit.");
       const digest = await sha256(file.content);
+      assertCurrent();
       const catalog = await client.workspaceManifest();
+      assertCurrent();
       const uploadName = safeFilename(path.replace(/\//g, "__")) + "-" + digest.slice(0, 8) + ".txt";
       let source = catalog.documents.find(item => item.available && item.sha256 === digest && (
         (item.document_id === file.saved?.documentId && item.version_id === file.saved.versionId) || item.name === uploadName));
       if (!source) {
         const uploaded = await client.upload(new File([file.content], uploadName, { type: "text/plain" }));
+        assertCurrent();
         const refreshed = await client.workspaceManifest();
+        assertCurrent();
         source = refreshed.documents.find(item => item.document_id === uploaded.id && item.available && item.sha256 === digest);
       }
       if (!source) throw new Error(path + " has no verified private source version. Your editor contents were kept.");
       const project = await client.project(scope.projectId);
+      assertCurrent();
       if (!project.resources.some(item => item.resource_type === "document" && item.resource_id === source!.document_id)) {
         await client.linkProjectResource(scope.projectId, "document", source.document_id, project.revision);
+        assertCurrent();
       }
       let originalDigest = file.origin?.sourceSha256;
       if (file.origin && !originalDigest) {
         const original = await client.githubRepositoryFile(scope.projectId, path, file.origin.commitSha);
+        assertCurrent();
         if (original.blob_sha !== file.origin.repositorySha) throw new Error(path + " no longer matches the pinned GitHub source.");
         originalDigest = original.sha256;
       }
@@ -541,9 +564,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
         origin: file.origin ? { repository: file.origin.repository, branch: file.origin.branch, commit_sha: file.origin.commitSha,
           blob_sha: file.origin.repositorySha, source_sha256: originalDigest! } : null });
     }
-    if (currentScope.current.accountId !== scope.accountId || currentScope.current.projectId !== scope.projectId || currentScope.current.draft !== scope.draft) {
-      throw new Error("The editor changed during preparation. Your local files were kept; sync again.");
-    }
+    assertCurrent();
     const payload: FlyWorkspaceSync = { expected_revision: current.revision, ...pinned, files: entries };
     const matches = (saved: FlyWorkspaceManifest) => saved.project_id === scope.projectId && saved.repository === pinned.repository &&
       saved.branch === pinned.branch && saved.commit_sha === pinned.commit_sha && saved.files.length === entries.length &&
@@ -552,12 +573,16 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
     let saved: FlyWorkspaceManifest;
     try {
       const synced = await client.syncFlyWorkspace(scope.projectId, payload);
+      assertCurrent();
       saved = await client.flyWorkspace(scope.projectId);
+      assertCurrent();
       if (saved.revision !== synced.revision || saved.sha256 !== synced.sha256 || !matches(saved)) throw new Error("The workspace changed after sync. Your local files were kept; refresh status.");
     } catch (failure) {
       // A committed sync can lose its response. Reconcile the exact file/version
       // identity with a read; never overwrite a different revision on retry.
+      assertCurrent();
       const observed = await client.flyWorkspace(scope.projectId).catch(() => null);
+      assertCurrent();
       if (!observed || !matches(observed)) throw failure;
       saved = observed;
     }
@@ -584,7 +609,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
   }
 
   async function saveActive() {
-    if (!active || !active.content.trim()) throw new Error("Add source code before saving.");
+    if (!active) throw new Error("Choose a source file before saving.");
     if (encodedBytes(active.content) > MAX_FILE_BYTES) throw new Error("This source file exceeds Fly's 512 KB limit.");
     const scope = { accountId, projectId: selectedProject };
     assertSourceSnapshot(scope, active);
@@ -883,7 +908,7 @@ export default function FlyWorkspace({ client, accountId }: { client: CoworkerCl
         </span>
         <button type="button" onClick={createFile} disabled={Boolean(busy) || files.length >= MAX_FILES}>New file</button>
         <button type="button" onClick={() => fileInput.current?.click()} disabled={Boolean(busy) || files.length >= MAX_FILES}>Upload</button>
-        <button type="button" onClick={saveFile} disabled={Boolean(busy) || !active?.content.trim()}>{busy === "save" ? "Saving…" : "Save"}</button>
+        <button type="button" onClick={saveFile} disabled={Boolean(busy) || !active}>{busy === "save" ? "Saving…" : "Save"}</button>
         <button type="button" className="is-primary" onClick={() => void runPython()} disabled={Boolean(busy) || Boolean(runningExecutionId) || runtimeLoading || runtimeEnabled !== true || active?.language !== "python" || !active?.content.trim()}>{busy === "run" ? "Running…" : "Run Python 3.11"}</button>
         <input ref={fileInput} className="rukh-fly-file-input" type="file" aria-label="Upload source file" accept=".py,.js,.jsx,.mjs,.cjs,.ts,.tsx,.html,.htm,.css,.scss,.json,.md,.markdown,.txt,.yaml,.yml,.toml,.xml,.sql,.sh,.bash,.go,.rs,.java,.kt,.dart,.swift,.c,.h,.cpp,.hpp,.cs,.php,.rb,.vue,.svelte,.astro,.graphql" onChange={event => void uploadFile(event)} />
       </div>
