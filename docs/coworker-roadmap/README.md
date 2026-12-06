@@ -1,3 +1,11 @@
+## Current source and operator handoff — 6 December 2026 (Asia/Dhaka)
+
+**SOURCE_ONLY / NO-GO.** Read the [current Day 10 operator handoff](DAY10_NO_GO_OPERATOR_HANDOFF_2026-12-06.md) for dated source/check evidence and remaining operator/human inputs, and [PROGRESS](PROGRESS.md) for the work history. The existing canonical assessment is linked from the handoff; this entry point creates no new decision or activation authority.
+
+The dated sections below are historical snapshots. Their “latest” and “current” wording describes their recorded date and does not supersede the December 6 handoff.
+
+---
+
 ## Current release-readiness handoff — 31 October 2026 (Asia/Dhaka)
 
 The latest live platform and CI snapshot is [RELEASE_READINESS_REFRESH_2026-10-31.md](RELEASE_READINESS_REFRESH_2026-10-31.md). It supersedes older operational status claims where they conflict. [CORE_AGENT_COMPLETION_LEDGER.md](CORE_AGENT_COMPLETION_LEDGER.md) contains the evidence-based status queue. [PROGRESS.md](PROGRESS.md) remains the long historical work log; older dated sections are snapshots, not current deployment evidence.
