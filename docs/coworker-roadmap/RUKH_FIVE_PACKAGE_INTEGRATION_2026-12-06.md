@@ -137,6 +137,97 @@ The original output is `/tmp/rukh-five-package-source.log`. At this documentatio
 update that invocation is still running; no backend pass count or final-head CI
 result is inferred from frontend success.
 
+## Dependency integration follow-up — 6 December 2026
+
+The initial combined source above retains Next 15.5.18 and sharp 0.34.5. The
+separately reviewed Package 05 dependency repair is now ready to join that source
+candidate. This follow-up closes that specific source gap while retaining the
+original integration and dependency reviews as distinct evidence scopes.
+
+| Selected source | Published head | Exact tree |
+| --- | --- | --- |
+| Combined five-package source #1058 | `60c0ceb4ab15d6a87b56bb7dad1f4d5ca48ba2f0` | `e538f6d59651f131a37e04d409e760c213f34182` |
+| Bounded dependency repair #1059 | `8ca892a8bfe9fbf040b61335cb212eecdac0c641` | `b7481f331828f25294055a2ec12a838ef0ba3eb8` |
+
+- **Objective:** Integrate the reviewed Next 15.5.29 and sharp 0.35.6 resolutions
+  into the combined source before selecting a matching runtime candidate.
+- **Branch and review target:** `integrate/rukh-five-package-security-20261206`,
+  a draft child of #1058. Both published heads above are retained as merge
+  parents; their existing branches and checkpoint refs are preserved.
+- **Fresh source selection:** On 6 December in Asia/Dhaka, GitHub still reported
+  main `ac9d7b0dcb0c16363e2ff5947bf68a04f1df5808` and the two heads above. The
+  29-open-PR inventory contained no equivalent dependency integration or child
+  of #1058. Repeat that check immediately before publication.
+- **Exact source delta:** `apps/web/package.json` and `package-lock.json` must
+  be byte-identical to #1059. Copy its security task record unchanged, update
+  this existing integration task, and preserve both complete PROGRESS histories
+  with a new factual prefix. These are the only five changed paths from #1058.
+- **Reproduction and resolution:** A normal merge of the selected dependency
+  source reproduced one PROGRESS conflict. Resolve it by retaining each parent's
+  complete prefix and the common history once. The application dependency files
+  and security task merge directly.
+- **Preserved interfaces and authority:** Every application, test, CI, model,
+  schema and capability-flag file outside the two dependency paths must match
+  #1058. Existing owner checks, approvals, budgets, cancellation, revocation,
+  history compatibility, Bangla support and local Writing fallback are preserved.
+- **Expected failures:** Any unexplained path or blob difference, lost history,
+  advanced parent, or equivalent published child blocks this integration's
+  publication until reconciled. Required checks retain their existing failure
+  and non-skip policies.
+- **Rollback:** Revert this bounded child through review to the recorded #1058
+  source. That earlier dependency lock retains the documented advisories; no
+  hosted state or runtime setting is changed by preparing this source.
+
+### Verification and remaining evidence
+
+The meaningful local checks are the exact two-parent identity, the changed-path
+allowlist, equality of the two dependency blobs and security task to #1059,
+equality of every remaining application/test/CI blob to #1058, complete ordered
+preservation of both progress histories, and `git diff --check`. These source
+checks do not require broad product tests against a pre-existing dependency
+installation. No broad local suite, new audit, or production-build pass is claimed
+for this integration.
+
+The local source checks passed before review: exactly the five allowed paths
+changed; all 1,728 other tracked source paths retain their #1058 mode and blob;
+the dependency files and security task exactly equal #1059; the complete tracked
+path set equals the two-parent union; both progress histories survive in order;
+and the original integration task remains an unchanged prefix. The resolved
+diff passes `git diff --check`. The immutable commit and tree are supplied with
+the independent review and draft PR so these checks can be repeated against the
+sealed source.
+
+The original #1059 lock audit and native dependency checks remain bound to its
+recorded artifacts: zero critical, eight high, four moderate and one low npm
+entries, with the remaining Next entry through PostCSS. Its exact manifest/lock
+are retained, but those ancestor observations are not a fresh combined-head
+execution. Both the original Next 15.5.18 and the patched 15.5.29 direct builds
+compiled and typechecked, then failed React error 31 during `/_error` prerender.
+The existing TypeScript-only web build script and that legacy build limitation
+are unchanged; a successful Next production build or startup is not established.
+See [the original security task](P05_NEXT_CRITICAL_DEPENDENCY_2026-12-06.md).
+
+After independent review, publish the child with a stable source head and record
+its own full mandatory GitHub CI. The classifier requires full CI for the
+dependency paths. Neither the initial 997-case local report, #1058's CI, nor
+#1059's CI substitutes for the new head's application, PostgreSQL, browser,
+controlled-image and review-gate results. Parent CI outcomes remain separate
+historical records. The PR and master handoff will record the new exact commit,
+tree, run, observed failures/skips and terminal disposition without changing the
+source solely to record results.
+
+| Level | Follow-up disposition |
+| --- | --- |
+| Implemented | Reviewed dependency source integrated for independent source review |
+| Repository verified | Pending new-head mandatory CI and independent review |
+| Staging verified | No matching operated candidate established |
+| Production qualified | No; remaining dependency and canonical release prerequisites persist |
+| Activated | No deployment, provider operation or activation |
+
+The existing `SOURCE_ONLY / NO-GO` disposition, governance and maintainer review
+requirements, matching runtime identity, authentic operator inputs, protected
+human evidence and separate Founder/release-operator approvals remain in force.
+
 ## Review follow-up: retain empty TXT source downloads
 
 Continue the existing integration from published #1058 head
@@ -181,3 +272,48 @@ Both complete progress histories are retained in order. The new exact published
 head still requires its own mandatory CI and independent maintainer review.
 Local source checks do not change `SOURCE_ONLY / NO-GO`, hosted qualification,
 release authority or activation status.
+
+## Security integration follow-up: preserve concurrent deadline qualification
+
+A fresh publication check found that #1060 had advanced from
+`418b123351d95c334f7d8b315016f16f0d860cfc` to
+`a3f231103770520c381f6e41d0be07fc542797dd`. The concurrent commit changes only
+the request-deadline regression module and its task/progress evidence. This
+integration starts from that current published head and normally merges
+canonical #1058 `80e43f66c785fde44b1266b05ea6e5c792e57e64`, verified tree
+`9e05615960c3ecc88e947f8305e0ea0c8734f771`. The earlier local preparation based
+on the superseded #1060 head is checkpointed and is not published over it.
+
+The normal merge conflicted only in this task and the progress log. Both complete
+parent records remain in order, with their common history once. The concurrent
+deadline test, its complete task file and its original progress addition are
+retained byte-for-byte. The production timeout helper, its constants and the two
+real HTTP cancellation/Bangla-response cases are unchanged. Independent review
+found no blocking issue: the controlled cases establish real stream consumption
+and assert the original request's 99/100 ms deadline both before and after
+headers. No production timeout behavior was changed to satisfy the tests.
+
+The dependency manifest, lockfile and security task remain exactly the reviewed
+#1059/original #1060 versions. All other production, backend, worker, host-policy
+and CI blobs match the updated #1058 source. The only additional test delta is
+the preserved concurrent deadline regression. The empty TXT download correction
+and its five client tests remain intact.
+
+On combined pre-documentation tree
+`4f2def489c0b6ca03ef6296ee3ff0619a0f66526`, the repository's actual command
+`npm run test --workspace @shuddho/web-editor` passed **365 tests**, with zero
+failures, cancellations or skips, in 6.558 seconds. A separate esbuild bundle of
+`src/lib/fetchWithTimeout.test.ts`, using the repository runner's Node/ESM target
+settings, passed all **four** timeout cases with zero failures or skips. Those
+four cases are included in the 365-case suite and are not an additional total.
+The actual runtime was Node **24.22.3**, npm **11.19.1**. Original logs are
+`/workspace/scratch/27f21944541d/review2-security-concurrent-frontend.log` and
+`/workspace/scratch/27f21944541d/review2-security-concurrent-deadline.log`.
+
+These checks used the existing installed frontend dependencies. No fresh
+dependency audit, Node 22 execution or Next production build is claimed. The
+unchanged product source retains its earlier editor build evidence. Final
+documentation completion preserves all tested executable/test/dependency blobs.
+The exact published merge still requires its own full mandatory CI and
+independent maintainer review. `SOURCE_ONLY / NO-GO`, release authority and
+activation status remain unchanged.
