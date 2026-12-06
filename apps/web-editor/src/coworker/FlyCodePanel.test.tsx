@@ -127,6 +127,27 @@ test("Fly retries lost-response generation with the original payload key", async
   }; });
 });
 
+test("Fly preserves an uncertain generation key across instruction changes", async () => {
+  await mounted(async (tree, data) => {
+    const enter = async (value: string) => {
+      await act(async () => tree.root.findByProps({ "aria-label": "Describe repository changes" }).props.onChange({ target: { value } }));
+      await click(tree, "Generate proposal");
+    };
+    await enter("বাংলা arithmetic repair A");
+    assert.ok(text(tree).includes("response lost after commit"));
+    await enter("Repair arithmetic B");
+    await enter("বাংলা arithmetic repair A");
+    assert.equal(data.calls.generations.length, 3);
+    assert.notEqual(data.calls.generations[0], data.calls.generations[1]);
+    assert.equal(data.calls.generations[0], data.calls.generations[2]);
+    assert.equal(new Set(data.calls.generations).size, 2);
+  }, data => { data.client.generateFlyPatch = async (_p, _r, _i, key) => {
+    data.calls.generations.push(key);
+    if (data.calls.generations.length === 1) throw new Error("response lost after commit");
+    return structuredClone(proposal);
+  }; });
+});
+
 test("Fly disabled capabilities and unsaved source block new mutations", async () => {
   await mounted(async (tree, data) => {
     assert.equal(button(tree.root, "Sync workspace").props.disabled, true);
