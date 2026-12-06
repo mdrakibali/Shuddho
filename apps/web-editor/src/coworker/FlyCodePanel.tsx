@@ -126,7 +126,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
   const scope = useRef(0);
   const readSequence = useRef(0);
   const operation = useRef(false);
-  const generationAttempt = useRef<{ fingerprint: string; key: string } | null>(null);
+  const generationAttempts = useRef(new Map<string, string>());
   const testAttempts = useRef(new Map<string, string>());
   const repairAttempts = useRef(new Map<string, string>());
   const busyCallback = useRef(onBusyChange);
@@ -164,7 +164,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
     setStatus(null); setWorkspace(null); setProposals([]); setSelected(null); setTests([]); setReviewed(false); setReplaceLocal(false);
     setError(""); setNotice(""); setInstruction(""); setBusy(""); operation.current = false;
     setTestProfile("python_unittest"); setCaseManifestPath("");
-    generationAttempt.current = null; testAttempts.current.clear(); repairAttempts.current.clear();
+    generationAttempts.current.clear(); testAttempts.current.clear(); repairAttempts.current.clear();
     void refresh(controller.signal).catch(failure => { if (!controller.signal.aborted) setError(message(failure)); });
     return () => { scope.current += 1; readSequence.current += 1; controller.abort(); busyCallback.current(false); };
   }, [refresh]);
@@ -210,11 +210,11 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
 
   function generate() {
     if (!workspace || !status?.generation_enabled || localChanges || editorManifestSha256 !== workspace.sha256 || instruction.trim().length < 5) return;
-    const fingerprint = [projectId, workspace.revision, workspace.sha256, instruction.trim()].join("|");
-    if (generationAttempt.current?.fingerprint !== fingerprint) generationAttempt.current = { fingerprint, key: "fly-patch-" + crypto.randomUUID() };
-    const attempt = generationAttempt.current;
+    const fingerprint = JSON.stringify([projectId, workspace.revision, workspace.sha256, instruction.trim()]);
+    if (!generationAttempts.current.has(fingerprint)) generationAttempts.current.set(fingerprint, "fly-patch-" + crypto.randomUUID());
+    const key = generationAttempts.current.get(fingerprint)!;
     return perform("generate", async current => {
-      const proposal = await client.generateFlyPatch(projectId, workspace.revision, instruction.trim(), attempt.key);
+      const proposal = await client.generateFlyPatch(projectId, workspace.revision, instruction.trim(), key);
       if (current()) { rememberProposal(proposal); setNotice("Proposal ready. Review every file before approving."); }
     });
   }
