@@ -131,8 +131,8 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
   const repairAttempts = useRef(new Map<string, string>());
   const busyCallback = useRef(onBusyChange);
   busyCallback.current = onBusyChange;
-  const latest = useRef({ client, projectId, localChanges, editorManifestSha256, workspace, testProfile, caseManifestPath, parentBusy, status, tests });
-  latest.current = { client, projectId, localChanges, editorManifestSha256, workspace, testProfile, caseManifestPath, parentBusy, status, tests };
+  const latest = useRef({ client, projectId, localChanges, editorManifestSha256, workspace, testProfile, caseManifestPath, parentBusy, status, tests, instruction });
+  latest.current = { client, projectId, localChanges, editorManifestSha256, workspace, testProfile, caseManifestPath, parentBusy, status, tests, instruction };
   const renderScope = scope.current;
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
@@ -210,12 +210,21 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
 
   function generate() {
     if (!workspace || !status?.generation_enabled || localChanges || editorManifestSha256 !== workspace.sha256 || instruction.trim().length < 5) return;
+    const sameSnapshot = () => {
+      const live = latest.current;
+      return live.client === client && live.projectId === projectId && !live.localChanges &&
+        !live.parentBusy && live.status?.generation_enabled && live.instruction.trim() === instruction.trim() &&
+        live.editorManifestSha256 === workspace.sha256 && live.workspace?.project_id === projectId &&
+        live.workspace.revision === workspace.revision && live.workspace.sha256 === workspace.sha256;
+    };
+    if (renderScope !== scope.current || operation.current || !sameSnapshot()) return;
     const fingerprint = JSON.stringify([projectId, workspace.revision, workspace.sha256, instruction.trim()]);
     if (!generationAttempts.current.has(fingerprint)) generationAttempts.current.set(fingerprint, "fly-patch-" + crypto.randomUUID());
     const key = generationAttempts.current.get(fingerprint)!;
     return perform("generate", async current => {
+      if (!current() || !sameSnapshot()) return;
       const proposal = await client.generateFlyPatch(projectId, workspace.revision, instruction.trim(), key);
-      if (current()) { rememberProposal(proposal); setNotice("Proposal ready. Review every file before approving."); }
+      if (current() && sameSnapshot()) { rememberProposal(proposal); setNotice("Proposal ready. Review every file before approving."); }
     });
   }
 
