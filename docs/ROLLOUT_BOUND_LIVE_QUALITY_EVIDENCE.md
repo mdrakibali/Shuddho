@@ -33,9 +33,17 @@ It requires:
 - exact rollout SHA-256;
 - clean PASS with no case or gate failures;
 - configured minimum pass rate and fact recall;
+- nonempty original results with unique case IDs, complete case/evaluated/pass/fail counts, boolean checks, fact counts and matching language summaries;
+- measured nonnegative integer tokens and latency for every result, including valid measured zeros, with totals, averages and percentiles derived from those original results;
+- original generation model and duplicated token/latency fields consistent with each result, and the model inventory matching the reviewed provider model;
+- complete configured token/cost limits and rate, an accurately rounded cost estimate, the derived effective token limit, and no model call after that limit was exhausted;
 - valid fixture SHA-256;
 - non-empty provider model;
 - timezone-aware generation timestamp.
+
+The cost remains the producer's estimate at the submitted blended rate. These checks do not establish a provider invoice or add a new pricing cap. The canonical final gate retains its 100% pass-rate and fact-recall thresholds.
+
+Keep the original producer output. A scalar PASS or a report with missing measurements cannot qualify new operational input. Caller-selected fixture files remain supported; the verifier does not impose the Day 9 holdout count or a fixed fixture hash. The explicit historical scale-read path without a rollout binding remains unchanged.
 
 ## Final controlled-cohort admission
 

@@ -23,7 +23,8 @@ from .container import Container
 from .project_schemas import ProjectCreate, ProjectEdit, ProjectRevision, ProjectLink
 from .github_repository_schemas import GitHubOAuthFinish, GitHubInstallComplete, GitHubRepositoryBind
 from .fly_code_schemas import FlyWorkspaceSync
-from .fly_code_schemas import FlyPatchApplyRequest, FlyPatchGenerateRequest, FlyPatchReviewRequest
+from .fly_code_schemas import FlyPatchApplyRequest, FlyPatchGenerateRequest, FlyPatchReviewRequest, FlyRepositoryTestRequest
+from .fly_repository_tests import SUPPORTED_FLY_TEST_PROFILES
 from .conversation_schemas import ConversationReplyCreate, ConversationCreate, ConversationRename, MessageCreate, ConversationDispatchCreate, ConversationCancelRequest, ConversationSteerRequest
 from .task_brief_schemas import MAX_TASK_MEMORY_PINS, TaskBriefProposeRequest, TaskBriefPreviewRequest
 from .errors import CoworkerError
@@ -1065,6 +1066,9 @@ def fly_code_status(identity: Identity, services: Services, response: Response):
         "max_workspace_files": services.settings.fly_max_workspace_files,
         "max_workspace_bytes": services.settings.fly_max_workspace_bytes,
         "max_patch_files": services.settings.fly_max_patch_files,
+        "supported_test_profiles": list(SUPPORTED_FLY_TEST_PROFILES),
+        "qualified_test_profiles": [],
+        "max_repair_attempts": services.settings.fly_max_repair_attempts,
     }
 
 
@@ -1175,6 +1179,55 @@ async def apply_fly_patch_proposal(
         str(project_id),
         str(proposal_id),
         payload.review_sha256,
+    )
+
+
+@router.get("/projects/{project_id}/fly/tests")
+async def list_fly_repository_tests(project_id: UUID, identity: Identity, services: Services, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {"items": await run_in_threadpool(services.fly_code.list_tests, identity.account_id, str(project_id))}
+
+
+@router.post("/projects/{project_id}/fly/tests")
+async def run_fly_repository_tests(
+    project_id: UUID,
+    payload: FlyRepositoryTestRequest,
+    identity: Identity,
+    services: Services,
+    request: Request,
+    response: Response,
+):
+    response.headers["Cache-Control"] = "no-store"
+    return await run_in_threadpool(
+        services.fly_code.run_tests, identity.account_id, str(project_id),
+        payload, request.headers.get("Idempotency-Key", ""),
+    )
+
+
+@router.get("/projects/{project_id}/fly/tests/{execution_id}")
+async def get_fly_repository_test(
+    project_id: UUID, execution_id: UUID, identity: Identity, services: Services, response: Response,
+):
+    response.headers["Cache-Control"] = "no-store"
+    return await run_in_threadpool(services.fly_code.get_test, identity.account_id, str(project_id), str(execution_id))
+
+
+@router.delete("/projects/{project_id}/fly/tests/{execution_id}")
+async def cancel_fly_repository_test(
+    project_id: UUID, execution_id: UUID, identity: Identity, services: Services, response: Response,
+):
+    response.headers["Cache-Control"] = "no-store"
+    return await run_in_threadpool(services.fly_code.cancel_test, identity.account_id, str(project_id), str(execution_id))
+
+
+@router.post("/projects/{project_id}/fly/tests/{execution_id}/repair")
+async def generate_fly_repository_repair(
+    project_id: UUID, execution_id: UUID, identity: Identity, services: Services,
+    request: Request, response: Response,
+):
+    response.headers["Cache-Control"] = "no-store"
+    return await services.fly_code.generate_repair(
+        identity.account_id, str(project_id), str(execution_id), request.headers.get("Idempotency-Key", ""),
     )
 
 
@@ -1659,6 +1712,8 @@ def claim_sandbox_executions(
             payload.worker_id,
             payload.limit,
             payload.supported_kinds,
+            payload.repository_executor_contract,
+            payload.repository_executor_contracts,
         )
     }
 
@@ -1671,7 +1726,7 @@ def sandbox_worker_control(
     services: Services,
 ):
     require_sandbox_worker(request, services)
-    return services.sandbox.worker_control(payload.worker_id, str(execution_id))
+    return services.sandbox.worker_control(payload.worker_id, str(execution_id), attempt=payload.attempt)
 
 
 @router.post("/internal/sandbox-worker/executions/{execution_id}/complete")
@@ -1702,6 +1757,7 @@ def fail_sandbox_execution(
         str(execution_id),
         payload.error_code,
         payload.sandbox_destroyed,
+        attempt=payload.attempt,
     )
 
 
@@ -2590,8 +2646,15 @@ def documents(identity: Identity, services: Services):
 
 
 @router.post("/documents", status_code=201)
-def create_document(payload: UploadRequest, identity: Identity, services: Services):
-    return services.repository.create_upload(identity.account_id, payload)
+def create_document(payload: UploadRequest, identity: Identity, services: Services,
+                    idempotency_key: Annotated[str | None, Header(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")] = None):
+    return services.repository.create_upload(identity.account_id, payload, idempotency_key)
+
+
+@router.get("/documents/{document_id}")
+def document_metadata(document_id: UUID, identity: Identity, services: Services):
+    item = services.repository.get_upload(identity.account_id, str(document_id))
+    return {key: value for key, value in item.items() if key != "object_key"}
 
 
 @router.delete("/documents/{document_id}", status_code=202)
@@ -2602,8 +2665,6 @@ def delete_document(document_id: UUID, identity: Identity, services: Services):
 @router.put("/documents/{document_id}/content")
 async def upload_content(document_id: UUID, request: Request, identity: Identity, services: Services):
     item = await run_in_threadpool(services.repository.get_upload, identity.account_id, str(document_id))
-    if item["state"] == "uploaded":
-        return {key: value for key, value in item.items() if key != "object_key"}
     body = bytearray()
     try:
         async with asyncio.timeout(30):
@@ -2615,6 +2676,11 @@ async def upload_content(document_id: UUID, request: Request, identity: Identity
         raise CoworkerError("upload_timeout", "The file upload timed out. Please try again.", 408) from None
     if len(body) != item["byte_size"] or hashlib.sha256(body).hexdigest() != item["sha256"]:
         raise CoworkerError("upload_mismatch", "The file upload was incomplete or changed. Select the file again.", 409)
+    if item["state"] == "uploaded":
+        # A response-lost retry must contain the same bytes. Recheck lifetime
+        # after reading them, and avoid rewriting an already verified object.
+        current = await run_in_threadpool(services.repository.get_upload, identity.account_id, str(document_id))
+        return {key: value for key, value in current.items() if key != "object_key"}
     if item["kind"] == "pdf" and not body.startswith(b"%PDF-") or item["kind"] in {"docx", "pptx", "xlsx"} and not body.startswith(b"PK\x03\x04"):
         raise CoworkerError("file_type_mismatch", "The file content does not match its extension.", 415)
     await run_in_threadpool(services.storage.put, item["object_key"], bytes(body), "application/octet-stream")
@@ -2705,6 +2771,11 @@ async def events(task_id: UUID, request: Request, identity: Identity, services: 
     return StreamingResponse(generate(), media_type="text/event-stream", headers={
         "Cache-Control": "no-store", "X-Accel-Buffering": "no",
     })
+
+
+@router.get("/artifacts/{artifact_id}")
+def artifact_metadata(artifact_id: UUID, identity: Identity, services: Services):
+    return services.repository.artifact_metadata(identity.account_id, str(artifact_id))
 
 
 @router.get("/artifacts/{artifact_id}/download")

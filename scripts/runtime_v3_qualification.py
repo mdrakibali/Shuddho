@@ -64,78 +64,61 @@ class RecordingTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         started = time.perf_counter()
-        response = await self._inner_transport.handle_async_request(request)
-        status_code = response.status_code
-
-        if status_code != 200:
-            error_chunks: list[bytes] = []
-            error_size = 0
-            try:
-                async for chunk in response.aiter_bytes():
-                    error_size += len(chunk)
-                    if error_size > MAX_CAPTURE_BYTES:
-                        raise RuntimeError(
-                            "Runtime v3 provider error response exceeded the 1 MiB capture limit."
-                        )
-                    error_chunks.append(chunk)
-            finally:
-                await response.aclose()
-            latency_ms = max(0, int((time.perf_counter() - started) * 1000))
-            self.records.append({
-                "kind": self._call_kind.get(),
-                "model": self.model,
-                "status_code": status_code,
-                "input_tokens": None,
-                "output_tokens": None,
-                "total_tokens": None,
-                "latency_ms": latency_ms,
-            })
-            headers = {
-                key: value
-                for key, value in response.headers.items()
-                if key.lower() not in {"content-length", "content-encoding", "transfer-encoding"}
-            }
-            return httpx.Response(
-                status_code,
-                headers=headers,
-                content=b"".join(error_chunks),
-                request=request,
-            )
-
-        chunks: list[bytes] = []
-        size = 0
-        try:
-            async for chunk in response.aiter_bytes():
-                size += len(chunk)
-                if size > MAX_CAPTURE_BYTES:
-                    raise RuntimeError(
-                        "Runtime v3 qualification response exceeded the 1 MiB capture limit."
-                    )
-                chunks.append(chunk)
-        finally:
-            await response.aclose()
-
-        latency_ms = max(0, int((time.perf_counter() - started) * 1000))
-        body = b"".join(chunks)
-        try:
-            envelope = json.loads(body)
-            usage = envelope.get("usage") if isinstance(envelope, dict) else {}
-            usage = usage if isinstance(usage, dict) else {}
-        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
-            usage = {}
-
-        self.records.append({
+        # Reserve the observation before transport/body awaits: a timeout,
+        # interrupted read or cancellation is still a provider attempt.
+        # No exception text or request/response content belongs in this record.
+        record: dict[str, Any] = {
             "kind": self._call_kind.get(),
             "model": self.model,
-            "status_code": status_code,
-            "input_tokens": _usage_int(usage, "prompt_tokens"),
-            "output_tokens": _usage_int(usage, "completion_tokens"),
-            "total_tokens": _usage_int(usage, "total_tokens"),
-            "cached_input_tokens": _usage_int(usage, "prompt_cache_hit_tokens"),
-            "latency_ms": latency_ms,
-        })
+            "status_code": None,
+            "response_complete": False,
+            "input_tokens": None,
+            "output_tokens": None,
+            "total_tokens": None,
+            "cached_input_tokens": None,
+            "latency_ms": None,
+        }
+        self.records.append(record)
+        try:
+            response = await self._inner_transport.handle_async_request(request)
+            status_code = response.status_code
+            record["status_code"] = status_code
+            chunks: list[bytes] = []
+            size = 0
+            try:
+                async for chunk in response.aiter_bytes():
+                    size += len(chunk)
+                    if size > MAX_CAPTURE_BYTES:
+                        raise RuntimeError(
+                            "Runtime v3 provider error response exceeded the 1 MiB capture limit."
+                            if status_code != 200 else
+                            "Runtime v3 qualification response exceeded the 1 MiB capture limit."
+                        )
+                    chunks.append(chunk)
+            finally:
+                await response.aclose()
+            body = b"".join(chunks)
+            record["response_complete"] = True
+            try:
+                envelope = json.loads(body)
+                usage = envelope.get("usage") if isinstance(envelope, dict) else {}
+                usage = usage if isinstance(usage, dict) else {}
+            except (ValueError, TypeError, RecursionError):
+                # Metadata parsing must not replace the captured provider
+                # response with a JSON decoding/depth/integer-limit failure.
+                usage = {}
+            record.update({
+                "input_tokens": _usage_int(usage, "prompt_tokens"),
+                "output_tokens": _usage_int(usage, "completion_tokens"),
+                "total_tokens": _usage_int(usage, "total_tokens"),
+                "cached_input_tokens": _usage_int(usage, "prompt_cache_hit_tokens"),
+            })
+        finally:
+            record["latency_ms"] = max(0, int((time.perf_counter() - started) * 1000))
 
-        if self._hold_first_successful_response and not self._held_response:
+        # Full provider usage is already observed; the deliberate delivery hold
+        # must not change it or inflate provider latency if its caller cancels.
+        if status_code == 200 and self._hold_first_successful_response and not self._held_response:
             self._held_response = True
             self.response_ready.set()
             await self.release_response.wait()
@@ -176,15 +159,23 @@ def summarize_model_calls(
     cost_rate_microusd_per_1k_tokens: int,
 ) -> dict[str, Any]:
     items = [dict(item) for item in calls]
-    successful = [item for item in items if item.get("status_code") == 200]
+    # Older records were emitted only after a complete response body. Keep
+    # that interpretation, but new incomplete HTTP 200s cannot count as success.
+    successful = [
+        item for item in items
+        if item.get("status_code") == 200 and item.get("response_complete", True) is True
+    ]
     token_values = [
         item.get("total_tokens")
-        for item in successful
-        if isinstance(item.get("total_tokens"), int)
+        for item in items
+        if item.get("response_complete", True) is True
+        and isinstance(item.get("total_tokens"), int)
         and not isinstance(item.get("total_tokens"), bool)
         and item["total_tokens"] >= 0
     ]
-    token_usage_complete = bool(successful) and len(token_values) == len(successful)
+    # A retry's known usage cannot fill an earlier attempt's unknown usage.
+    # Include reported usage even on HTTP errors; totals cover every attempt.
+    token_usage_complete = bool(items) and len(token_values) == len(items)
     total_tokens = sum(token_values) if token_usage_complete else None
     rate = max(0, int(cost_rate_microusd_per_1k_tokens))
     estimated_cost = (
@@ -202,6 +193,7 @@ def summarize_model_calls(
             "kind": item.get("kind", "unknown"),
             "model": item.get("model"),
             "status_code": item.get("status_code"),
+            "response_complete": item.get("response_complete", True) is True,
             "input_tokens": item.get("input_tokens"),
             "output_tokens": item.get("output_tokens"),
             "total_tokens": item.get("total_tokens"),
@@ -216,7 +208,7 @@ def summarize_model_calls(
         "failed_model_call_count": len(items) - len(successful),
         "token_usage_complete": token_usage_complete,
         "total_tokens": total_tokens,
-        "latency_scope": "DeepSeek provider round-trip through full response body",
+        "latency_scope": "DeepSeek provider attempt through full response body or interruption",
         "p50_latency_ms": percentile(latencies, 0.50),
         "p95_latency_ms": percentile(latencies, 0.95),
         "max_latency_ms": max(latencies) if latencies else None,

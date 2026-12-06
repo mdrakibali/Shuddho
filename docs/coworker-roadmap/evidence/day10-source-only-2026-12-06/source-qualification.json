@@ -1,0 +1,616 @@
+{
+  "assessed_source_revision": "ac9d7b0dcb0c16363e2ff5947bf68a04f1df5808",
+  "assessed_tree": "c556d4a6fa34a5f44260f1cd6921750d81286975",
+  "assessment_kind": "source_and_local_integration_evidence_inventory",
+  "canonical_preflight": {
+    "candidate_revision": "ac9d7b0dcb0c16363e2ff5947bf68a04f1df5808",
+    "checks": [
+      {
+        "command": [
+          "/workspace/scratch/a277a9794633/Shuddho/.venv/bin/python",
+          "-m",
+          "scripts.release_contract_check"
+        ],
+        "exit_code": 0,
+        "stderr_tail": "",
+        "stdout_tail": "{\n  \"status\": \"passed\",\n  \"failures\": []\n}\n"
+      },
+      {
+        "command": [
+          "/workspace/scratch/a277a9794633/Shuddho/.venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "tests/test_ruke_pilot_eval.py",
+          "tests/test_pilot_workflow_eval.py",
+          "tests/test_release_contract.py"
+        ],
+        "exit_code": 0,
+        "stderr_tail": "",
+        "stdout_tail": "........................................................................ [ 20%]\n........................................................................ [ 40%]\n........................................................................ [ 61%]\n........................................................................ [ 81%]\n.................................................................        [100%]\n353 passed in 3.38s\n"
+      }
+    ],
+    "passed": true
+  },
+  "checks": [
+    {
+      "errors": 0,
+      "evidence_kind": "offline_evidence_contracts",
+      "failures": 0,
+      "mandatory_module_gates_passed": 3,
+      "module_counts": {
+        "tests.test_cw0204_qualification_gate": 48,
+        "tests.test_staging_release_evidence": 15,
+        "tests.test_transaction_chaos_matrix": 47
+      },
+      "passed": 110,
+      "report_name": "master-pr1030-fddc-focused.xml",
+      "report_sha256": "49dfbcd9c4edf44802eaf2970c19c1633d3e4b23679a645290660c4050bad99e",
+      "skipped": 0,
+      "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7"
+    },
+    {
+      "errors": 0,
+      "evidence_kind": "integration_simulated_provider",
+      "failures": 0,
+      "mandatory_module_gates_passed": 9,
+      "module_counts": {
+        "tests.test_coworker": 2,
+        "tests.test_coworker_temporal": 6,
+        "tests.test_transaction_chaos_matrix": 47,
+        "tests.test_transaction_chaos_postgres": 5,
+        "tests.test_transaction_chaos_qualification": 5,
+        "tests.test_transaction_chaos_temporal": 19,
+        "tests.test_transaction_execution_boundary_contract": 2,
+        "tests.test_transaction_mutation_guard": 5,
+        "tests.test_transaction_reconciliation_boundary": 3
+      },
+      "passed": 94,
+      "report_name": "master-p04-real-faults-qualified.xml",
+      "report_sha256": "6a8d23225cdabf2ccc1e08b13a2d3031006c8ee906dd4bdcb3b7fe064a1a1145",
+      "skipped": 0,
+      "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7"
+    },
+    {
+      "errors": 0,
+      "evidence_kind": "offline_source_contracts_simulated_external_providers",
+      "failures": 0,
+      "mandatory_module_gates_passed": 19,
+      "module_counts": {
+        "tests.test_negotiation_cases": 18,
+        "tests.test_negotiation_proposal_promotion_activation": 4,
+        "tests.test_negotiation_proposal_promotion_release_ledger": 2,
+        "tests.test_restaurant_reservations": 20,
+        "tests.test_shopping_carts": 20,
+        "tests.test_shopping_checkout_adapter": 22,
+        "tests.test_shopping_checkout_adapter_conformance": 9,
+        "tests.test_shopping_checkout_contract": 10,
+        "tests.test_shopping_checkout_provider_qualification": 17,
+        "tests.test_shopping_checkout_registration_proposal": 12,
+        "tests.test_shopping_checkout_runtime_registration_review": 6,
+        "tests.test_travel_booking_adapter": 29,
+        "tests.test_travel_booking_adapter_conformance": 9,
+        "tests.test_travel_booking_bindings": 7,
+        "tests.test_travel_booking_contract": 13,
+        "tests.test_travel_booking_provider_qualification": 26,
+        "tests.test_travel_booking_registration_proposal": 22,
+        "tests.test_travel_booking_runtime_registration_review": 6,
+        "tests.test_travel_quotes": 11
+      },
+      "passed": 263,
+      "report_name": "master-p04-four-domain-contracts.xml",
+      "report_sha256": "5183d31e167e3480673ab4280f3feaef24cf7cad3c26afb1d78594b79349452a",
+      "skipped": 0,
+      "source_revision": "ae31abda84f08293773bb78d9dea4cfad8122def"
+    },
+    {
+      "errors": 0,
+      "evidence_kind": "offline_day8_day10_validator_contracts",
+      "failures": 0,
+      "mandatory_module_gates_passed": 2,
+      "module_counts": {
+        "tests.test_core_agent_observability": 152,
+        "tests.test_day10_release_decision": 366
+      },
+      "passed": 518,
+      "report_name": "master-day8-day10-source.xml",
+      "report_sha256": "69c9e1fa4ecdffcafe314f10b0a0f7e8499706bd2db252e2b1e9d7090d30460f",
+      "skipped": 0,
+      "source_revision": "ae31abda84f08293773bb78d9dea4cfad8122def"
+    },
+    {
+      "errors": 0,
+      "evidence_kind": "offline_economics_report_contracts",
+      "failures": 0,
+      "mandatory_module_gates_passed": 1,
+      "module_counts": {
+        "tests.test_task_economics_evidence": 45
+      },
+      "passed": 45,
+      "report_name": "master-p05-pr1034-economics.xml",
+      "report_sha256": "bc5a43ae39d61327181993369d70ba285d6b7ceaf2ce0193ef47475072a44484",
+      "skipped": 0,
+      "source_revision": "0262e8aa8ec34cf5ae4b064c7999aeb41c573201"
+    },
+    {
+      "errors": 0,
+      "evidence_kind": "offline_recording_transport_contracts",
+      "failures": 0,
+      "mandatory_module_gates_passed": 1,
+      "module_counts": {
+        "tests.test_runtime_v3_qualification_helpers": 24
+      },
+      "passed": 24,
+      "report_name": "master-p05-pr1036-helpers.xml",
+      "report_sha256": "28f527f13b4707f4b1c02e02c2076f44050758b36c3d5a32017e18ed3ddd0fec",
+      "skipped": 0,
+      "source_revision": "7b75456411528622b6dd146f4d2abf0d0b9644b1"
+    },
+    {
+      "errors": 0,
+      "evidence_kind": "independent_agent_offline_validator_review",
+      "failures": 0,
+      "mandatory_module_gates_passed": 3,
+      "module_counts": {
+        "tests.test_agent_eval": 10,
+        "tests.test_coworker_quality_eval": 19,
+        "tests.test_live_evaluation_evidence": 158
+      },
+      "passed": 187,
+      "report_name": "master-p05-live-evidence-review.xml",
+      "report_sha256": "3825d738dfa4df3b0d111d9fe17726d255d71b1fe7c7e68181cade1f8334709b",
+      "skipped": 0,
+      "source_revision": "79295488a1a2479b54ec424f88c3daf722a52d04"
+    },
+    {
+      "errors": 0,
+      "evidence_kind": "independent_agent_local_postgres_budget_review",
+      "failures": 0,
+      "mandatory_module_gates_passed": 2,
+      "module_counts": {
+        "tests.test_goal_planner_budget_postgres": 22,
+        "tests.test_personal_goals": 11
+      },
+      "passed": 33,
+      "report_name": "master-goal-budget-review.xml",
+      "report_sha256": "ee96079cb37c89574f6fc900b91fc129c54111ad8f038c8874d5efd2e3b501a3",
+      "skipped": 0,
+      "source_revision": "e3337cc52c253ba22b9f5e32ffa81a76ce59218c"
+    },
+    {
+      "errors": 0,
+      "evidence_kind": "local_merged_source_offline_notification_contracts",
+      "failures": 0,
+      "mandatory_module_gates_passed": 3,
+      "module_counts": {
+        "tests.test_staging_day7_two_day_gate": 252,
+        "tests.test_staging_pa10_scheduled_profile": 138,
+        "tests.test_staging_proactive_read_event": 7
+      },
+      "passed": 397,
+      "report_name": "master-pr1035-collectors.xml",
+      "report_sha256": "4f33b6446c5ab858c62e926a84f57ddb31d806df069fdde8f785721021329150",
+      "skipped": 0,
+      "tested_worktree": {
+        "commit_with_identical_source_and_test_blobs": "00267b0a2c4068b134f4fcb1f51a07f6b30c955e",
+        "head_during_test": "7635b80ec17d908122cac68b07fd96b005758cdb",
+        "merge_parent": "ae31abda84f08293773bb78d9dea4cfad8122def",
+        "note": "Tests ran on the merged worktree before its documentation-only completion entry and merge commit; no exact-commit rerun is claimed."
+      }
+    },
+    {
+      "errors": 0,
+      "evidence_kind": "local_merged_source_context_contracts",
+      "failures": 0,
+      "mandatory_module_gates_passed": 1,
+      "module_counts": {
+        "tests.test_automations": 3
+      },
+      "passed": 3,
+      "report_name": "master-pr1037-context.xml",
+      "report_sha256": "3186b6bc05b4f35a2ea68fe1b76dc3de182880c72abb9c0a45f46f5a34cb4a5a",
+      "skipped": 0,
+      "tested_worktree": {
+        "commit_with_identical_source_and_test_blobs": "5a4e1e0be60aa0f94747ff5f80c682d645925c69",
+        "head_during_test": "53314a771929097b5928b0ba65180061144dcd20",
+        "merge_parent": "ae31abda84f08293773bb78d9dea4cfad8122def",
+        "note": "Tests ran on the merged worktree before its documentation-only completion entry and merge commit; no exact-commit rerun is claimed."
+      }
+    },
+    {
+      "build": {
+        "note": "TypeScript/Vite/rollout-manifest build ran on the same merged source before the documentation-only completion entry; it is not a release build receipt.",
+        "passed": true,
+        "report_name": "master-pr1032-build.log",
+        "report_sha256": "2aea6b671cf2eb9710cbfb9c929fa43f11f70feb88e0dc21782cb50bf743dfb7"
+      },
+      "errors": 0,
+      "evidence_kind": "actual_react_frontend_tests",
+      "failures": 0,
+      "passed": 269,
+      "report_name": "master-pr1032-final-frontend.log",
+      "report_sha256": "482d4e58748cb869fe8c29b4a98eaa0e6fd987306abeb4a38de7e62bee57152f",
+      "skipped": 0,
+      "source_revision": "e3ad3d4e586f387e23d3a3b212a14ac57ed053bb"
+    }
+  ],
+  "counts_must_not_be_added_across_groups": true,
+  "four_domain_counts": {
+    "negotiation": 24,
+    "no_payment_reservations": 20,
+    "shopping": 96,
+    "travel": 123
+  },
+  "human_reviewer_judgments_generated": false,
+  "local_fault_observations": [
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "cd817b6f-38da-4558-b21c-230692a96c32",
+          "approved_identity": "f63fe327e84c35a517541150f3988251d34f2bf6e1f13eb6f1a7920b3a42a3e6",
+          "case_id": "worker_crash:before_claim",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 1,
+          "provider_mutation_count": 1,
+          "receipt_sha256": "81c9fe3362fe4687c7db962f66da44f85f9a1d4f46ac4e100eba502adedd077c",
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "succeeded"
+        }
+      },
+      "test": "test_transaction_hard_worker_loss_and_new_pool_recovery[before_claim]"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "f827df64-9d09-4655-bad6-344fe1cd136b",
+          "approved_identity": "ee0fb60cfadc9cc29bde8f2357fd2bca2edf0b3616883d071fccfb0568915ae4",
+          "case_id": "worker_crash:after_claim",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 0,
+          "provider_mutation_count": 0,
+          "receipt_sha256": null,
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "outcome_unknown"
+        }
+      },
+      "test": "test_transaction_hard_worker_loss_and_new_pool_recovery[after_claim]"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "b6d1dda8-5b43-44ef-8f73-f4829472ae3f",
+          "approved_identity": "8356ca4442391517770f171758fd52c80da66a4d4e0ff6f851b77c7eb0c3a824",
+          "case_id": "worker_crash:after_provider_apply",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 1,
+          "provider_mutation_count": 1,
+          "receipt_sha256": null,
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "outcome_unknown"
+        }
+      },
+      "test": "test_transaction_hard_worker_loss_and_new_pool_recovery[after_provider_apply]"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "c345e38e-95b0-4462-9686-3394c659b1e3",
+          "approved_identity": "5e1479a37dbe713f372d4bfb36fcc735c811ae5a6b28b05288da18db04fc9430",
+          "case_id": "worker_crash:after_receipt_commit",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 1,
+          "provider_mutation_count": 1,
+          "receipt_sha256": "5c2cfd35c54ae639341164c1fb98986a64243d8ae2f1524848a4d931b0285506",
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "succeeded"
+        }
+      },
+      "test": "test_transaction_hard_worker_loss_and_new_pool_recovery[after_receipt_commit]"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "ad15a289-10ab-4f17-8c6a-a8e135cae288",
+          "approved_identity": "9fefb96083dccf284a9ba9d65ce00fbb0a63ec14435360c134ba6b610e8d00d8",
+          "case_id": "provider_401",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 1,
+          "provider_mutation_count": 0,
+          "receipt_sha256": null,
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "failed"
+        }
+      },
+      "test": "test_http_provider_failure_and_repeated_recovery_never_resend[provider0-failed-expected_count0]"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "818fecfd-c462-4ba5-895f-2172f3fab6af",
+          "approved_identity": "cfdc2b3494342d3a10f10adc1d1835e2d0f3fa5a70ee100793a3fa8f702e40b0",
+          "case_id": "provider_403",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 1,
+          "provider_mutation_count": 0,
+          "receipt_sha256": null,
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "failed"
+        }
+      },
+      "test": "test_http_provider_failure_and_repeated_recovery_never_resend[provider1-failed-expected_count1]"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "33eebb96-2afc-41bf-8c3b-84923cf0dd57",
+          "approved_identity": "83fe58d0923cb0d0a87c685603af37e7276b7a87924be3ddcfef3f47b6afcefd",
+          "case_id": "provider_429",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 1,
+          "provider_mutation_count": 0,
+          "receipt_sha256": null,
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "failed"
+        }
+      },
+      "test": "test_http_provider_failure_and_repeated_recovery_never_resend[provider2-failed-expected_count2]"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "da95bae1-1968-40cb-8856-6e253c70c182",
+          "approved_identity": "7ededdbf61df184689f8eb90b3ba757d8989110e43290af891dd2212b402a5fb",
+          "case_id": "provider_500",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 1,
+          "provider_mutation_count": 1,
+          "receipt_sha256": null,
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "outcome_unknown"
+        }
+      },
+      "test": "test_http_provider_failure_and_repeated_recovery_never_resend[provider3-outcome_unknown-expected_count3]"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "e2af595b-c79d-44f6-ba30-6317024f0025",
+          "approved_identity": "899bf8d9b01d7e7d18c9127b5732e4eacac54d98051767b9fd7c91554ab776bb",
+          "case_id": "malformed_response",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 1,
+          "provider_mutation_count": 1,
+          "receipt_sha256": null,
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "outcome_unknown"
+        }
+      },
+      "test": "test_http_provider_failure_and_repeated_recovery_never_resend[provider4-outcome_unknown-expected_count4]"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "40756705-b1f1-4d47-b9d3-e5caecb2c979",
+          "approved_identity": "8be1c7f3dbd68a97067d842472008511c81c3055b812d960eaf0c5ce62d65ac1",
+          "case_id": "lost_provider_response",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 1,
+          "provider_mutation_count": 1,
+          "receipt_sha256": null,
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "outcome_unknown"
+        }
+      },
+      "test": "test_http_provider_failure_and_repeated_recovery_never_resend[provider5-outcome_unknown-expected_count5]"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "0203d37c-595a-4abe-950f-61613818f3ec",
+          "approved_identity": "901c049abb285db0e70fd2772c28696f5814c84982d024948a9de2da0abc1562",
+          "case_id": "temporal_worker_crash:before_claim",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 1,
+          "provider_mutation_count": 1,
+          "receipt_sha256": "0a385bf688dc1a627bdae4e31f29acf4eb36397caf5163bbf0449c78a4119e69",
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "succeeded"
+        }
+      },
+      "test": "test_transaction_temporal_activity_recovery_after_worker_sigkill[before_claim]"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "de75d4a0-c15d-46f9-ba34-2a487c6c53a7",
+          "approved_identity": "786eb2ea89dd290bcadd008831c013cb338debe449c075ba786b286b081090e5",
+          "case_id": "temporal_worker_crash:after_claim",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 0,
+          "provider_mutation_count": 0,
+          "receipt_sha256": null,
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "outcome_unknown"
+        }
+      },
+      "test": "test_transaction_temporal_activity_recovery_after_worker_sigkill[after_claim]"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "efe786c4-bade-4e06-8ae1-21f4d922e339",
+          "approved_identity": "c305c4101729d3f033e875afa89b575066d71fc2be93ad8e662c6b7e32699996",
+          "case_id": "temporal_worker_crash:after_provider_apply",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 1,
+          "provider_mutation_count": 1,
+          "receipt_sha256": null,
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "outcome_unknown"
+        }
+      },
+      "test": "test_transaction_temporal_activity_recovery_after_worker_sigkill[after_provider_apply]"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "ed694f10-a767-480f-be38-758e7fdbd0c7",
+          "approved_identity": "3b46e1c9314d56539da4781b75124eca56a3ad802549b90bfd0b44058868a3a3",
+          "case_id": "temporal_worker_crash:after_receipt_commit",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 1,
+          "provider_mutation_count": 1,
+          "receipt_sha256": "6833e66f97f43f2177015ebd543b88a7cf0a7be80ba9f7309a107a07c77319bc",
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "succeeded"
+        }
+      },
+      "test": "test_transaction_temporal_activity_recovery_after_worker_sigkill[after_receipt_commit]"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "41a77bad-d94a-491b-b174-7aa079ff076f",
+          "approved_identity": "bf5c6c76830daf0dc1c9049ac3d1f315ca4ef0973ed039274366a2c78e088628",
+          "case_id": "temporal_outage",
+          "database": "postgresql",
+          "evidence_level": "integration_simulated_provider",
+          "provider_dispatch_count": 1,
+          "provider_mutation_count": 1,
+          "receipt_sha256": "55abeb900c3d5e7ae6cdf46015b66cba2d191aee56124da653316171e619d900",
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "succeeded"
+        }
+      },
+      "test": "test_temporal_server_outage_preserves_approved_outbox_until_recovery"
+    },
+    {
+      "observed": {
+        "transaction_case": {
+          "action_id": "e412aab6-5c50-4aab-86a2-717838528adf",
+          "approved_identity": "f5b08db7b00c877d1d6fedbc481394251befd011c3fc3f663b80b80c808f8e30",
+          "case_id": "database_disconnect_after_provider_acceptance",
+          "database": "postgresql",
+          "evidence_level": "postgres_temporal_loopback_provider",
+          "execution_activity_attempts": 2,
+          "postgres_backend_terminated": true,
+          "provider_dispatch_count": 1,
+          "provider_mutation_count": 1,
+          "receipt_sha256": null,
+          "retry_after_disconnect_observed": true,
+          "schema_version": 1,
+          "source_revision": "fddc3c820a5af6a05c5658d9904158f70c77a1e7",
+          "state": "outcome_unknown"
+        }
+      },
+      "test": "test_postgres_backend_disconnect_after_provider_acceptance_never_resends"
+    }
+  ],
+  "not_release_qualification": true,
+  "pilot_activated": false,
+  "preserved_unsuccessful_fault_runs": [
+    {
+      "errors": 0,
+      "failures": 1,
+      "passed": 93,
+      "reason": "The disposable cluster inherited Asia/Dhaka; same-instant replay timestamps differed in ISO offset formatting.",
+      "report": "master-p04-real-faults.xml"
+    },
+    {
+      "errors": 0,
+      "failures": 16,
+      "passed": 78,
+      "reason": "Reused disposable fixture identities conflicted with changed timestamp-bound request payloads (HTTP409).",
+      "report": "master-p04-real-faults-utc.xml"
+    },
+    {
+      "errors": 1,
+      "failures": 0,
+      "passed": 93,
+      "reason": "SQLite fixture setup hit shared disk exhaustion.",
+      "report": "master-p04-real-faults-final.xml"
+    },
+    {
+      "errors": 0,
+      "failures": 1,
+      "passed": 93,
+      "reason": "A fixture-directory symlink prevented the lexical-path race injection from firing.",
+      "report": "master-p04-real-faults-clean.xml"
+    }
+  ],
+  "protected_holdout_read": false,
+  "provider_actions_performed": false,
+  "registered_transaction_operations": [
+    "google:negotiation_commitment_email",
+    "microsoft:negotiation_commitment_email",
+    "opentable:restaurant_reservation_create"
+  ],
+  "reused_external_pr_heads": {
+    "1032": {
+      "local_equivalent_source_commit": "e3ad3d4e586f387e23d3a3b212a14ac57ed053bb",
+      "only_tree_differences": [
+        "docs/coworker-roadmap/PROGRESS.md",
+        "docs/coworker-roadmap/WP04_AUTOMATION_OUTPUT_LANGUAGE_2026-12-06.md"
+      ],
+      "published_head": "5fa55be176c6b195b7cc570b0335cdc4a0ae7b3c",
+      "published_tree": "1dcdee5d1cdc260516642923216fe9bb28e65713"
+    },
+    "1035": {
+      "local_equivalent_source_commit": "00267b0a2c4068b134f4fcb1f51a07f6b30c955e",
+      "only_tree_differences": [
+        "docs/coworker-roadmap/PROGRESS.md",
+        "docs/coworker-roadmap/PA10_PROFILE_NOTIFICATION_EVIDENCE_2026-12-06.md"
+      ],
+      "published_head": "cb18217b4bcfd14001e4c791c60018ce387d97ba",
+      "published_tree": "a2a6dd7289b850428d08ad7389a8fc8ebfce816c"
+    },
+    "1037": {
+      "local_equivalent_source_commit": "5a4e1e0be60aa0f94747ff5f80c682d645925c69",
+      "only_tree_differences": [
+        "docs/coworker-roadmap/PROGRESS.md",
+        "docs/coworker-roadmap/P04_BRIEFING_CONTEXT_SCOPE_2026-12-06.md"
+      ],
+      "published_head": "2422e7016968fe5ad7cdec17d7ed2479a7dfa755",
+      "published_tree": "d6c586337594b4392593cf27fab0480532caefc7"
+    }
+  },
+  "source_equivalence": {
+    "ae31_to_ac9_changed_paths": [
+      "docs/coworker-roadmap/P04_CW0204_EVIDENCE_SNAPSHOT_2026-12-06.md",
+      "docs/coworker-roadmap/PROGRESS.md",
+      "scripts/cw0204_qualification_gate.py",
+      "tests/test_cw0204_qualification_gate.py"
+    ],
+    "current_main_tree_equals_fddc_tested_tree": true,
+    "unaffected_four_domain_and_day8_day10_blobs_equal": true
+  }
+}

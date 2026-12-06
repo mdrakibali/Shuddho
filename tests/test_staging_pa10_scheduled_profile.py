@@ -921,3 +921,150 @@ def test_load_owned_rejects_untyped_active_schedule_revision_before_goal_read(fi
 
     with pytest.raises(probe.ScheduledProfileProbeFailure, match="revision"):
         probe.load_owned(Client(), "synthetic-token", "automation-1", "daily_coworker")
+
+
+@pytest.mark.parametrize(("scenario", "profile", "completion_id", "other_run_id", "other_profile_id"), [
+    ("deadline_coworker", "deadline", "dbc3053b-deab-5405-a7c7-97d19cb3b674",
+     "92d85460-083a-5904-bba9-c3df7c3a0a33", "cf09f435-9c1d-5c63-b024-0ef3ba1f40a2"),
+    ("goal_driven_proactivity", "proactive", "cf09f435-9c1d-5c63-b024-0ef3ba1f40a2",
+     "d2f4f4f7-93d1-5765-9d63-e01c9681c544", "dbc3053b-deab-5405-a7c7-97d19cb3b674"),
+])
+@pytest.mark.parametrize("case", [
+    "matching", "unrelated_automation", "prepared_baseline",
+    "missing_completion", "missing_started", "duplicate_completion", "duplicate_started",
+    "different_run", "different_profile", "different_automation", "different_start_occurrence",
+    "completion_has_occurrence", "completion_missing_occurrence", "extra_same_automation",
+    "empty_started_id", "reused_notice_id", "prepared_profile_changed", "briefing_profile_substitution",
+])
+def test_verify_deadline_and_proactive_producer_notification_bindings(
+    monkeypatch, tmp_path, scenario, profile, completion_id, other_run_id, other_profile_id, case,
+):
+    """Exercise the full collector with the producer's two distinct notice bindings."""
+    from argparse import Namespace
+    import json
+
+    import httpx
+
+    release = {"release_id": "synthetic-release"}
+    state = {
+        "schema_version": 1, "scenario": scenario, "release": release,
+        "owner_id": "owner-1", "automation_id": "automation-1", "automation_revision": 1,
+        "timezone": "Asia/Dhaka", "schedule": {"kind": "daily", "hour": 8, "minute": 0},
+        "run_profile": profile, "output_language": "bn", "quiet_hours": None,
+        "overlap_policy": "skip", "catchup_window_seconds": 3600,
+        "expires_at": "2030-01-01T00:00:00+00:00", "schedule_applied_revision": 1,
+        "schedule_applied_enabled": True, "synthetic_account_label": "synthetic-owner",
+        "prepared_at": "2026-11-12T01:30:00+00:00", "baseline_occurrence_ids": [],
+        "baseline_notification_ids": ["old-notice"] if case == "prepared_baseline" else [],
+    }
+    automation = {
+        "id": "automation-1", "state": "active", "revision": 1,
+        **{key: state[key] for key in (
+            "timezone", "schedule", "run_profile", "output_language", "quiet_hours",
+            "overlap_policy", "catchup_window_seconds", "expires_at",
+            "schedule_applied_revision", "schedule_applied_enabled",
+        )},
+    }
+    # These fields mirror NotificationRepository.notifications. The completion
+    # deliberately has no occurrence binding: the start owns that unique slot.
+    started = {
+        "id": "started-1", "automation_id": "automation-1", "occurrence_id": "occ-1",
+        "kind": "automation_started", "title": "Scheduled work started",
+        "message": "Your personal agent started the scheduled bounded run.",
+        "state": "delivered", "visible_at": "2026-11-12T02:00:00+00:00",
+        "read_at": None, "created_at": "2026-11-12T02:00:00+00:00",
+    }
+    completed = {
+        **started, "id": completion_id, "occurrence_id": None, "kind": "automation_completed",
+        "title": "Deadline recovery plan ready" if profile == "deadline" else "Goal-driven coworker update ready",
+        "message": "Your private result is ready to review in Shuddho.",
+        "visible_at": "2026-11-12T02:01:00+00:00", "created_at": "2026-11-12T02:01:00+00:00",
+    }
+    notices = [started, completed]
+    if case in {"unrelated_automation", "prepared_baseline", "extra_same_automation"}:
+        notices.append({
+            **completed, "id": "old-notice" if case == "prepared_baseline" else "extra-notice",
+            "automation_id": "automation-other" if case == "unrelated_automation" else "automation-1",
+            "occurrence_id": "other-occurrence",
+        })
+    elif case == "missing_completion":
+        notices.remove(completed)
+    elif case == "missing_started":
+        notices.remove(started)
+    elif case == "duplicate_completion":
+        notices.append(dict(completed))
+    elif case == "duplicate_started":
+        notices.append(dict(started))
+    elif case == "different_run":
+        completed["id"] = other_run_id
+    elif case == "different_profile":
+        completed["id"] = other_profile_id
+    elif case == "different_automation":
+        completed["automation_id"] = "automation-other"
+    elif case == "different_start_occurrence":
+        started["occurrence_id"] = "other-occurrence"
+    elif case == "completion_has_occurrence":
+        completed["occurrence_id"] = "occ-1"
+    elif case == "completion_missing_occurrence":
+        del completed["occurrence_id"]
+    elif case == "empty_started_id":
+        started["id"] = ""
+    elif case == "reused_notice_id":
+        started["id"] = completion_id
+    elif case == "prepared_profile_changed":
+        state["run_profile"] = "proactive" if profile == "deadline" else "deadline"
+    elif case == "briefing_profile_substitution":
+        state["run_profile"] = "briefing"
+        notices.remove(started)
+        completed["occurrence_id"] = "occ-1"
+        completed["id"] = "unbound-completion"
+
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    responses = {
+        "/api/v1/me": {"account_id": "owner-1"},
+        "/api/v1/automations": {"enabled": True, "automations": [automation]},
+        "/api/v1/automations/automation-1/history": {"history": [{
+            "occurrence_id": "occ-1", "automation_revision": 1, "trigger_type": "schedule",
+            "occurrence_state": "accepted", "run_state": "completed", "run_id": "run-1",
+            "due_at": "2026-11-12T02:00:00+00:00", "run_updated_at": "2026-11-12T02:01:00+00:00",
+        }]},
+        "/api/v1/notifications": {"notifications": notices},
+    }
+
+    def transport(request):
+        assert request.method == "GET"
+        assert request.headers["authorization"] == "Bearer synthetic-token"
+        return httpx.Response(200, json=responses[request.url.path])
+
+    client = httpx.Client
+    monkeypatch.setattr(probe.httpx, "Client", lambda **kwargs: client(
+        transport=httpx.MockTransport(transport), **kwargs,
+    ))
+    monkeypatch.setattr(probe, "release_identity", lambda *_args, **_kwargs: release)
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_SCHEDULED_PROFILES", "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT", "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_API_BASE_URL", "https://stage.example.test")
+    monkeypatch.setenv("SHUDDHO_STAGING_TOKEN_A", "synthetic-token")
+    clock = iter((0, 0, 2))
+    monkeypatch.setattr(probe.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(probe.time, "sleep", lambda *_args: None)
+    args = Namespace(
+        state=state_path, rollout=tmp_path / "rollout.json", provider_policy_plan=tmp_path / "provider.json",
+        output=tmp_path / "verified.json", prior_evidence=None, source_edit_receipt=None,
+        operator_case_reference="CASE-PROFILE-NOTICES", timeout=1, poll_interval=1,
+    )
+    if case in {"matching", "unrelated_automation", "prepared_baseline"}:
+        report = probe.verify(args)
+        assert report["status"] == "passed"
+        assert report["schema_version"] == 1
+        assert report["new_notification_count"] == 2
+        assert report["started_notification_id"] == "started-1"
+        assert report["completion_notification_id"] == completion_id
+        assert report["run_id"] == "run-1" and report["occurrence_id"] == "occ-1"
+        assert report["output_language"] == "bn"
+        assert json.loads(args.output.read_text(encoding="utf-8")) == report
+    else:
+        with pytest.raises(probe.ScheduledProfileProbeFailure):
+            probe.verify(args)
+        assert not args.output.exists()

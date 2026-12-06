@@ -392,13 +392,12 @@ class ContextService:
         # 3) Relevant prior completed task context from the same owner/workspace.
         # It is read-only context and can never grant tool/provider authority.
         with self.sessions() as db:
-            # A conversation run is admitted against the message's explicit
-            # selected_sources. Previously this query silently searched *all*
-            # prior owner tasks in the workspace; lexical relevance is not a
-            # source authorization. Keep legacy direct Agent task continuity
-            # intact until it has its own explicit source-selection contract.
+            # Conversations and persistent goals have explicit source contracts;
+            # neither authorizes ambient historical tasks. The trusted goal
+            # binding is committed before dispatch, unlike the later automation
+            # occurrence link. Keep standalone Agent task continuity intact.
             prior_tasks = []
-            if not run.idempotency_key.startswith("conversation:"):
+            if run.goal_id is None and not run.idempotency_key.startswith("conversation:"):
                 prior_tasks = list(db.scalars(select(Task).where(
                     Task.owner_id == owner,
                     Task.workspace_id == run.workspace_id,

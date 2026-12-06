@@ -8,7 +8,11 @@ from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from pathlib import Path
 
 from scripts.provider_policy_compiler import ProviderPolicyError, validate_plan as validate_provider_policy_plan
-from scripts.staging_release_evidence import StagingReleaseEvidenceError, _read_rollout_manifest
+from scripts.staging_release_evidence import (
+    StagingReleaseEvidenceError,
+    _read_rollout_manifest,
+    write_private_bytes,
+)
 
 
 class TaskEconomicsEvidenceError(RuntimeError):
@@ -556,7 +560,16 @@ def main() -> None:
     except TaskEconomicsEvidenceError as error:
         raise SystemExit(str(error)) from None
     encoded = json.dumps(result, ensure_ascii=False, indent=2)
-    args.output.write_text(encoded + "\n", encoding="utf-8")
+    try:
+        write_private_bytes(args.output, (encoded + "\n").encode("utf-8"))
+    except FileExistsError:
+        raise SystemExit(
+            "Refusing to overwrite existing task economics output; choose a new path."
+        ) from None
+    except OSError as error:
+        raise SystemExit(
+            f"Could not write task economics evidence: {type(error).__name__}."
+        ) from None
     print(encoded)
 
 
