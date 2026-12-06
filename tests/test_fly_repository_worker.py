@@ -56,8 +56,7 @@ def container(tmp_path, migrated_template):
     result.repository.sessions.kw["bind"].dispose()
 
 
-@pytest.fixture
-def repository(container):
+def _repository_workspace(container):
     settings = replace(enable_sandbox(container), fly_repository_execution_enabled=True)
     container.settings = container.sandbox.settings = settings
     owner = account(container)
@@ -93,6 +92,11 @@ def repository(container):
             "digest": digest, "entries": entries,
             "files": [{"path": path, "content": value} for path, value in contents.items()],
             "runners": [{"kind": "python_unittest", "files": ["test_app.py"]}]}
+
+
+@pytest.fixture
+def repository(container):
+    return _repository_workspace(container)
 
 
 def prepare(repository, *, files=None, runners=None, key="fly-tests-once"):

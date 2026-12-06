@@ -1780,3 +1780,108 @@ def test_connector_event_sync_commit_serializes_with_reclaimed_claim(repository,
         )
     assert stale.value.code == "connector_event_claim_lost"
     assert reads.cursor(owner_id, grant_id)["cursor"] == "102"
+
+
+@pytest.mark.parametrize("kind", ["repository_test", "python"])
+@pytest.mark.parametrize("lifecycle", ["cancel", "expire"])
+@pytest.mark.parametrize("worker_boundary", ["control", "complete", "fail"])
+def test_sandbox_lifecycle_and_worker_share_session_locks_on_postgres(
+    repository, tmp_path, kind, lifecycle, worker_boundary,
+):
+    """A lifecycle operation owning the session wins without an inverted wait.
+
+    Both transactions use real PostgreSQL row locks. Hooks only schedule their
+    overlap: the lifecycle transaction waits until the worker requests that
+    session. An execution-first worker has already acquired the opposite row,
+    reproducing SQLSTATE 40P01; a session-first worker waits safely instead.
+    """
+    from services.coworker.container import Container
+    from services.coworker.models import SandboxExecution, SandboxSession
+    from services.coworker.sandbox_schemas import SandboxExecutionCreate
+    from test_fly_repository_worker import _repository_workspace, prepare, claim, observation
+    from test_sandbox_control_plane import create_session, completion_observation
+
+    container = Container.create(replace(repository.settings, local_storage_path=tmp_path / "objects"))
+    workspace = _repository_workspace(container)
+    sandbox = container.sandbox
+    sessions = container.repository.sessions
+    engine = sessions.kw["bind"]
+    if kind == "repository_test":
+        prepared = prepare(workspace)
+        session_id, execution_id = prepared["session_id"], prepared["execution"]["id"]
+        assert [item["id"] for item in claim(workspace)] == [execution_id]
+        attempt = {"attempt": 1}
+        completion = observation()
+    else:
+        session_id = create_session(container, workspace["owner"], "pg-locks-" + str(uuid4()))["id"]
+        execution_id = sandbox.prepare_execution(
+            workspace["owner"], session_id, SandboxExecutionCreate(source="print('legacy Python')\n"),
+        )["id"]
+        assert [item["id"] for item in sandbox.claim_executions("qualified-worker")] == [execution_id]
+        # The existing Python protocol does not require a repository attempt.
+        attempt = {}
+        completion = completion_observation()
+    if lifecycle == "expire":
+        with sessions.begin() as db:
+            db.get(SandboxSession, session_id).expires_at = utcnow() - timedelta(seconds=1)
+
+    session_locked, worker_requests_session = Event(), Event()
+    threads = {}
+
+    def after_query(conn, cursor, statement, params, context, many):
+        if (get_ident() == threads.get("lifecycle") and not session_locked.is_set()
+                and "cw_sandbox_sessions" in statement and "FOR UPDATE" in statement):
+            session_locked.set()
+            assert worker_requests_session.wait(8), "Worker never requested the session row"
+
+    def before_query(conn, cursor, statement, params, context, many):
+        if (get_ident() == threads.get("worker")
+                and "cw_sandbox_sessions" in statement and "FOR UPDATE" in statement):
+            worker_requests_session.set()
+
+    def lifecycle_call():
+        threads["lifecycle"] = get_ident()
+        if lifecycle == "cancel":
+            return sandbox.cancel_for_cleanup(workspace["owner"], session_id)
+        return sandbox.get(workspace["owner"], session_id)
+
+    def worker_call():
+        threads["worker"] = get_ident()
+        assert session_locked.wait(8), "Lifecycle never acquired the session row"
+        try:
+            if worker_boundary == "control":
+                return sandbox.worker_control("qualified-worker", execution_id, **attempt)
+            if worker_boundary == "complete":
+                return sandbox.complete_execution("qualified-worker", execution_id, completion)
+            return sandbox.fail_execution("qualified-worker", execution_id, "sandbox_timeout", True, **attempt)
+        except CoworkerError as error:
+            return {"denied": error.code}
+
+    event.listen(engine, "after_cursor_execute", after_query)
+    event.listen(engine, "before_cursor_execute", before_query)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(lifecycle_call)
+            second = pool.submit(worker_call)
+            lifecycle_result = first.result(timeout=20)
+            worker_result = second.result(timeout=20)
+        expected_session = "cancelled" if lifecycle == "cancel" else "expired"
+        assert lifecycle_result["state"] == expected_session
+        if worker_boundary == "control":
+            assert worker_result["action"] == "stop"
+        else:
+            assert worker_result["denied"] in {"sandbox_worker_claim_invalid", "sandbox_session_closed"}
+        with sessions() as db:
+            execution = db.get(SandboxExecution, execution_id)
+            session = db.get(SandboxSession, session_id)
+            assert execution.request_spec == {"source_scrubbed": True}
+            assert execution.lease_until is None and execution.claimed_by is None
+            assert not execution.result
+            assert execution.state == ("cancelled" if lifecycle == "cancel" else "failed")
+            assert session.state == expected_session and session.cancel_requested is True
+            assert session.cleanup_state == "required"
+    finally:
+        event.remove(engine, "after_cursor_execute", after_query)
+        event.remove(engine, "before_cursor_execute", before_query)
+        sandbox.cancel_for_cleanup(workspace["owner"], session_id)
+        engine.dispose()
