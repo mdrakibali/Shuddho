@@ -7,7 +7,7 @@ from uuid import uuid4
 from sqlalchemy import delete, func, select, update
 from .conversation_repository import ConversationRepository, fingerprint
 from .errors import CoworkerError
-from .models import Conversation, Document, Project, ProjectResource, GitHubConnectAttempt, GitHubRepositoryBinding, utcnow
+from .models import Conversation, Document, Project, ProjectResource, FlyPatchProposal, FlyPatchReview, FlyWorkspaceManifest, GitHubConnectAttempt, GitHubRepositoryBinding, utcnow
 from .repository import iso, not_found
 
 class ProjectRepository:
@@ -145,6 +145,12 @@ class ProjectRepository:
             ConversationRepository._lock_account(db, owner)
             row = self._project(db, owner, project_id, True)
             self._check_revision(row, expected_revision)
+            # Retire the private coding metadata. Source documents retain their
+            # existing lifetime; unreferenced temporary patches are swept by
+            # the existing retention reconciler after its bounded grace period.
+            db.execute(delete(FlyPatchReview).where(FlyPatchReview.project_id == project_id, FlyPatchReview.owner_id == owner))
+            db.execute(delete(FlyPatchProposal).where(FlyPatchProposal.project_id == project_id, FlyPatchProposal.owner_id == owner))
+            db.execute(delete(FlyWorkspaceManifest).where(FlyWorkspaceManifest.project_id == project_id, FlyWorkspaceManifest.owner_id == owner))
             db.execute(delete(ProjectResource).where(ProjectResource.project_id == project_id, ProjectResource.owner_id == owner))
             db.execute(update(GitHubRepositoryBinding).where(
                 GitHubRepositoryBinding.project_id == project_id,

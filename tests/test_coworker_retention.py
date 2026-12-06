@@ -99,6 +99,95 @@ def test_account_erasure_removes_owned_rows_and_source_objects(container):
         container.storage.get(item["object_key"], 1024)
 
 
+def test_live_fly_patch_is_a_retained_object_reference(container):
+    from test_fly_repository_coding import _fly_proposal, _fly_workspace
+    from services.coworker.models import FlyPatchProposal
+
+    account_id, project_id, _ = _fly_workspace(container)
+    proposal = _fly_proposal(container, account_id, project_id)
+    with container.repository.sessions() as db:
+        key = db.get(FlyPatchProposal, proposal["id"]).patch_object_key
+    old_time = time.time() - 400
+    os.utime(container.storage.path(key), (old_time, old_time))
+    assert key in container.retention.referenced_object_keys()
+    result = container.retention.cleanup_orphans(
+        prefix=f"{account_id}/fly-patches/", min_age_seconds=300, dry_run=False,
+    )
+    assert result["candidates"] == []
+    assert container.fly_code.get_proposal(account_id, project_id, proposal["id"])["changes"]
+
+
+def test_account_erasure_removes_fly_rows_and_private_patch_objects(container):
+    from test_fly_repository_coding import _approve, _fly_proposal, _fly_workspace
+    from services.coworker.models import FlyPatchProposal, FlyPatchReview, FlyWorkspaceManifest
+
+    account_id, project_id, _ = _fly_workspace(container)
+    proposal = _fly_proposal(container, account_id, project_id)
+    _approve(container, account_id, project_id, proposal)
+    foreign_id = owner(container, "keep-another-owner")
+    foreign_key = f"{foreign_id}/outputs/preserved.txt"
+    container.storage.put(foreign_key, b"other owner", "text/plain")
+    result = container.retention.erase_account(account_id)
+    assert result["database_erased"] is True
+    assert result["objects_failed"] == []
+    with container.repository.sessions() as db:
+        assert db.get(Account, account_id) is None
+        for model in (FlyPatchReview, FlyPatchProposal, FlyWorkspaceManifest):
+            assert db.scalar(select(model).where(model.owner_id == account_id)) is None
+        assert db.get(Account, foreign_id) is not None
+    assert container.storage.inventory(prefix=f"{account_id}/") == []
+    assert container.storage.get(foreign_key, 1024) == b"other owner"
+
+
+def test_worker_maintenance_expires_private_fly_patches_without_owner_reads(container):
+    from datetime import timedelta
+    from test_fly_repository_coding import _approve, _fly_proposal, _fly_workspace
+    from services.coworker.models import FlyPatchProposal, FlyPatchReview
+    from services.coworker.time import utcnow
+
+    account_id, project_id, _ = _fly_workspace(container)
+    proposal = _fly_proposal(container, account_id, project_id)
+    _approve(container, account_id, project_id, proposal)
+    with container.repository.sessions.begin() as db:
+        row = db.get(FlyPatchProposal, proposal["id"])
+        key = row.patch_object_key
+        row.expires_at = utcnow() - timedelta(seconds=1)
+    assert container.retention.cleanup_expired_code_proposals() == {"expired": 1}
+    assert container.retention.cleanup_expired_code_proposals() == {"expired": 0}
+    with container.repository.sessions() as db:
+        row = db.get(FlyPatchProposal, proposal["id"])
+        assert row.state == "expired" and row.patch_object_key == ""
+        assert db.get(FlyPatchReview, proposal["id"]).revoked_at is not None
+    with pytest.raises(FileNotFoundError):
+        container.storage.get(key, 1_000_000)
+
+
+def test_project_deletion_retires_fly_metadata_but_preserves_source_files(container):
+    from test_fly_repository_coding import _approve, _fly_proposal, _fly_workspace
+    from services.coworker.models import Document, DocumentVersion, FlyPatchProposal, FlyPatchReview, FlyWorkspaceManifest
+
+    account_id, project_id, payload = _fly_workspace(container)
+    proposal = _fly_proposal(container, account_id, project_id)
+    _approve(container, account_id, project_id, proposal)
+    with container.repository.sessions() as db:
+        patch_key = db.get(FlyPatchProposal, proposal["id"]).patch_object_key
+        source_key = db.get(DocumentVersion, payload["files"][0]["version_id"]).object_key
+    project = container.projects.get(account_id, project_id)
+    container.projects.delete(account_id, project_id, project["revision"])
+    with container.repository.sessions() as db:
+        for model in (FlyPatchReview, FlyPatchProposal, FlyWorkspaceManifest):
+            assert db.scalar(select(model).where(model.project_id == project_id)) is None
+        assert not db.get(Document, payload["files"][0]["document_id"]).deleted
+        assert db.get(DocumentVersion, payload["files"][0]["version_id"]) is not None
+    assert patch_key not in container.retention.referenced_object_keys()
+    old_time = time.time() - 400
+    for key in (patch_key, source_key):
+        os.utime(container.storage.path(key), (old_time, old_time))
+    result = container.retention.cleanup_orphans(prefix=f"{account_id}/", min_age_seconds=300, dry_run=False)
+    assert {item["key"] for item in result["candidates"]} == {patch_key}
+    assert container.storage.get(source_key, 1024) == b"value = 1\n"
+
+
 def test_orphan_cleanup_is_dry_run_first_and_age_bounded(container):
     account_id = owner(container, "orphan-user")
     referenced_body = b"referenced"

@@ -1,0 +1,22 @@
+.rukh-fly-code-panel { display: grid; gap: 12px; padding: 18px; min-width: 0; color: #dbe5f0; }
+.rukh-fly-code-panel h3, .rukh-fly-code-panel h4, .rukh-fly-code-panel h5, .rukh-fly-code-panel p { margin: 0; }
+.rukh-fly-code-panel p { font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; color: #aebed1; }
+.rukh-fly-code-panel > header, .rukh-fly-code-test-result > header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.rukh-fly-code-panel > header > div { display: grid; gap: 5px; }
+.rukh-fly-code-panel button { min-height: 34px; padding: 7px 11px; border: 1px solid #334155; border-radius: 8px; background: #172033; color: #dbeafe; cursor: pointer; font-size: 12px; justify-self: start; }
+.rukh-fly-code-panel button:disabled { cursor: not-allowed; opacity: .45; }
+.rukh-fly-code-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.rukh-fly-code-instruction { display: grid; gap: 7px; font-size: 12px; }
+.rukh-fly-code-instruction textarea { width: 100%; box-sizing: border-box; min-height: 70px; padding: 10px; resize: vertical; background: #101827; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; font: inherit; }
+.rukh-fly-code-proposals { display: grid; gap: 8px; padding: 0; list-style: none; margin: 0; }
+.rukh-fly-code-proposals li { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; font-size: 12px; }
+.rukh-fly-code-review, .rukh-fly-code-tests, .rukh-fly-code-test-result { display: grid; gap: 10px; padding: 14px; border: 1px solid #334155; border-radius: 10px; min-width: 0; }
+.rukh-fly-code-review article { display: grid; gap: 6px; }
+.rukh-fly-code-review label { display: flex; gap: 8px; align-items: start; font-size: 12px; }
+.rukh-fly-code-panel code { word-break: break-all; font-size: 11px; }
+.rukh-fly-code-panel pre { margin: 0; padding: 12px; max-height: 320px; overflow: auto; white-space: pre; background: #080e1a; border-radius: 7px; font: 12px/1.6 ui-monospace, monospace; }
+.rukh-fly-code-panel summary { cursor: pointer; font-size: 12px; }
+.rukh-fly-code-panel [role="alert"] { color: #fca5a5; }
+.rukh-fly-code-panel [role="status"] { color: #bfdbfe; }
+.rukh-fly-code-digests { display: grid; gap: 6px; }
+@media (max-width: 600px) { .rukh-fly-code-panel { padding: 12px; } .rukh-fly-code-review, .rukh-fly-code-tests { padding: 10px; } }

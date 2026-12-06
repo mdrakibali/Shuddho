@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
+from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 
@@ -637,6 +638,10 @@ def verify(args: argparse.Namespace) -> dict:
                     if str(item.get("occurrence_id") or "") == occurrence_id
                 ]
                 notification_evidence = {}
+                if state.get("run_profile") != SCENARIOS[scenario]["profile"]:
+                    raise ScheduledProfileProbeFailure(
+                        "Prepared run profile does not match the scheduled-profile scenario."
+                    )
                 if state.get("run_profile") == "briefing":
                     completion_notice = require_one_completion_notification(notices)
                     evidence_schema_version = (
@@ -648,17 +653,37 @@ def verify(args: argparse.Namespace) -> dict:
                         "new_notification_count": len(notices),
                     }
                 else:
+                    profile = SCENARIOS[scenario]["profile"]
+                    # notify_run_completed leaves occurrence_id null for these
+                    # profiles: their start notice owns that unique DB binding.
+                    # Its stable completion ID binds the exact profile/run/occurrence.
+                    completion_id = str(uuid5(
+                        NAMESPACE_URL,
+                        f"shuddho:{profile}-complete:{occurrence_id}:{run_id}",
+                    ))
                     started = [item for item in notices if item.get("kind") == "automation_started"]
-                    completed = [item for item in notices if item.get("kind") == "automation_completed"]
-                    if len(started) != 1 or len(completed) != 1:
+                    completed = [
+                        item for item in new_automation_notices
+                        if item.get("kind") == "automation_completed"
+                        and item.get("id") == completion_id
+                        and "occurrence_id" in item and item["occurrence_id"] is None
+                    ]
+                    if (
+                        len(new_automation_notices) != 2
+                        or len(started) != 1 or len(completed) != 1
+                        or not isinstance(started[0].get("id"), str)
+                        or not started[0]["id"].strip()
+                        or started[0]["id"] == completion_id
+                    ):
                         raise ScheduledProfileProbeFailure(
-                            "Expected exactly one start notice and one completion notice."
+                            "Expected exactly one occurrence-bound start notice and "
+                            "one run-bound completion notice."
                         )
                     evidence_schema_version = LEGACY_PROFILE_EVIDENCE_SCHEMA_VERSION
                     notification_evidence = {
                         "started_notification_id": str(started[0]["id"]),
                         "completion_notification_id": str(completed[0]["id"]),
-                        "new_notification_count": len(notices),
+                        "new_notification_count": len(new_automation_notices),
                     }
                 daily_occurrence_evidence = {}
                 pin_evidence = {}
