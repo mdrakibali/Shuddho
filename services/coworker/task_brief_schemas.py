@@ -15,6 +15,8 @@ from .goal_schemas import _safe_text
 
 
 MEMORY_BOUND_BRIEF_VERSION = 2
+CONNECTOR_BOUND_BRIEF_VERSION = 3
+MAX_REVIEWED_CONNECTOR_GRANT_PINS = 4
 MAX_TASK_MEMORY_PINS = 10
 MAX_RELEVANT_MESSAGE_IDS = 12
 MAX_REVIEWED_TASK_BRIEF_BYTES = 16_000
@@ -29,6 +31,16 @@ class MemoryPin(BaseModel):
 
     fact_id: UUID
     expected_version: int = Field(ge=1, strict=True)
+
+
+class ConnectorReadGrantPin(BaseModel):
+    """Internal digest reference, not permission to access a connected account."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    grant_id: UUID
+    expected_contract_version: str = Field(
+        strict=True, min_length=1, max_length=20, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,19}$",
+    )
 
 
 def require_unique_memory_pins(pins: list[MemoryPin]) -> None:
@@ -124,7 +136,8 @@ def canonical_brief_digest(brief: TaskBrief, pins: list[dict], project: dict, *,
                            owner_id: str, conversation_id: str, message_id: str, sequence: int,
                            memory_pins: list[dict] | None = None,
                            max_bytes: int | None = None,
-                           relevant_message_refs: list[dict] | None = None) -> str:
+                           relevant_message_refs: list[dict] | None = None,
+                           connector_read_grant_pins: list[dict] | None = None) -> str:
     bounded_pins = [{"resource_type": p["resource_type"], "resource_id": p["resource_id"],
                      "sha256": p["sha256"], "document_id": p.get("document_id"),
                      "version": p.get("version")} for p in pins]
@@ -141,6 +154,21 @@ def canonical_brief_digest(brief: TaskBrief, pins: list[dict], project: dict, *,
         raise ValueError("Unexpected message references")
     if memory_pins is not None:
         data.update(schema_version=MEMORY_BOUND_BRIEF_VERSION, memory_pins=memory_pins)
+    if connector_read_grant_pins is not None:
+        if not isinstance(connector_read_grant_pins, list):
+            raise ValueError("Connected read grant pins must be a list")
+        if len(connector_read_grant_pins) > MAX_REVIEWED_CONNECTOR_GRANT_PINS:
+            raise ValueError("Too many connected read grant pins")
+        grant_pins = [ConnectorReadGrantPin.model_validate(pin) for pin in connector_read_grant_pins]
+        if len({pin.grant_id for pin in grant_pins}) != len(grant_pins):
+            raise ValueError("Select each connected read grant only once")
+        if grant_pins:
+            if memory_pins is None:
+                raise ValueError("Connected read grants require explicit memory selection")
+            # Historical no-grant digests remain byte-for-byte identical. This
+            # digest binds identity only; the gateway must authorize actual use.
+            data.update(schema_version=CONNECTOR_BOUND_BRIEF_VERSION,
+                        connector_read_grant_pins=[pin.model_dump(mode="json") for pin in grant_pins])
     encoded = json.dumps(data, sort_keys=True, ensure_ascii=False,
                          separators=(",", ":")).encode("utf-8")
     if max_bytes is not None and len(encoded) > max_bytes:
