@@ -1,0 +1,53 @@
+{
+  "assessed_source_revision": "ac9d7b0dcb0c16363e2ff5947bf68a04f1df5808",
+  "assessed_source_tree": "c556d4a6fa34a5f44260f1cd6921750d81286975",
+  "assessment_kind": "canonical_day10_input_blocked_status",
+  "canonical_cohort_gate_executed": false,
+  "canonical_output_mode_at_publication": "0600",
+  "canonical_output_path": "docs/coworker-roadmap/evidence/day10-source-only-2026-12-06/canonical-input-blocked-confirmed.json",
+  "canonical_output_sha256": "6fbe8ae8f444aa01b888e35ac47d22af0d97f01474378a2d5439d2b9967c35c4",
+  "command": [
+    "uv",
+    "run",
+    "--no-sync",
+    "--locked",
+    "--extra",
+    "coworker",
+    "python",
+    "-m",
+    "scripts.day10_release_decision",
+    "--rollout",
+    "/secure/release/cohort-rollout.json",
+    "--source-revision",
+    "ac9d7b0dcb0c16363e2ff5947bf68a04f1df5808",
+    "--output",
+    "docs/coworker-roadmap/evidence/day10-source-only-2026-12-06/canonical-input-blocked-confirmed.json"
+  ],
+  "earlier_unsuccessful_publication_attempt": {
+    "artifact_written": false,
+    "assessed_source_revision": "ae31abda84f08293773bb78d9dea4cfad8122def",
+    "blocker": "decision_artifact_write_failed:FileNotFoundError",
+    "exit_code": 2,
+    "reason": "The caller had not yet created the trusted output parent directory."
+  },
+  "earlier_wrapper_verification_mismatch": {
+    "canonical_exit_code": 1,
+    "canonical_output_path": "docs/coworker-roadmap/evidence/day10-source-only-2026-12-06/canonical-input-blocked.json",
+    "canonical_output_sha256": "6fbe8ae8f444aa01b888e35ac47d22af0d97f01474378a2d5439d2b9967c35c4",
+    "reason": "The canonical CLI completed. Its local wrapper expected FileNotFoundError instead of the bounded reader EvidenceError label.",
+    "source_changed": false
+  },
+  "exit_code": 1,
+  "founder_or_release_operator_decision": false,
+  "limitation": "The required rollout was absent. The CLI stopped at its input guard; no release-specific technical evaluation or owner authorization occurred.",
+  "observed_at": "2026-12-06T01:40:52.863866+06:00",
+  "protected_holdout_read": false,
+  "required_rollout_existed_before_invocation": false,
+  "required_rollout_exists_after_invocation": false,
+  "required_rollout_path": "/secure/release/cohort-rollout.json",
+  "source_files_changed": false,
+  "source_revision_is_a_runtime_freeze_claim": false,
+  "stderr": "",
+  "tool_blob_sha": "00e0a93db06e189d80bb22ed8fa5c08d1177750a",
+  "tool_content_sha256": "f420ea56da4c39eec6a10bf8bd039cb608b074307de29f038d058c92dfd9420f"
+}

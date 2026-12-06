@@ -20,6 +20,16 @@ The live suite is opt-in because it calls the configured DeepSeek model and can 
 
 The evidence file contains run identifiers, state/decision metadata, tool receipt metadata, hashes, model usage, provider-call latency, and wall-clock workflow duration. It does not store API keys, prompts, original source text, raw provider response bodies, or workflow history content. It does include up to 1,600 characters of the generated draft preview so a human reviewer can inspect language quality. The workflow uses Temporal test-server time skipping, so retry timers can be compressed; wall-clock workflow duration is not a production SLA measurement.
 
+## Attempt and usage accounting — 6 December 2026
+
+The recording transport retains one metadata row for every attempted provider request, including transport timeouts, interrupted or oversized response bodies, and cancellation. `status_code` is null when no HTTP response was observed. New rows contain `response_complete`: it is true only after the bounded response body has been fully captured and closed. HTTP 200 with an incomplete body is a failed call in the summary. The original transport/body exception or cancellation still propagates; the recorder does not retry it. Error messages, request URLs, headers and raw bodies are not copied into call metadata.
+
+`token_usage_complete` covers **all attempts**, including failures and retries. Reported token usage from a complete HTTP error response contributes to the total. If any attempt has unknown usage or an incomplete body, `total_tokens` and `estimated_cost_microusd` remain null. A successful retry cannot supply the missing earlier usage. The configured-rate estimate remains distinct from a provider invoice. Failed-attempt latency records elapsed time until failure; successful-attempt latency covers the full provider response and excludes the deliberate response-delivery hold.
+
+The cancellation qualification deliberately holds an already captured response before planner delivery. Cancelling during that hold preserves the observed usage and the completed provider-call measurement; the separate workflow assertions still require that the late response creates no committed decision or tool invocation. Existing records without `response_complete` retain their legacy full-response interpretation. Old artifacts cannot establish the presence or cost of attempts the previous recorder omitted; obtain a separately identified authorized run when new complete attempt evidence is required, and preserve the original artifacts.
+
+The offline regression contract is [P05_RUNTIME_V3_ATTEMPT_ACCOUNTING_2026-12-06.md](P05_RUNTIME_V3_ATTEMPT_ACCOUNTING_2026-12-06.md). Its synthetic checks do not measure provider charges, human quality, operated staging reliability, or pilot readiness.
+
 ## Run it
 
 Configure these GitHub repository secrets/variables before dispatching the Runtime v3 live qualification workflow:
@@ -45,7 +55,7 @@ A live run is not qualified unless all of the following are true:
 3. Bangla output includes Bengali Unicode and both cases report the requested output language.
 4. The worker-restart case completes after one worker replacement and records exactly one document-draft model call for the interrupted step.
 5. The cancellation case ends in cancelled, with no committed decision or tool invocation after the late provider response is released.
-6. Every successful provider call reports token usage; the report has non-zero token totals, non-zero estimated cost, per-call p50/p95 latency, and wall-clock workflow duration.
+6. Every attempted provider call remains in the report; the live success gate requires zero failed or incomplete calls. Usage must be complete for every attempt, with non-zero token totals, non-zero estimated cost, per-call p50/p95 latency, and wall-clock workflow duration. Missing usage is unmeasured, not zero.
 7. A human reviewer marks the English and Bangla output as accepted. Automated language metadata is not a substitute for human quality review.
 
 ## Important boundary: Temporal test server versus operated staging

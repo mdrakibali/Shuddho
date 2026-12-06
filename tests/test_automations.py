@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -1484,6 +1487,203 @@ def _enable_briefings(container):
     container.automations.settings = settings
     container.notifications.settings = settings
     return settings
+
+
+@pytest.fixture
+def briefing_context_scope(automation_client, automation_container):
+    """A document-only goal beside an unselected, relevant completed task."""
+    from services.coworker.models import Step, Task
+    from services.coworker.schemas import TaskCreate
+
+    settings = _enable_briefings(automation_container)
+    automation_container.context.settings = settings
+    automation_container.memory.settings = settings
+    client, headers = automation_client
+    auth = headers()
+    goal, _project_id, document_id, version_id = create_project_document_goal(
+        client, auth, automation_container, key="briefing-context-goal",
+    )
+    approved_text = "Approved daily study briefing source: the mathematics exam is Friday."
+    body = approved_text.encode()
+    with automation_container.repository.sessions.begin() as db:
+        owner = db.scalar(select(Account.id).where(Account.subject == "alice"))
+        version = db.get(DocumentVersion, version_id)
+        version.byte_size = len(body)
+        version.sha256 = hashlib.sha256(body).hexdigest()
+        object_key = version.object_key
+    automation_container.storage.put(object_key, body, "text/plain")
+
+    marker = "UNSELECTED_PRIOR_TASK_CONTEXT"
+    prior, _ = automation_container.repository.create_task(
+        owner,
+        TaskCreate(instruction=goal["objective"], notes=marker, output_language="en"),
+        "briefing-unselected-prior-task", enqueue=False,
+    )
+    with automation_container.repository.sessions.begin() as db:
+        task = db.get(Task, prior["id"])
+        task.state = "completed"
+        task.phase = "complete"
+        task.updated_at = utcnow()
+        db.add(Step(task_id=task.id, phase="draft", output={"draft": {"summary": marker}}))
+    return {
+        "client": client, "auth": auth, "owner": owner, "goal": goal,
+        "document_id": document_id, "version_id": version_id,
+        "approved_text": approved_text, "unselected_marker": marker,
+    }
+
+
+@pytest.mark.parametrize("admission", ["scheduled", "manual"])
+def test_goal_context_excludes_unselected_prior_tasks(
+    automation_container, briefing_context_scope, monkeypatch, admission,
+):
+    scope = briefing_context_scope
+    client, auth, goal = scope["client"], scope["auth"], scope["goal"]
+    views = []
+    source_maps = []
+    if admission == "scheduled":
+        response = client.post(
+            "/api/v1/automations",
+            headers=auth | {"Idempotency-Key": "briefing-context-automation"},
+            json=briefing_automation_payload(goal),
+        )
+        assert response.status_code == 201, response.text
+        automation = response.json()
+        create_run = automation_container.agent.create
+        pre_link_bindings = []
+
+        def capture_before_occurrence_link(*args, **kwargs):
+            run, created = create_run(*args, **kwargs)
+            # A dispatched run can execute before accept_occurrence links it.
+            # Inspect that real admission window, without altering persisted rows.
+            with automation_container.repository.sessions() as db:
+                persisted = db.get(AgentRun, run["id"])
+                linked = db.scalar(select(AutomationOccurrence.id).where(
+                    AutomationOccurrence.run_id == run["id"],
+                ))
+                pre_link_bindings.append((persisted.goal_id, persisted.goal_revision, linked))
+            views.append(automation_container.context.for_run(scope["owner"], run["id"]))
+            context, source_map = automation_container.context.planner_context(scope["owner"], run["id"])
+            views.append(context)
+            source_maps.append(source_map)
+            return run, created
+
+        monkeypatch.setattr(automation_container.agent, "create", capture_before_occurrence_link)
+        occurrence = automation_container.automations.accept_occurrence(
+            automation["id"], automation["revision"], utcnow().replace(microsecond=0),
+        )
+        assert occurrence["state"] == "accepted"
+        assert pre_link_bindings == [(goal["id"], goal["revision"], None)]
+        run_id = occurrence["run_id"]
+    else:
+        response = client.post(
+            f'/api/v1/goals/{goal["id"]}/run',
+            headers=auth | {"Idempotency-Key": "manual-goal-context-run"},
+            json={"expected_revision": goal["revision"], "output_language": "en"},
+        )
+        assert response.status_code == 202, response.text
+        run_id = response.json()["id"]
+
+    # The manual endpoint binds the goal but currently attaches no documents;
+    # the scheduled briefing explicitly pins the goal's approved document.
+    expected_versions = [scope["version_id"]] if admission == "scheduled" else []
+    expected_precedence = ["workspace_document"] if admission == "scheduled" else []
+    with automation_container.repository.sessions() as db:
+        run = db.get(AgentRun, run_id)
+        assert (run.goal_id, run.goal_revision) == (goal["id"], goal["revision"])
+        assert run.input_versions == expected_versions
+    assert goal["authorized_resources"] == [{"kind": "document", "reference": scope["document_id"]}]
+    views.append(automation_container.context.for_run(scope["owner"], run_id))
+    context, source_map = automation_container.context.planner_context(scope["owner"], run_id)
+    views.append(context)
+    source_maps.append(source_map)
+    for view in views:
+        assert [item["precedence"] for item in view["items"]] == expected_precedence
+        if admission == "scheduled":
+            assert scope["approved_text"] in view["items"][0]["excerpt"]
+            assert 0 < view["budget"]["used_bytes"] <= view["budget"]["limit_bytes"]
+        else:
+            assert view["budget"]["used_bytes"] == 0
+        assert scope["unselected_marker"] not in json.dumps(view)
+    assert all(source.get("type") != "prior_task" for sources in source_maps for source in sources.values())
+
+
+def test_briefing_model_requests_exclude_unselected_prior_tasks(
+    automation_container, briefing_context_scope,
+):
+    """Capture real serialized planner and generation requests at the HTTP boundary."""
+    from coworker_samples import work_draft
+    from services.coworker.agent_planning_model import DeepSeekAgentPlanner
+    from services.coworker.agent_runtime import AgentRuntime
+    from services.coworker.drafting import DeepSeekDraftModel
+    from services.coworker.models import Task
+    from services.coworker.runner import DocumentRunner
+
+    scope = briefing_context_scope
+    client, auth, goal = scope["client"], scope["auth"], scope["goal"]
+    settings = replace(automation_container.settings, deepseek_api_key="synthetic-test-key")
+    automation_container.settings = settings
+    response = client.post(
+        "/api/v1/automations",
+        headers=auth | {"Idempotency-Key": "briefing-model-context-automation"},
+        json=briefing_automation_payload(goal),
+    )
+    assert response.status_code == 201, response.text
+    automation = response.json()
+    occurrence = automation_container.automations.accept_occurrence(
+        automation["id"], automation["revision"], utcnow().replace(microsecond=0),
+    )
+    assert occurrence["state"] == "accepted"
+    requests = {"planner": [], "draft": []}
+
+    def completion(value):
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(value)}}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24},
+        })
+
+    def planner_provider(request):
+        payload = json.loads(request.content)
+        requests["planner"].append(payload)
+        prompt = json.loads(payload["messages"][-1]["content"])
+        # Echo supplied context, so any unauthorized excerpt would flow through
+        # the real decision, invocation, task extraction and generation path.
+        excerpts = [item["excerpt"] for item in prompt["dependencies"]["context"]["items"]]
+        return completion({
+            "decision": "next_step", "tool": "daily_plan.create",
+            "objective": goal["objective"] + "\n" + "\n".join(excerpts),
+        })
+
+    def draft_provider(request):
+        payload = json.loads(request.content)
+        requests["draft"].append(payload)
+        prompt = json.loads(payload["messages"][-1]["content"])
+        sources = prompt["context"]["sources"]
+        return completion(work_draft("daily_plan", source_ids=[source["id"] for source in sources]).model_dump())
+
+    runtime = AgentRuntime(
+        automation_container,
+        DocumentRunner(automation_container, DeepSeekDraftModel(settings, httpx.MockTransport(draft_provider))),
+        planner=DeepSeekAgentPlanner(settings, httpx.MockTransport(planner_provider)),
+    )
+    decision = asyncio.run(runtime.decide_v3(occurrence["run_id"], activity_key="briefing-context-decision"))
+    assert decision == {"decision": "next_step", "ordinal": 1}
+    assert asyncio.run(runtime.execute_step(occurrence["run_id"], 1)) == {"status": "completed"}
+    assert {name: len(values) for name, values in requests.items()} == {"planner": 1, "draft": 1}
+    leaked_boundaries = [
+        name for name, values in requests.items() if scope["unselected_marker"] in json.dumps(values)
+    ]
+    assert leaked_boundaries == []
+    for values in requests.values():
+        assert scope["approved_text"] in json.dumps(values)
+    with automation_container.repository.sessions() as db:
+        run = db.get(AgentRun, occurrence["run_id"])
+        assert run.input_versions == [scope["version_id"]]
+        task_id = db.scalar(select(Task.id).where(Task.agent_run_id == run.id))
+    saved = automation_container.agent.get(scope["owner"], occurrence["run_id"])
+    task = automation_container.repository.get_task(scope["owner"], task_id)
+    assert saved["planner_calls"] == 1 and saved["planner_actual_tokens"] == 24
+    assert task["state"] == "completed" and task["usage"]["model_attempts"] == 1
+    assert task["usage"]["accounted_tokens"] == 24
 
 
 def test_project_goal_persists_owner_project_and_revision_scope(automation_client, automation_container):

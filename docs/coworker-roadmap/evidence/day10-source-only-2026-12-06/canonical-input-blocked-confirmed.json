@@ -1,0 +1,8 @@
+{
+  "blockers": [
+    "Cannot read cohort-rollout.json: EvidenceError"
+  ],
+  "canonical_decision": "NO-GO",
+  "decision": "SOURCE_ONLY",
+  "pilot_activated": false
+}
