@@ -86,3 +86,37 @@ npm run build --workspace @rukh/editor
 ```
 
 The actual esbuild/frontend runner passed **365 tests / zero failures, cancellations or skips**, in 6.709 seconds. Both TypeScript/Vite builds passed; the existing Writing chunk-size warning remains. Original logs are `verification/next-current-upstream-frontend.log`, `verification/next-current-upstream-editor-build.log` and `verification/next-current-upstream-writing-build.log` in the task workspace's parent scratch directory. Subsequent edits only record this evidence. An independent read-only review found no blocker in either inherited correction. The synchronized published head still needs its own mandatory CI and actual Docker image result; earlier local, original-branch and ancestor results retain their own identities. Exact publication/CI readbacks belong in this PR's evidence ledger without advancing source solely to add run results.
+
+## Follow-up — standalone workspace prerequisites (6 December 2026)
+
+- Parent: published #1061 at `f4f46cdcd8ad3b254b4e0dc33bc89b55f2b26744`, including the current integration, deterministic frontend deadline regression and exact empty-TXT download correction.
+- Branch: `fix/rukh-legacy-standalone-build-20261206`; target the existing #1061 branch. Final published revision/tree and exact CI outcomes will be recorded in the child draft PR.
+- Objective: `npm run build --workspace @shuddho/web` must work immediately after a clean installation without an undocumented prior shared-package build.
+- Reuse: retain #1061's dependency lock, real renderer test, production test, Docker context and all CI checks unchanged. A parallel local implementation was not published after this existing source was discovered.
+
+### Demonstrated failure and bounded fix
+
+On exact #1061 source `4b3edd810188872206dd8a34b163ab6c074be3a3`, a disposable fixture's standalone workspace build exited **1** with `Cannot find module '@shuddho/shared'` at `components/Editor.tsx:3:33` after generated shared and Next output were removed. No shared output or BUILD_ID was created. Explicitly building shared first made the same source/lock build all four pages and pass the existing production test (**1 passed, 0 skipped**).
+
+The follow-up adds `prebuild: npm run build --workspace @shuddho/shared` to the legacy workspace. Docker now invokes only `npm run build --workspace @shuddho/web`, exercising that same public build contract. The image context already excludes shared `dist`, so the existing mandatory image build verifies the prerequisite from a clean state. No new test harness, duplicate Docker job, dependency change, runtime feature, provider or release permission is introduced.
+
+### Follow-up verification
+
+A new isolated worktree began with neither `packages/shared/dist` nor `apps/web/.next`. On Node **24.22.3** / npm **11.19.1**:
+
+| Command or check | Observed result |
+| --- | --- |
+| `npm ci --no-audit --no-fund` | Exit 0; 187 packages; committed lock unchanged |
+| `NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 npm run build --workspace @shuddho/web` | Exit 0; automatic shared prebuild, compile/typecheck, 4/4 pages and production BUILD_ID |
+| `npm run test:production --workspace @shuddho/web` | 1 passed, 0 failed/skipped; actual page, JS/CSS assets, public 404 and generated 500 artifact |
+| `npm test` on refreshed parent | Exit 0; 433 named tests (26 root, 1 Next renderer, 365 primary frontend, 4 Coworker, 37 Writing), zero failures/cancellations/skips; gateway, Bangla NLP and shared assertions also pass |
+| `npm run build --workspace @shuddho/web-editor --workspace @rukh/coworker --workspace @rukh/editor` | Exit 0 for all three TypeScript/Vite builds; existing chunk-size warnings remain |
+| Existing lock, CI, renderer/production tests and Docker context | Byte-identical to #1061 |
+
+An earlier aggregate `npm run build` passed for every workspace. After #1061 advanced with its reviewed client correction, the final parent was adopted and the complete root tests plus all three affected Vite builds were repeated. The legacy, API, extension and shared build inputs are unchanged from that successful aggregate run. The newer deadline and empty-file work remain the published parent's source, not duplicate fixes in this child.
+
+The two-line production correction and retained source contracts received independent agent review without a blocking finding. That review is not submitted maintainer approval. The known generated Next declaration-file delta is excluded from the commit. Local Docker is unavailable; actual Node 22 Alpine build/start evidence must come from this child's existing CI job. This verifies build/start and HTTP output, not browser hydration, provider behavior or hosted qualification.
+
+Original follow-up evidence: `/tmp/rukh-pr1061-fresh-standalone-build-red.log`, `/tmp/rukh-pr1061-fresh-standalone-build-result.json`, `/tmp/rukh-legacy-followup-install.log`, `/tmp/rukh-legacy-followup-standalone-build.log`, `/tmp/rukh-legacy-followup-production-test.log`, `/tmp/rukh-legacy-followup-all-js-{test,build}.log`, and `/tmp/rukh-legacy-followup-current-{js-test,frontend-build}.log`. The earlier published checks above retain their original source identity.
+
+**Levels at publication:** implemented and locally verified; final-head GitHub CI/image verification pending; staging verification absent; production qualification **NO**; activation **NO**. The current-head maintainer review, effective governance and authentic operator evidence requirements remain. No hosted deployment, paid operation, provider inference, telemetry capture, holdout access or pilot admission occurs.

@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "next dev -p 3000",
+    "prebuild": "npm run build --workspace @shuddho/shared",
     "build": "next build",
     "start": "next start -p 3000",
     "test": "tsc -p tsconfig.json --noEmit && node --test test/react-runtime.test.mjs",

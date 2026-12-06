@@ -16,7 +16,7 @@ COPY tsconfig.base.json ./
 ARG NEXT_PUBLIC_API_BASE_URL=http://localhost:4000
 ARG NEXT_PUBLIC_WS_URL=ws://localhost:4000/ws/docs
 ENV NEXT_TELEMETRY_DISABLED=1
-RUN npm run build --workspace @shuddho/shared && npm run build --workspace @shuddho/web
+RUN npm run build --workspace @shuddho/web
 
 FROM node:22-alpine
 WORKDIR /app
