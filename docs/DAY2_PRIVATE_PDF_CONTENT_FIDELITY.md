@@ -42,6 +42,12 @@ The runner checks the selected source PDF **before API writes**, asks the real
 `report_email` task to preserve that exact marker in the English summary and
 `report.pdf`, then validates:
 
+- the document creation and upload completion identify the same immutable
+  `version_id`, and completion retains that document's uploaded state before
+  a task is admitted;
+- every polled task response identifies the admitted task, and its selected
+  source manifest and report citation identify that original upload version
+  as well as the document ID, filename and SHA-256;
 - the summary text returned by the owned task contains the exact marker;
 - the downloaded `report.pdf` bytes agree with private API metadata and its
   signed object-store download SHA-256 and length;
