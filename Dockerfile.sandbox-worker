@@ -4,17 +4,16 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONNOUSERSITE=1
 
-# RLIMIT_NPROC counts a real UID across co-located containers. Reserve a
-# non-root identity distinct from PostgreSQL (999) and Coworker (10001).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3.11 python3.11-minimal bubblewrap ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 10002 shuddho-sandbox \
-    && useradd --uid 10002 --gid shuddho-sandbox --no-create-home --no-log-init --home-dir /nonexistent --shell /usr/sbin/nologin shuddho-sandbox
+    && groupadd --gid 65532 shuddho-sandbox \
+    && useradd --uid 65532 --gid shuddho-sandbox --no-log-init --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin shuddho-sandbox
 
 WORKDIR /worker
 COPY scripts/sandbox_worker.py /worker/sandbox_worker.py
-RUN chown -R shuddho-sandbox:shuddho-sandbox /worker
+# Keep the trusted supervisor root-owned. The dedicated non-root UID avoids
+# sharing RLIMIT_NPROC accounting with service images' conventional UID 999.
 
 USER shuddho-sandbox
 CMD ["python3.11", "/worker/sandbox_worker.py"]
