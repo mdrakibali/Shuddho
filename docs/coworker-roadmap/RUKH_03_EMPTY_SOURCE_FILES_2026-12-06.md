@@ -141,3 +141,39 @@ runtime/image and host-policy qualification, matching frozen staging,
 independent review and release approvals remain required. No hosted write,
 provider invocation, GitHub publication from the product, deployment or
 activation occurred.
+
+## Review follow-up: download the exact empty TXT source
+
+Independent review of published #1054 `05b18a14b03a569c7b6d872a15f695b1538e275d`
+found one remaining client lower-size check. The Writing document-card Download
+control calls `CoworkerClient.downloadSourceDocument`; it rejected a legitimate
+zero-byte TXT before issuing the authenticated content request and incorrectly
+reported that the file exceeded 8 MB. Upload, editor read and Fly execution
+already accepted that same immutable source.
+
+The bounded correction changes only that download guard and its existing client
+tests. Zero is accepted for a `.txt` filename with an absent or `txt` kind.
+Negative, nonfinite, fractional and over-8-MiB sizes, empty other formats and a
+conflicting kind remain rejected before fetching. The owner-authenticated route,
+redirect/cache controls, returned-byte size check, download filename and object
+URL cleanup are unchanged. No placeholder byte or newline is inserted.
+
+Five real client cases exercise canonical and older TXT metadata, an existing
+nonempty PDF, invalid metadata and a nonempty response for an empty source.
+Tests use controlled HTTP and DOM observations; they do not claim a browser or
+hosted storage run. On unchanged production source the complete frontend suite
+reported **3 failures / 295 passes / zero skips**. With the guard corrected it
+reported **298 passes / zero failures, cancellations or skips** in 5.85 seconds.
+Both `@shuddho/web-editor` and the consuming `@rukh/editor` TypeScript/Vite builds
+passed, as did `git diff --check`. Independent read-only source/test review found
+no blocking issue. Exact published-head CI and maintainer approval remain
+separate; no backend, schema, sandbox, policy, capability or deployment changed.
+
+Reproduce with the locked existing dependencies:
+
+```bash
+npm run test --workspace=@shuddho/web-editor
+npm run build --workspace=@shuddho/web-editor
+npm run build --workspace=@rukh/editor
+git diff --check
+```
