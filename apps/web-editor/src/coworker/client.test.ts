@@ -191,6 +191,106 @@ test("empty TXT code snapshots upload exact zero bytes and retain the owner toke
   } finally { globalThis.fetch = original; }
 });
 
+for (const [filename, kind, body] of [
+  ["package__init__.py.txt", "txt", ""],
+  ["legacy-empty.TXT", undefined, ""],
+  ["existing.pdf", "pdf", "%PDF-controlled"],
+] as const) {
+  test(`source download preserves exact bytes and owner authentication for ${filename}`, async () => {
+    const originalFetch = globalThis.fetch;
+    const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const originalTimeout = globalThis.setTimeout;
+    const requests: Array<{ url: string; options?: RequestInit }> = [];
+    const blobs: Blob[] = [];
+    const revoked: string[] = [];
+    let cleanup: (() => void) | undefined;
+    let clicked = 0;
+    let removed = 0;
+    let appended = 0;
+    const anchor = { href: "", download: "", rel: "", click: () => { clicked += 1; }, remove: () => { removed += 1; } };
+    const id = "00000000-0000-4000-8000-000000000001";
+    const bytes = new TextEncoder().encode(body);
+    globalThis.fetch = (async (url, options) => {
+      requests.push({ url: String(url), options });
+      return new Response(bytes);
+    }) as typeof fetch;
+    Object.defineProperty(globalThis, "document", { configurable: true, value: {
+      createElement: (tag: string) => { assert.equal(tag, "a"); return anchor; },
+      body: { append: (value: unknown) => { assert.equal(value, anchor); appended += 1; } },
+    } });
+    URL.createObjectURL = blob => { blobs.push(blob as Blob); return "blob:controlled-source"; };
+    URL.revokeObjectURL = value => { revoked.push(value); };
+    globalThis.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+      if (timeout === 10000) { cleanup = handler as () => void; return 0; }
+      return originalTimeout(handler, timeout, ...args);
+    }) as typeof setTimeout;
+    try {
+      const client = new CoworkerClient("/backend", async () => "owner-download-token");
+      await client.downloadSourceDocument({ id, filename, kind, state: "uploaded", byte_size: bytes.length,
+        sha256: createHash("sha256").update(bytes).digest("hex") });
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].url, `/backend/api/v1/documents/${id}/content`);
+      assert.equal(new Headers(requests[0].options?.headers).get("Authorization"), "Bearer owner-download-token");
+      assert.equal(requests[0].options?.credentials, "omit");
+      assert.equal(requests[0].options?.redirect, "error");
+      assert.equal(requests[0].options?.cache, "no-store");
+      assert.equal(blobs.length, 1);
+      assert.deepEqual(new Uint8Array(await blobs[0].arrayBuffer()), bytes);
+      assert.deepEqual([appended, clicked, removed], [1, 1, 1]);
+      assert.equal(anchor.href, "blob:controlled-source");
+      assert.equal(anchor.download, filename);
+      assert.equal(anchor.rel, "noreferrer");
+      assert.ok(cleanup);
+      cleanup();
+      assert.deepEqual(revoked, ["blob:controlled-source"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
+      else Reflect.deleteProperty(globalThis, "document");
+      URL.createObjectURL = originalCreate;
+      URL.revokeObjectURL = originalRevoke;
+      globalThis.setTimeout = originalTimeout;
+    }
+  });
+}
+
+test("source download rejects invalid sizes and empty non-TXT documents before requesting content", async () => {
+  const original = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = (async () => { requests += 1; return new Response(); }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "owner-download-token");
+    const source = { id: "00000000-0000-4000-8000-000000000001", filename: "source.txt", kind: "txt", state: "uploaded", byte_size: 0 };
+    for (const byte_size of [-1, 8 * 1024 * 1024 + 1, Number.NaN, 0.5]) {
+      await assert.rejects(client.downloadSourceDocument({ ...source, byte_size }), /download limit/);
+    }
+    for (const kind of ["pdf", "docx", "csv", "xlsx", "pptx"]) {
+      await assert.rejects(client.downloadSourceDocument({ ...source, filename: `source.${kind}`, kind }), /download limit/);
+    }
+    await assert.rejects(client.downloadSourceDocument({ ...source, kind: "pdf" }), /download limit/);
+    assert.equal(requests, 0);
+  } finally { globalThis.fetch = original; }
+});
+
+test("an empty TXT download rejects a nonempty response before creating a browser download", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalCreate = URL.createObjectURL;
+  let requests = 0;
+  let downloads = 0;
+  globalThis.fetch = (async () => { requests += 1; return new Response("unexpected bytes"); }) as typeof fetch;
+  URL.createObjectURL = () => { downloads += 1; return "blob:unexpected"; };
+  try {
+    const client = new CoworkerClient("/backend", async () => "owner-download-token");
+    await assert.rejects(client.downloadSourceDocument({ id: "00000000-0000-4000-8000-000000000001",
+      filename: "source.txt", kind: "txt", state: "uploaded", byte_size: 0,
+      sha256: createHash("sha256").update("").digest("hex") }), /size does not match/);
+    assert.equal(requests, 1);
+    assert.equal(downloads, 0);
+  } finally { globalThis.fetch = originalFetch; URL.createObjectURL = originalCreate; }
+});
+
 test("research links cannot become script, local, credential-bearing, or nonstandard-port links", () => {
   assert.equal(sourceLink("https://example.org/research?q=বাংলা"), "https://example.org/research?q=%E0%A6%AC%E0%A6%BE%E0%A6%82%E0%A6%B2%E0%A6%BE");
   for (const value of [undefined, "javascript:alert(1)", "data:text/html,bad", "file:///etc/passwd", "http://127.0.0.1/", "http://[::1]/",
