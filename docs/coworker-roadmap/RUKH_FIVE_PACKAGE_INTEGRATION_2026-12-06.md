@@ -227,3 +227,48 @@ source solely to record results.
 The existing `SOURCE_ONLY / NO-GO` disposition, governance and maintainer review
 requirements, matching runtime identity, authentic operator inputs, protected
 human evidence and separate Founder/release-operator approvals remain in force.
+
+## Review follow-up: retain empty TXT source downloads
+
+Continue the existing integration from published #1058 head
+`60c0ceb4ab15d6a87b56bb7dad1f4d5ca48ba2f0`. The selected Fly stack now carries
+the independently reviewed empty TXT download correction from #1054 through
+#1056 and #1057. The canonical published #1057 input is
+`7acc8c7889d7a63c5c237343fa282214300c9ae6`, tree
+`abdfb76baab7fce280d9095190173e88fe9b949c`, verified identical to the reviewed
+local input `6861e704722f79d0b8ef826079d3640ad1b9e3e0`. Publication uses that
+canonical parent. The original selected-input table and earlier results above
+remain historical records. The other eleven selected inputs remain unchanged.
+
+A normal merge completed without source or documentation conflicts. Its only
+inherited changes are the shared client download guard, five client regression
+cases, the existing empty-source task record and its progress entry. Valid
+zero-byte TXT files now reach the browser download flow; negative, fractional,
+nonfinite, oversized and zero-byte non-TXT metadata remain rejected, as does a
+returned body that disagrees with the recorded byte count. Nonempty PDF download,
+owner-bound authorization and browser object-URL cleanup remain covered. The
+existing Writing upload identity and owned-source methods remain intact.
+
+Before this documentation-only completion, combined tree
+`866815b833089038a8d19244c4961d0ec5aaae73` passed these fresh local commands:
+
+```bash
+npm run test --workspace @shuddho/web-editor
+npm run build --workspace @shuddho/web-editor
+npm run build --workspace @rukh/editor
+```
+
+The full frontend run passed **364 tests**, with zero failures, cancellations or
+skips, in 6.226 seconds. Both TypeScript/Vite builds passed; the Writing build
+retains its existing non-failing chunk-size warning. Original logs are
+`/workspace/scratch/27f21944541d/review2-ui-fixed-frontend.log`,
+`/workspace/scratch/27f21944541d/review2-ui-fixed-build.log` and
+`/workspace/scratch/27f21944541d/review2-writing-fixed-build.log`. All executable,
+test and dependency blobs remain unchanged after this documentation update.
+
+Backend, worker, host-policy and CI sources are unchanged by this follow-up;
+their earlier results remain separate evidence and are not claimed as reruns.
+Both complete progress histories are retained in order. The new exact published
+head still requires its own mandatory CI and independent maintainer review.
+Local source checks do not change `SOURCE_ONLY / NO-GO`, hosted qualification,
+release authority or activation status.

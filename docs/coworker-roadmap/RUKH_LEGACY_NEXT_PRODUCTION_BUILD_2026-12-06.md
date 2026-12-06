@@ -65,3 +65,24 @@ uv run --frozen --extra coworker pytest -q -rs tests/test_pr_ci_scope.py tests/t
 | Activated | No |
 
 Independent automated source review checked the complete lock delta, runtime identities, startup cleanup and CI collection. Its Docker context and failed-start cleanup findings were corrected before publication. This is not a submitted human maintainer approval. No new dependency security score, hosted freeze, restored private-data proof, provider measurement, protected holdout judgment or pilot decision is inferred from this build repair.
+
+## Preserve current upstream source before CI
+
+The first published [PR #1061](https://github.com/rumman52/Shuddho/pull/1061) head is `4b3edd810188872206dd8a34b163ab6c074be3a3`, tree `bf248fefa17a8f9fd32178d155c3323bbe956630`, byte-identical to locally tested `bd2fc7d000b97acaa1defe3037bbcb76a761018c`. Its base advanced during publication, so that initial head had a progress-log conflict and no Actions run; no CI pass is claimed for it.
+
+Preserve both freshly reviewed existing inputs in this same bounded branch:
+
+- #1060 `a3f231103770520c381f6e41d0be07fc542797dd`: the deterministic deadline-regression correction. Its production helper stays blob `bf796023a92b3d52e6947f07c3d72b902bd1a695`; the actual body stream still consumes time and bytes before the original 100 ms deadline. Existing real HTTP cancellation and Bangla response cases remain intact.
+- #1058 `80e43f66c785fde44b1266b05ea6e5c792e57e64`: the existing reviewed empty-TXT download fix from #1054 `00e6b85b2fb7374dc2272720e51ad6d1c5ca59cf`, through #1056/#1057. Reuse that source and its five regressions. The exact zero-byte download now matches upload/read/execution behavior while owner authentication, returned-size checks and rejection of invalid or empty non-TXT metadata remain unchanged. Writing's integrated client methods are preserved.
+
+Normal merges conflict only in the progress prefixes and appended integration-task sections. Keep both complete sides and all common history; no production or test conflict requires a replacement implementation. The Next repair's executable, test, lock and workflow blobs remain unchanged. #1058/#1060 readiness changed externally; preserve it and do not treat readiness as an independent approval.
+
+Fresh checks on combined pre-documentation tree `2ee80aef0f59d1b036175d9e08b314e03c87421e`:
+
+```sh
+npm run test --workspace @shuddho/web-editor
+npm run build --workspace @shuddho/web-editor
+npm run build --workspace @rukh/editor
+```
+
+The actual esbuild/frontend runner passed **365 tests / zero failures, cancellations or skips**, in 6.709 seconds. Both TypeScript/Vite builds passed; the existing Writing chunk-size warning remains. Original logs are `verification/next-current-upstream-frontend.log`, `verification/next-current-upstream-editor-build.log` and `verification/next-current-upstream-writing-build.log` in the task workspace's parent scratch directory. Subsequent edits only record this evidence. An independent read-only review found no blocker in either inherited correction. The synchronized published head still needs its own mandatory CI and actual Docker image result; earlier local, original-branch and ancestor results retain their own identities. Exact publication/CI readbacks belong in this PR's evidence ledger without advancing source solely to add run results.
