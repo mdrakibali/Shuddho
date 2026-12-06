@@ -49,6 +49,16 @@ The artifact records:
 
 The actual live planner uses the same `DEEPSEEK_MODEL` value recorded in the artifact.
 
+### Original result consistency
+
+Current planner reports use `live-runtime-v3` or `live-legacy-planner`. New operational input must retain complete unique original case results, matching pass/fail and per-language summaries, and measured token/latency accounting. V3 also retains every original decision and the final completion or expected safe no-tool outcome. Its latency percentiles are calculated over individual decisions, while each case's tokens and latency are their sums.
+
+The report's model inventory and v3 case/decision models must agree with `provider_model`. The v3 evaluator's recorded fallback for an absent or empty decision-model value remains the configured provider model. Actual DeepSeek adapters record that configured model directly.
+
+The verifier reconciles the submitted positive token/cost budgets and blended rate against original usage. It recomputes the rounded micro-USD estimate and effective token limit, checks the configured limits, and rejects a later model call after the token limit was already exhausted. Measured zero tokens or latency remain valid. This establishes accounting consistency, not provider invoice accuracy or operator approval.
+
+Historical full-row planner reports in plain `live` mode remain verifiable without modern summary/model/budget fields. If newer claims are supplied, they must reconcile with the original rows. Scalar-only archives cannot substitute for original results in new operational decisions. Existing historical bundle and scale-reader semantics remain unchanged.
+
 ## Multilingual quality evidence
 
 Live quality evidence now also records the exact source revision and fails before provider calls when no valid revision is available.

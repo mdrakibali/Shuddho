@@ -72,12 +72,12 @@ test("workspace copy persistence verifies an existing exact-content document wit
   const digest = await sha256Hex("existing text", webcrypto);
   let uploads = 0;
   const client = {
-    workspaceManifest: async () => ({ documents: [{ document_id: "doc-1", name: "draft.txt", sha256: digest, available: true }] }),
+    workspaceManifest: async () => ({ documents: [{ document_id: "doc-1", version_id: "version-1", name: "draft.txt", sha256: digest, available: true }] }),
     upload: async () => { uploads += 1; throw new Error("should not upload"); },
     documents: async () => ({ documents: [] }),
   };
   const result = await persistEditorCopy(client, "existing text", "draft.txt", {}, webcrypto);
-  assert.deepEqual(result, { documentId: "doc-1", sha256: digest, name: "draft.txt" });
+  assert.deepEqual(result, { documentId: "doc-1", versionId: "version-1", sha256: digest, name: "draft.txt" });
   assert.equal(uploads, 0);
 });
 
@@ -88,11 +88,11 @@ test("workspace copy retry verifies the accepted upload without creating a dupli
   let verified = false;
   const client = {
     workspaceManifest: async () => ({
-      documents: verified ? [{ document_id: "doc-2", name: "draft.txt", sha256: digest, available: true }] : [],
+      documents: verified ? [{ document_id: "doc-2", version_id: "version-2", name: "draft.txt", sha256: digest, available: true }] : [],
     }),
     upload: async file => {
       uploads += 1;
-      uploaded = { id: "doc-2", filename: file.name };
+      uploaded = { id: "doc-2", version_id: "version-2", filename: file.name };
       return uploaded;
     },
     documents: async () => ({ documents: verified ? [{ id: "doc-2", filename: "draft.txt", state: "available" }] : [] }),
@@ -102,6 +102,31 @@ test("workspace copy retry verifies the accepted upload without creating a dupli
   assert.equal(uploads, 1);
   verified = true;
   const result = await persistEditorCopy(client, "new text", "draft.txt", attempt, webcrypto);
-  assert.deepEqual(result, { documentId: "doc-2", sha256: digest, name: "draft.txt" });
+  assert.deepEqual(result, { documentId: "doc-2", versionId: "version-2", sha256: digest, name: "draft.txt" });
   assert.equal(uploads, 1);
+});
+
+test("workspace save cannot be verified by a filename-only catalog with different bytes", async () => {
+  const client = {
+    workspaceManifest: async () => ({ documents: [] }),
+    upload: async () => ({ id: "doc-3", version_id: "version-3", filename: "draft.txt" }),
+    documents: async () => ({ documents: [{ id: "doc-3", filename: "draft.txt", state: "available", sha256: "a".repeat(64) }] }),
+  };
+  await assert.rejects(persistEditorCopy(client, "exact bytes", "draft.txt", {}, webcrypto), /could not be verified/);
+});
+
+test("save passes the persisted upload key when retrying a response lost after the server commit", async () => {
+  const keys = [];
+  let first = true;
+  const contentHash = await sha256Hex("private draft", webcrypto);
+  const client = {
+    workspaceManifest: async () => ({ documents: first ? [] : [{ document_id: "doc-4", version_id: "version-4", name: "draft.txt", sha256: contentHash, available: true }] }),
+    upload: async (_file, key) => { keys.push(key); first = false; throw new Error("response lost"); },
+    documents: async () => ({ documents: [] }),
+  };
+  const attempt = { uploadKey: "durable-upload-request" };
+  await assert.rejects(persistEditorCopy(client, "private draft", "draft.txt", attempt, webcrypto), /response lost/);
+  const saved = await persistEditorCopy(client, "private draft", "draft.txt", attempt, webcrypto);
+  assert.deepEqual(keys, ["durable-upload-request"]);
+  assert.equal(saved.versionId, "version-4");
 });

@@ -5,13 +5,15 @@
   "type": "module",
   "scripts": {
     "dev": "next dev -p 3000",
-    "build": "tsc -p tsconfig.json --noEmit",
+    "prebuild": "npm run build --workspace @shuddho/shared",
+    "build": "next build",
     "start": "next start -p 3000",
-    "test": "tsc -p tsconfig.json --noEmit"
+    "test": "tsc -p tsconfig.json --noEmit && node --test --test-concurrency=1 test/react-runtime.test.mjs test/postcss-boundaries.test.mjs test/next-postcss-pipeline.test.mjs",
+    "test:production": "node --test test/production.test.mjs"
   },
   "dependencies": {
     "@shuddho/shared": "0.1.0",
-    "next": "^15.1.3",
+    "next": "^15.5.29",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "zustand": "^5.0.2"

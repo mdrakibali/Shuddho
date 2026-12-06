@@ -283,3 +283,106 @@ def test_live_quality_retains_known_tokens_when_latency_evidence_is_invalid(monk
     assert result["total_tokens"] == 10
     assert result["estimated_cost_microusd"] == 10
     assert "invalid_latency_metadata" in result["budget_failures"]
+
+
+@pytest.mark.parametrize("defect", [
+    None, "generation_failed", "generation_error", "model_error", "missing_check",
+    "missing_research_check",
+    "missing_required_terms", "found_forbidden_terms", "empty_path_failures",
+    "consistent_failure", "failure_detail_count",
+])
+def test_live_quality_producer_report_matches_canonical_release_contract(monkeypatch, defect):
+    from live_evaluation_fixtures import identity
+    from scripts.cohort_release_gate import evaluate_release
+    from scripts.coworker_quality_evidence import (
+        QualityEvidenceError, _validate_original_results, validate_live_quality_evidence,
+    )
+    from services.coworker.drafting import DraftResult
+    from test_cohort_release_gate import evidence, rollout
+
+    cases = loaded()
+    honest_failure = defect in {"consistent_failure", "failure_detail_count"}
+    if honest_failure:
+        failing_case = next(case for case in cases if case["skill_id"] == "report_email")
+        missing_term = "SYNTHETIC_REQUIRED_FACT_NOT_IN_THIS_DRAFT"
+        forbidden_term = failing_case["draft"]["report"]["title"]
+        failing_case["required_terms"].extend([missing_term, missing_term])
+        failing_case["forbidden_terms"] = [forbidden_term, forbidden_term]
+        failing_case["empty_paths"] = ["report.title", "report.title"]
+    instances = []
+
+    class RecordedDraftModel:
+        def __init__(self, _settings, skill_id):
+            self.ordinal = len(instances)
+            self.case = cases[self.ordinal]
+            instances.append(self)
+
+        def messages(self, _request, _sources):
+            return [{"role": "user", "content": "synthetic producer parity"}]
+
+        async def generate(self, _messages, _language, _source_ids):
+            return DraftResult(
+                draft=SimpleNamespace(model_dump=lambda: self.case["draft"]),
+                total_tokens=self.ordinal,
+                latency_ms=self.ordinal * 3,
+                model="deepseek-flash", prompt_version="synthetic-v1",
+            )
+
+    monkeypatch.setattr(quality, "DeepSeekDraftModel", RecordedDraftModel)
+    report = asyncio.run(evaluate_live(cases, cost_rate_microusd_per_1k_tokens=1000))
+    assert report["cases"] == report["evaluated_cases"] == len(cases)
+    failure_ids = list(report["failures"])
+    report.update(identity())
+    if honest_failure:
+        report.update(gate_decision="FAIL", failures=failure_ids)
+        assert report["failed"] == 1
+        row = next(row for row in report["results"] if row["id"] == failing_case["id"])
+        assert row["missing_required_terms"] == [missing_term, missing_term]
+        assert row["found_forbidden_terms"] == [forbidden_term, forbidden_term]
+        assert row["empty_path_failures"] == ["report.title", "report.title"]
+        assert row["generation"]["validator_result"] == "failed"
+        assert row["generation"]["error_class"] == "quality_evaluation_failed"
+        if defect == "failure_detail_count":
+            row["missing_required_terms"].append("another missing fact")
+            with pytest.raises(ValueError, match="fact counts.*missing required terms"):
+                _validate_original_results(report)
+        else:
+            # An honestly scored failure is internally consistent evidence;
+            # the public release boundary still requires a clean PASS.
+            _validate_original_results(report)
+        with pytest.raises(QualityEvidenceError, match="did not pass cleanly"):
+            validate_live_quality_evidence(
+                report, release_id=report["release_id"], rollout_sha256="b" * 64,
+                min_pass_rate=1.0, min_fact_recall=1.0,
+                expected_provider_model="deepseek-flash", expected_source_revision="1" * 40,
+            )
+        result = evaluate_release(evidence(), rollout(), quality_evidence=report,
+                                  rollout_sha256="b" * 64)
+        assert result["decision"] == "NO-GO"
+        assert "quality" in result["staging"]["missing"]
+        return
+    assert report["pass_rate"] == report["required_fact_recall"] == 1.0
+    assert validate_live_quality_evidence(
+        report, release_id=report["release_id"], rollout_sha256="b" * 64,
+        min_pass_rate=1.0, min_fact_recall=1.0,
+        expected_provider_model="deepseek-flash", expected_source_revision="1" * 40,
+    )
+    row = report["results"][0]
+    if defect == "generation_failed":
+        row["generation"]["validator_result"] = "failed"
+    elif defect == "generation_error":
+        row["generation"]["error_class"] = "quality_evaluation_failed"
+    elif defect == "model_error":
+        row["model_error"] = "provider_timeout"
+    elif defect == "missing_check":
+        del row["checks"]["required_source_coverage"]
+    elif defect == "missing_research_check":
+        row = next(row for row in report["results"] if row["skill_id"] == "research")
+        del row["checks"]["citation_validation"]
+    elif defect in {"missing_required_terms", "found_forbidden_terms", "empty_path_failures"}:
+        row[defect] = ["synthetic original failure detail"]
+    result = evaluate_release(evidence(), rollout(), quality_evidence=report,
+                              rollout_sha256="b" * 64)
+    assert result["decision"] == ("NO-GO" if defect else "GO_CONTROLLED_COHORT")
+    if defect:
+        assert "quality" in result["staging"]["missing"]

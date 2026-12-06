@@ -4,6 +4,7 @@ import os
 import pytest
 
 from scripts.cohort_release_gate import evaluate_release, load_rollout, validate_rollout
+from live_evaluation_fixtures import model_evidence, quality_evidence
 
 
 BASE_GATES = {
@@ -646,20 +647,7 @@ def test_linkedin_agent_proposal_manifest_fails_closed_on_dependency_or_kill_swi
 
 
 def live_quality(*, rollout_sha256):
-    return {
-        "mode": "live",
-        "release_id": "coworker-cohort-001",
-        "generated_at": "2026-09-24T12:00:00+00:00",
-        "provider_model": "deepseek-flash",
-        "source_revision": "1" * 40,
-        "fixture_sha256": "a" * 64,
-        "rollout_manifest_sha256": rollout_sha256,
-        "gate_decision": "PASS",
-        "failures": [],
-        "gate_failures": [],
-        "pass_rate": 1.0,
-        "required_fact_recall": 1.0,
-    }
+    return quality_evidence(rollout_sha256=rollout_sha256)
 
 
 def test_final_gate_rejects_quality_from_different_rollout():
@@ -686,19 +674,7 @@ def test_final_gate_accepts_rollout_bound_live_quality():
 
 
 def live_model(*, rollout_sha256, model="deepseek-flash", revision="1" * 40):
-    return {
-        "mode": "live",
-        "release_id": "coworker-cohort-001",
-        "generated_at": "2026-09-24T12:00:00+00:00",
-        "provider_model": model,
-        "source_revision": revision,
-        "fixture_sha256": "c" * 64,
-        "rollout_manifest_sha256": rollout_sha256,
-        "gate_decision": "PASS",
-        "failures": [],
-        "gate_failures": [],
-        "pass_rate": 1.0,
-    }
+    return model_evidence(rollout_sha256=rollout_sha256, model=model, revision=revision)
 
 
 def test_final_gate_rejects_quality_from_different_model_or_revision():
