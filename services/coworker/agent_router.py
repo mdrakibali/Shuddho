@@ -328,7 +328,7 @@ _AGENT_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     (
         "report.create",
         "report",
-        ("report", "brief", "summary", "summarize", "summarise", "status update"),
+        ("report", "brief", "summary", "summarize", "summarise", "status update", "প্রতিবেদন", "রিপোর্ট", "সারসংক্ষেপ"),
     ),
     (
         "document.create",

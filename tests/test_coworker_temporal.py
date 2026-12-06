@@ -1183,7 +1183,8 @@ def test_agent_v3_model_failures_retry_within_bound_without_creating_work(
     asyncio.run(scenario())
 
 
-def test_agent_v3_result_aware_decisions_change_next_step_and_verify_completion(container):
+@pytest.mark.parametrize("transient_draft_failure", [False, True])
+def test_agent_v3_result_aware_decisions_change_next_step_and_verify_completion(container, transient_draft_failure):
     async def scenario():
         enabled = replace(
             container.settings,
@@ -1236,8 +1237,21 @@ def test_agent_v3_result_aware_decisions_change_next_step_and_verify_completion(
                     "tool_schema_sha256": "b" * 64,
                 }
 
+        class TransientWorkModel(WorkModel):
+            attempts = 0
+
+            async def generate(self, *args):
+                self.attempts += 1
+                if transient_draft_failure and self.attempts == 1:
+                    raise DraftFailure(
+                        "model_unavailable", "Synthetic transient draft failure.",
+                        retryable=True, total_tokens=3,
+                    )
+                return await super().generate(*args)
+
         planner = ResultAwarePlanner()
-        runner = DocumentRunner(container, WorkModel())
+        model = TransientWorkModel()
+        runner = DocumentRunner(container, model)
         runtime = AgentRuntime(container, runner, planner=planner)
         async with await WorkflowEnvironment.start_time_skipping() as env:
             async with make_worker(env, runner, runtime):
@@ -1256,6 +1270,24 @@ def test_agent_v3_result_aware_decisions_change_next_step_and_verify_completion(
         assert [item["decision"] for item in saved["decisions"]] == ["next_step", "next_step", "complete"]
         assert [step["tool"] for step in saved["steps"]] == ["document.create", "email.draft"]
         assert all(item["receipt"]["status"] == "completed" for item in saved["tool_invocations"])
+        assert model.attempts == (3 if transient_draft_failure else 2)
+        retries = [item for item in saved["checkpoints"] if item["kind"] == "tool_retry"]
+        assert len(retries) == (1 if transient_draft_failure else 0)
+        if transient_draft_failure:
+            assert retries[0]["evidence"] == {"attempt": 2, "error_code": "provider_unavailable"}
+        from sqlalchemy import select
+        from services.coworker.models import Task
+        with container.repository.sessions() as db:
+            tasks = db.scalars(select(Task).where(Task.agent_run_id == run["id"])).all()
+            assert len(tasks) == 2
+            for ordinal, invocation in enumerate(saved["tool_invocations"], 1):
+                task = next(item for item in tasks if item.id == invocation["receipt"]["resource_id"])
+                assert task.idempotency_key == f'agent:{run["id"]}:{ordinal}'
+                assert task.agent_step_id == invocation["step_id"]
+                assert task.state == "completed"
+        assert await runtime.execute_step(run["id"], 1) == {"status": "completed"}
+        assert container.agent.get(owner, run["id"])["tool_invocations"] == saved["tool_invocations"]
+        assert model.attempts == (3 if transient_draft_failure else 2)
         assert "Create a project document, then use the verified result" not in history
         assert "The team completed 12 reviews." not in history
 

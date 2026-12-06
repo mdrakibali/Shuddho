@@ -132,7 +132,49 @@ jobs:
         run: node --test scripts/browser_worker_policy.test.mjs scripts/browser_pinned_proxy.test.mjs
       - name: Build workspaces
         if: needs.pr-base-ancestry.outputs.scope != 'docs'
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
         run: npm run build
+      - name: Verify legacy Next production startup and pages
+        if: needs.pr-base-ancestry.outputs.scope != 'docs'
+        run: npm run test:production --workspace @shuddho/web
+      - name: Build and smoke-test the legacy Next container
+        if: needs.pr-base-ancestry.outputs.scope != 'docs'
+        run: |
+          set -euo pipefail
+          legacy_image="shuddho-legacy-web-ci:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          legacy_container="shuddho-legacy-web-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup_legacy_web() {
+            legacy_status=$?
+            if docker container inspect "$legacy_container" >/dev/null 2>&1; then
+              docker rm --force "$legacy_container" >/dev/null || legacy_status=1
+            fi
+            if docker image inspect "$legacy_image" >/dev/null 2>&1; then
+              docker image rm "$legacy_image" >/dev/null || legacy_status=1
+            fi
+            exit "$legacy_status"
+          }
+          trap cleanup_legacy_web EXIT
+          docker build --file apps/web/Dockerfile --tag "$legacy_image" .
+          docker run --detach --rm --name "$legacy_container" --publish 127.0.0.1::3000 "$legacy_image"
+          legacy_address="$(docker port "$legacy_container" 3000/tcp)"
+          legacy_ready=0
+          for attempt in {1..30}; do
+            if curl --fail --silent --show-error --max-time 2 "http://${legacy_address}/" > /tmp/legacy-web-home.html; then
+              legacy_ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$legacy_ready" -ne 1 ]; then docker logs "$legacy_container"; exit 1; fi
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const html = readFileSync('/tmp/legacy-web-home.html', 'utf8');
+          assert.match(html, /Professional Bangla writing intelligence/);
+          assert.match(html, /আমি  আমি ভাত খাই ।বাংলা ভাষা সুন্দর/);
+          NODE
+          docker exec "$legacy_container" node -e 'const fs = require("node:fs"); const assert = require("node:assert/strict"); assert.ok(fs.readFileSync("/app/apps/web/.next/BUILD_ID", "utf8").trim()); assert.match(fs.readFileSync("/app/apps/web/.next/server/pages/500.html", "utf8"), /Internal Server Error/);'
       - name: Verify frontend rollout manifest
         if: needs.pr-base-ancestry.outputs.scope != 'docs'
         run: |
@@ -204,6 +246,7 @@ jobs:
       # default 30s HTTP timeout on a slow GitHub-hosted runner. Keep the
       # dependency install fail-closed while allowing bounded network slowness.
       UV_HTTP_TIMEOUT: "120"
+      SHUDDHO_FLY_APPARMOR_STATE: /tmp/shuddho-fly-apparmor-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -219,9 +262,62 @@ jobs:
           sudo apt-get update && sudo apt-get install -y
           libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0
           fonts-noto-core fonts-noto-cjk fonts-dejavu-core
-          libreoffice-impress libreoffice-calc poppler-utils
+          libreoffice-impress libreoffice-calc poppler-utils ripgrep
       - name: Install coworker dependencies
         run: uv sync --frozen --group dev --extra coworker
+      - name: Build isolated sandbox worker image
+        run: docker build -f Dockerfile.sandbox-worker -t shuddho-sandbox-worker:ci .
+      - name: Verify host policy attestation and lifecycle without skips
+        run: |
+          command -v apparmor_parser
+          uv run --locked --extra coworker pytest tests/test_sandbox_apparmor_policy.py -q -rs --junitxml=/tmp/fly-apparmor-source.xml
+          uv run --locked python -m scripts.mandatory_test_gate /tmp/fly-apparmor-source.xml --required-module tests.test_sandbox_apparmor_policy
+      - name: Add and attest the exact constrained worker AppArmor profile
+        id: fly_apparmor_load
+        run: |
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -I -S scripts/sandbox_apparmor.py load \
+            --state-dir "$SHUDDHO_FLY_APPARMOR_STATE" > /tmp/fly-apparmor-load.json
+      - name: Qualify isolated Fly Python repository runner without skips
+        env:
+          SHUDDHO_FLY_WORKER_IMAGE: shuddho-sandbox-worker:ci
+          SHUDDHO_REQUIRE_FLY_WORKER_ISOLATION: "true"
+          SHUDDHO_FLY_WORKER_APPARMOR_PROFILE: shuddho-sandbox-worker
+          SHUDDHO_FLY_WORKER_EVIDENCE: /tmp/fly-repository-container-evidence.json
+          SHUDDHO_FLY_STDIO_EVIDENCE: /tmp/fly-stdio-container-evidence.json
+        run: |
+          uv run --locked --extra coworker pytest tests/test_fly_repository_container.py -q -rs --junitxml=/tmp/fly-repository-container.xml
+          uv run --locked python -m scripts.mandatory_test_gate /tmp/fly-repository-container.xml --required-module tests.test_fly_repository_container
+      - name: Read back the exact enforced profile after qualification
+        if: always() && steps.fly_apparmor_load.outcome == 'success'
+        run: |
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -I -S scripts/sandbox_apparmor.py readback \
+            --state-dir "$SHUDDHO_FLY_APPARMOR_STATE" > /tmp/fly-apparmor-after.json
+      - name: Remove the owned container before unloading its exact policy
+        if: always()
+        run: |
+          if [ -f "$SHUDDHO_FLY_APPARMOR_STATE/state.json" ]; then
+            sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -I -S scripts/sandbox_apparmor.py unload \
+              --state-dir "$SHUDDHO_FLY_APPARMOR_STATE" > /tmp/fly-apparmor-cleanup.json
+          fi
+      - name: Keep bounded worker AppArmor diagnostics
+        if: always()
+        run: |
+          sudo dmesg --notime | rg 'apparmor="DENIED".*profile="shuddho-sandbox-worker"' | tail -40 > /tmp/fly-worker-apparmor-denials.log || true
+      - name: Keep Fly isolated runner evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fly-repository-container-evidence
+          path: |
+            /tmp/fly-repository-container.xml
+            /tmp/fly-repository-container-evidence.json
+            /tmp/fly-stdio-container-evidence.json
+            /tmp/fly-apparmor-source.xml
+            /tmp/fly-apparmor-load.json
+            /tmp/fly-apparmor-after.json
+            /tmp/fly-apparmor-cleanup.json
+            ${{ env.SHUDDHO_FLY_APPARMOR_STATE }}/**
+            /tmp/fly-worker-apparmor-denials.log
       # The lightweight Python suite skips SQLAlchemy-dependent cohort health tests.
       # Require the actual health STOP/CONTINUE and rollout-reader regressions with
       # coworker dependencies, and fail if either module was silently skipped.
@@ -476,8 +572,6 @@ jobs:
         run: |
           uv run --extra coworker pytest tests/test_sandbox_worker_lifecycle.py -q -rs --junitxml=/tmp/sandbox-lifecycle.xml
           uv run python -m scripts.mandatory_test_gate /tmp/sandbox-lifecycle.xml --required-module tests.test_sandbox_worker_lifecycle
-      - name: Build isolated sandbox worker image
-        run: docker build -f Dockerfile.sandbox-worker -t shuddho-sandbox-worker:ci .
       - name: Run mandatory transaction safety regressions without skips
         run: |
           uv run --extra coworker pytest tests/test_transaction_chaos_qualification.py tests/test_transaction_chaos_matrix.py tests/test_transaction_execution_boundary_contract.py tests/test_transaction_reconciliation_boundary.py tests/test_transaction_mutation_guard.py -q -rs --junitxml=/tmp/transaction-safety.xml
@@ -551,10 +645,20 @@ jobs:
             tests/test_coworker.py::test_provider_capacity_settings_fail_closed \
             tests/test_sandbox_control_plane.py::test_sandbox_worker_command_is_networkless_minimal_and_fail_closed \
             tests/test_fly_repository_coding.py \
+            tests/test_fly_repository_execution.py \
+            tests/test_fly_repository_worker.py \
+            tests/test_fly_stdio_profile.py \
+            tests/test_fly_stdio_repository.py \
+            tests/test_sandbox_admission_locking.py \
             -q -rs --junitxml=/tmp/fly-repository-coding.xml
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_coworker
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_sandbox_control_plane
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_coding
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_execution
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_repository_worker
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_stdio_profile
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_fly_stdio_repository
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/fly-repository-coding.xml --required-module tests.test_sandbox_admission_locking
       - name: Keep Fly repository coding test evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -565,15 +669,28 @@ jobs:
       # distinct regression module instead of replacing Day 5's test file.
       - name: Qualify Day 4 reviewed multi-turn task admission without skips
         run: |
-          uv run --extra coworker pytest tests/test_conversation_reviewed_briefs.py tests/test_reviewed_task_objective_digest.py -q -rs --junitxml=/tmp/day4-reviewed-task-briefs.xml
+          uv run --extra coworker pytest tests/test_conversation_reviewed_briefs.py tests/test_reviewed_task_objective_digest.py tests/test_rukh_reviewed_journey.py -q -rs --junitxml=/tmp/day4-reviewed-task-briefs.xml
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/day4-reviewed-task-briefs.xml --required-module tests.test_conversation_reviewed_briefs
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/day4-reviewed-task-briefs.xml --required-module tests.test_reviewed_task_objective_digest
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/day4-reviewed-task-briefs.xml --required-module tests.test_rukh_reviewed_journey
       - name: Preserve Day 4 reviewed-brief acceptance evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: day4-reviewed-task-briefs
           path: /tmp/day4-reviewed-task-briefs.xml
+          if-no-files-found: warn
+      - name: Qualify Writing origin and upload retry identities without skips
+        run: |
+          uv run --extra coworker pytest tests/test_writing_roundtrip.py tests/test_writing_roundtrip_postgres.py -q -rs --junitxml=/tmp/writing-roundtrip.xml
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/writing-roundtrip.xml --required-module tests.test_writing_roundtrip
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/writing-roundtrip.xml --required-module tests.test_writing_roundtrip_postgres
+      - name: Preserve Writing roundtrip evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: writing-roundtrip
+          path: /tmp/writing-roundtrip.xml
           if-no-files-found: warn
       - name: Verify durable conversation ownership and PostgreSQL races
         run: |
@@ -761,8 +878,34 @@ jobs:
         run: npm ci
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium --only-shell
+      - name: Build Vite apps for anonymous runtime qualification
+        env:
+          SHUDDHO_BUILD_REVISION: ${{ github.sha }}
+          VITE_COWORKER_ENABLED: "true"
+          VITE_MICROSOFT_ACTIONS_ENABLED: "false"
+          VITE_SUPABASE_URL: ""
+          VITE_SUPABASE_PUBLISHABLE_KEY: ""
+          VITE_API_BASE_URL: "/backend"
+          VITE_COWORKER_API_BASE_URL: "/backend"
+        run: |
+          npm run build --workspace @shuddho/web-editor
+          npm run build --workspace @rukh/coworker
+          npm run build --workspace @rukh/editor
+      - name: Qualify all Vite development and production routes
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          node scripts/vite-app-smoke.mjs --repo . --expected-revision "$GITHUB_SHA" | tee "$RUNNER_TEMP/vite-app-smoke.log"
+      - name: Preserve Vite runtime qualification output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vite-runtime-qualification-${{ github.sha }}
+          path: ${{ runner.temp }}/vite-app-smoke.log
       - name: Qualify Coworker mobile navigation after delayed authentication
         run: node --test apps/web-editor/test/coworker-navigation-browser.test.mjs
+      - name: Qualify Writing round trips through the public application routes
+        run: node --test apps/web-editor/test/writing-roundtrip-browser.test.mjs
       - name: Qualify real Chromium browser-worker network boundary without skips
         run: node --test scripts/browser_worker_chromium.test.mjs
       - uses: actions/setup-python@v5
@@ -880,6 +1023,7 @@ jobs:
         run: |
           uv run --extra coworker pytest \
             tests/test_coworker_postgres.py \
+            tests/test_goal_planner_budget_postgres.py \
             tests/test_cw11_registry.py \
             tests/test_cw11_registry_postgres.py \
             tests/test_cw11_staging_evidence.py \
@@ -893,6 +1037,7 @@ jobs:
             -q -rs --junitxml=/tmp/priority4-postgres18.xml
           for module in \
             tests.test_coworker_postgres \
+            tests.test_goal_planner_budget_postgres \
             tests.test_cw11_registry \
             tests.test_cw11_registry_postgres \
             tests.test_cw11_staging_evidence \

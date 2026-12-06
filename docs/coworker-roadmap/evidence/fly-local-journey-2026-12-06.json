@@ -1,0 +1,62 @@
+{
+  "evidence_scope": "Controlled local services and real Python subprocess; namespace launch substituted; no isolation or hosted qualification",
+  "model": "deterministic test-only planner; no provider call",
+  "github": "read-only synthetic fixture; no external repository mutation",
+  "executor_contract": "bwrap-python311-unittest-v2",
+  "namespace_substituted": true,
+  "network_isolation_observed": false,
+  "filesystem_isolation_observed": false,
+  "original_manifest_sha256": "b8cec279c66304cd9462153cb6d00cc2990d257bea43226fe203378f2485c506",
+  "proposal_id": "a87f6d43-891e-411c-9524-077b483b9d46",
+  "review_sha256": "975f3f5148e18f8757cc31e58c3b07d1be63b760e09d34f6a399b8c64417af61",
+  "repair_attempt": 1,
+  "approval_changed_workspace_bytes": false,
+  "application": {
+    "proposal_id": "a87f6d43-891e-411c-9524-077b483b9d46",
+    "review_sha256": "975f3f5148e18f8757cc31e58c3b07d1be63b760e09d34f6a399b8c64417af61",
+    "applied_revision": 2,
+    "applied_manifest_sha256": "6ca0a8c3cac551d4eeafd2630dc991903d5f3a9d5c49fe5d4b0034faa3eb7ee4"
+  },
+  "failed_run": {
+    "execution_id": "3a1b4916-b164-4633-a7ab-8273fde52d37",
+    "state": "failed",
+    "manifest_sha256": "b8cec279c66304cd9462153cb6d00cc2990d257bea43226fe203378f2485c506",
+    "snapshot_sha256": "1ede1f7b796c7d66a838ad188232a01943b1b61206ed8f7bf42c3c57bdef5d96",
+    "profile": {
+      "version": 1,
+      "profile": "python_unittest",
+      "tests_run": 1,
+      "failures": 1,
+      "errors": 0,
+      "skipped": 0,
+      "outcome": "failed"
+    },
+    "exit_code": 1,
+    "test_result_verified": false,
+    "test_evidence_trust": "untrusted_framework_report",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "22e0c54724d81553c325a0b2282e92e2edcad77826baeface517d3832297c1d4",
+    "private_source_and_scratch_removed_before_completion": true
+  },
+  "rerun": {
+    "execution_id": "b508d7bf-8782-482f-b847-8c2f39caf856",
+    "state": "succeeded",
+    "manifest_sha256": "6ca0a8c3cac551d4eeafd2630dc991903d5f3a9d5c49fe5d4b0034faa3eb7ee4",
+    "snapshot_sha256": "a637389b219595344de4ece98b35f86abb1c07f8721ec7eb8e00b193408bcee9",
+    "profile": {
+      "version": 1,
+      "profile": "python_unittest",
+      "tests_run": 1,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "outcome": "passed"
+    },
+    "exit_code": 0,
+    "test_result_verified": false,
+    "test_evidence_trust": "untrusted_framework_report",
+    "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stderr_sha256": "781a41c7a21ba9075793a5d89b72a0ad3cf12295a9da365779c22aad79ff5608",
+    "private_source_and_scratch_removed_before_completion": true
+  }
+}
