@@ -106,6 +106,19 @@ class FlyRepositoryTestRequest(BaseModel):
 
     expected_revision: int = Field(ge=1)
     patch_proposal_id: str | None = Field(default=None, max_length=36)
+    profile: Literal["python_unittest", "python_stdio_v1"] = "python_unittest"
+    case_manifest_path: str | None = Field(default=None, min_length=1, max_length=512, strict=True)
+
+    @model_validator(mode="after")
+    def exact_profile_input(self):
+        from scripts.fly_stdio_profile import safe_path
+
+        if self.profile == "python_stdio_v1":
+            if not safe_path(self.case_manifest_path):
+                raise ValueError("Select one safe workspace case manifest path")
+        elif self.case_manifest_path is not None:
+            raise ValueError("Only the stdin/stdout profile accepts a case manifest")
+        return self
 
 
 

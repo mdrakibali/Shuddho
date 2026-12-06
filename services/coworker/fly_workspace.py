@@ -8,11 +8,14 @@ from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import select
+from pydantic import ValidationError
 
 from .config import Settings
 from .errors import CoworkerError
+from .fly_code_schemas import FlyWorkspaceFileInput
 from .github_app import safe_repository_path
 from .models import (
+    Account,
     Document,
     DocumentVersion,
     FlyWorkspaceManifest,
@@ -108,37 +111,97 @@ class FlyWorkspaceService:
             raise CoworkerError("fly_repository_not_connected", "Connect a GitHub repository before using Fly coding.", 409)
         return binding
 
-    def _version_record(self, db, owner: str, project_id: str, item):
-        document = db.scalar(select(Document).where(
+    def _version_record(self, db, owner: str, project_id: str, item, *, lock: bool = False):
+        document_query = select(Document).where(
             Document.id == item.document_id,
             Document.owner_id == owner,
             Document.deleted.is_(False),
-        ))
+        )
+        document = db.scalar(document_query.with_for_update().execution_options(populate_existing=True) if lock else document_query)
         if document is None:
             raise CoworkerError("fly_workspace_source_missing", "A saved workspace file is no longer available.", 409)
         workspace = db.scalar(select(Workspace).where(Workspace.owner_id == owner))
         if workspace is None or document.workspace_id != workspace.id:
             raise CoworkerError("fly_workspace_source_owner_mismatch", "A workspace file does not belong to this owner.", 403)
-        version = db.scalar(select(DocumentVersion).where(
+        version_query = select(DocumentVersion).where(
             DocumentVersion.id == item.version_id,
             DocumentVersion.document_id == document.id,
             DocumentVersion.owner_id == owner,
-        ))
+        )
+        version = db.scalar(version_query.with_for_update().execution_options(populate_existing=True) if lock else version_query)
         if version is None or version.state != "uploaded":
             raise CoworkerError("fly_workspace_source_missing", "A saved workspace file version is unavailable.", 409)
         if aware(version.expires_at) <= utcnow():
             raise CoworkerError("fly_workspace_source_expired", "A saved workspace file has expired. Save it again before coding.", 409)
         if version.sha256 != item.sha256 or version.byte_size != item.byte_size:
             raise CoworkerError("fly_workspace_source_changed", "A saved workspace file no longer matches its recorded digest.", 409)
-        linked = db.scalar(select(ProjectResource).where(
+        link_query = select(ProjectResource).where(
             ProjectResource.project_id == project_id,
             ProjectResource.owner_id == owner,
             ProjectResource.resource_type == "document",
             ProjectResource.resource_id == document.id,
-        ))
+        )
+        linked = db.scalar(link_query.with_for_update().execution_options(populate_existing=True) if lock else link_query)
         if linked is None:
             raise CoworkerError("fly_workspace_source_not_linked", "Every Fly workspace file must be linked to this project.", 403)
         return document, version
+
+    def validate_manifest_sources(
+        self, db, owner: str, project_id: str, manifest: FlyWorkspaceManifest,
+        *, lock: bool = False, verify_bytes: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Revalidate exact private inputs at use, within the caller's transaction.
+
+        Callers acquiring locks use account -> project -> manifest before this
+        helper, then document -> version -> project-resource. No GitHub request
+        or credential access occurs here; the source is the pinned private copy.
+        """
+        self._project(db, owner, project_id)
+        if manifest.owner_id != owner or manifest.project_id != project_id:
+            raise CoworkerError("fly_workspace_source_owner_mismatch", "The workspace does not belong to this project.", 403)
+        raw_files = list(manifest.files or [])
+        digest = canonical_sha256({
+            "repository": manifest.repository, "branch": manifest.branch,
+            "commit_sha": manifest.commit_sha, "files": raw_files,
+        })
+        if digest != manifest.sha256:
+            raise CoworkerError("fly_workspace_source_changed", "The workspace no longer matches its recorded digest.", 409)
+        if len(raw_files) > self.settings.fly_max_workspace_files:
+            raise CoworkerError("fly_workspace_file_limit", "The Fly workspace contains too many files.", 413)
+        files, paths, total = [], set(), 0
+        earliest_expiry = None
+        for raw in raw_files:
+            try:
+                item = FlyWorkspaceFileInput.model_validate(raw)
+            except ValidationError as error:
+                raise CoworkerError("fly_workspace_source_changed", "A saved workspace reference is invalid.", 409) from error
+            path = validate_fly_path(item.path)
+            if path in paths:
+                raise CoworkerError("fly_workspace_path_invalid", "Workspace paths must be unique.", 409)
+            paths.add(path)
+            _, version = self._version_record(db, owner, project_id, item, lock=lock)
+            expires_at = aware(version.expires_at)
+            earliest_expiry = min(earliest_expiry, expires_at) if earliest_expiry is not None else expires_at
+            total += version.byte_size
+            if version.byte_size > self.settings.fly_max_workspace_file_bytes:
+                raise CoworkerError("fly_workspace_file_too_large", f"{path} exceeds the per-file workspace limit.", 413)
+            if total > self.settings.fly_max_workspace_bytes:
+                raise CoworkerError("fly_workspace_too_large", "The saved Fly workspace exceeds its size limit.", 413)
+            value = {**raw, "path": path}
+            if verify_bytes:
+                data = self.storage.get(version.object_key, max_bytes=self.settings.fly_max_workspace_file_bytes)
+                if len(data) != item.byte_size or hashlib.sha256(data).hexdigest() != item.sha256:
+                    raise CoworkerError("fly_workspace_object_integrity_failed", "A saved workspace file failed its integrity check.", 409)
+                try:
+                    value["content"] = data.decode("utf-8")
+                except UnicodeDecodeError as error:
+                    raise CoworkerError("fly_workspace_binary_file", "Fly coding currently accepts UTF-8 text files only.", 422) from error
+                if "\x00" in value["content"]:
+                    raise CoworkerError("fly_workspace_binary_file", "Fly coding currently accepts UTF-8 text files only.", 422)
+            files.append(value)
+        if earliest_expiry is not None and earliest_expiry <= utcnow():
+            raise CoworkerError("fly_workspace_source_expired", "A saved workspace file expired during verification.", 409)
+        return files
 
     def read_version(
         self,
@@ -148,6 +211,7 @@ class FlyWorkspaceService:
         *,
         expected_sha256: str | None = None,
         max_bytes: int | None = None,
+        project_id: str | None = None,
     ) -> bytes:
         with self.sessions() as db:
             row = db.execute(
@@ -169,6 +233,12 @@ class FlyWorkspaceService:
                 raise CoworkerError("fly_workspace_source_expired", "A saved workspace file has expired.", 409)
             if expected_sha256 and version.sha256 != expected_sha256:
                 raise CoworkerError("fly_workspace_source_changed", "A saved workspace file digest has changed.", 409)
+            if project_id is not None:
+                self._project(db, owner, project_id)
+                self._version_record(db, owner, project_id, FlyWorkspaceFileInput(
+                    path="source.txt", document_id=document_id, version_id=version_id,
+                    sha256=expected_sha256 or version.sha256, byte_size=version.byte_size,
+                ))
             object_key, digest, size = version.object_key, version.sha256, version.byte_size
         limit = max_bytes or self.settings.fly_max_workspace_file_bytes
         data = self.storage.get(object_key, max_bytes=limit)
@@ -193,41 +263,15 @@ class FlyWorkspaceService:
                     "commit_sha": "",
                     "files": [],
                 }
-            snapshot = {
+            return {
                 "project_id": project_id,
                 "revision": manifest.revision,
                 "sha256": manifest.sha256,
                 "repository": manifest.repository,
                 "branch": manifest.branch,
                 "commit_sha": manifest.commit_sha,
-                "files": list(manifest.files or []),
+                "files": self.validate_manifest_sources(db, owner, project_id, manifest),
             }
-        files = []
-        total = 0
-        for item in snapshot["files"]:
-            path = validate_fly_path(item["path"])
-            content_bytes = self.read_version(
-                owner,
-                item["document_id"],
-                item["version_id"],
-                expected_sha256=item["sha256"],
-                max_bytes=self.settings.fly_max_workspace_file_bytes,
-            )
-            total += len(content_bytes)
-            if total > self.settings.fly_max_workspace_bytes:
-                raise CoworkerError("fly_workspace_too_large", "The saved Fly workspace exceeds its size limit.", 413)
-            try:
-                content = content_bytes.decode("utf-8")
-            except UnicodeDecodeError as error:
-                raise CoworkerError("fly_workspace_binary_file", "Fly coding currently accepts UTF-8 text files only.", 422) from error
-            if "\x00" in content:
-                raise CoworkerError("fly_workspace_binary_file", "Fly coding currently accepts UTF-8 text files only.", 422)
-            files.append({
-                **item,
-                "path": path,
-                "content": content,
-            })
-        return {**snapshot, "files": files}
 
     def sync(self, owner: str, project_id: str, request) -> dict[str, Any]:
         if not self.settings.fly_code_generation_enabled:
@@ -298,28 +342,32 @@ class FlyWorkspaceService:
             "commit_sha": payload.commit_sha,
             "files": files,
         })
-        now = utcnow()
-        retain_until = now + timedelta(seconds=self.settings.fly_workspace_file_ttl_seconds)
         with self.sessions() as db, db.begin():
+            if db.scalar(select(Account).where(Account.id == owner).with_for_update()) is None:
+                raise CoworkerError("account_not_found", "The owner account was not found.", 404)
             self._project(db, owner, project_id, lock=True)
-            self._binding(db, owner, project_id, lock=True)
+            binding = self._binding(db, owner, project_id, lock=True)
+            if payload.repository != binding.full_name or payload.branch != binding.default_branch:
+                raise CoworkerError("fly_workspace_repository_mismatch", "The connected repository changed during workspace sync.", 409)
             manifest = db.scalar(select(FlyWorkspaceManifest).where(
                 FlyWorkspaceManifest.owner_id == owner,
                 FlyWorkspaceManifest.project_id == project_id,
             ).with_for_update())
             current_revision = manifest.revision if manifest else 0
-            if current_revision != payload.expected_revision:
+            same_manifest = manifest is not None and manifest.sha256 == manifest_sha
+            if current_revision != payload.expected_revision and not (same_manifest and payload.expected_revision < current_revision):
                 raise CoworkerError("fly_workspace_revision_conflict", "The Fly workspace changed. Reload it before syncing.", 409)
+            candidate = FlyWorkspaceManifest(
+                owner_id=owner, project_id=project_id, repository=payload.repository,
+                branch=payload.branch, commit_sha=payload.commit_sha, files=files, sha256=manifest_sha,
+            )
+            self.validate_manifest_sources(db, owner, project_id, candidate, lock=True)
+            now = utcnow()
+            retain_until = now + timedelta(seconds=self.settings.fly_workspace_file_ttl_seconds)
             for item in payload.files:
-                version = db.scalar(select(DocumentVersion).where(
-                    DocumentVersion.id == item.version_id,
-                    DocumentVersion.document_id == item.document_id,
-                    DocumentVersion.owner_id == owner,
-                ).with_for_update())
-                if version is None or version.state != "uploaded" or aware(version.expires_at) <= now:
-                    raise CoworkerError("fly_workspace_source_changed", "A saved workspace version changed during sync.", 409)
+                _, version = self._version_record(db, owner, project_id, item, lock=True)
                 version.expires_at = max(aware(version.expires_at), retain_until)
-            if manifest and manifest.sha256 == manifest_sha:
+            if same_manifest:
                 return self._manifest_summary(manifest)
             if manifest is None:
                 manifest = FlyWorkspaceManifest(

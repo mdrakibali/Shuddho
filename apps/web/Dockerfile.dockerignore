@@ -1,0 +1,18 @@
+# The API's root ignore excludes apps. This image needs only these build inputs.
+**
+!package.json
+!package-lock.json
+!tsconfig.base.json
+!apps/
+!apps/*/
+!apps/*/package.json
+!apps/web/**
+!packages/
+!packages/**
+**/node_modules
+**/dist
+**/.next
+**/.git
+**/.env*
+**/*.pem
+**/*.key

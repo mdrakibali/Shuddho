@@ -1262,6 +1262,36 @@ class AgentRepository:
         rate = max(0, int(self.settings.agent_v3_planner_cost_microusd_per_1k_tokens))
         return (max(0, int(tokens)) * rate + 999) // 1000 if rate else 0
 
+    @staticmethod
+    def _goal_planner_tokens_remaining(db, run: AgentRun, *, lock: bool = False) -> int | None:
+        if run.goal_id is None:
+            return None
+        query = select(PersonalGoal).where(
+            PersonalGoal.id == run.goal_id,
+            PersonalGoal.owner_id == run.owner_id,
+        )
+        if lock:
+            # The caller already holds Run -> Account. Goal writers and
+            # admission use Account -> Goal, including their owner FK writes.
+            query = query.with_for_update()
+        goal = db.scalar(query)
+        if goal is None:
+            raise not_found()
+        budget = goal.budget if isinstance(goal.budget, dict) else {}
+        limit = budget.get("max_planner_tokens")
+        if limit is None:
+            return None
+        if type(limit) is not int or limit < 1:
+            raise CoworkerError("goal_planner_budget", "This goal has an invalid planner token budget.", 409)
+        # Reservations never refund on settlement, cancellation or revision.
+        # Do not lock other runs: a contender may hold its run while waiting
+        # for the Account lock that serializes all reservation increments.
+        reserved = db.scalar(select(func.coalesce(func.sum(AgentRun.planner_tokens), 0)).where(
+            AgentRun.owner_id == run.owner_id,
+            AgentRun.goal_id == run.goal_id,
+        ))
+        return max(0, limit - int(reserved))
+
     def reserve_planner(self, run_id: str, reserve_tokens: int) -> dict:
         with self.sessions.begin() as db:
             run = db.scalar(select(AgentRun).where(AgentRun.id == run_id).with_for_update())
@@ -1318,6 +1348,13 @@ class AgentRepository:
                 )
             if db.scalar(select(Account.id).where(Account.id == run.owner_id).with_for_update()) is None:
                 raise not_found()
+            goal_remaining = self._goal_planner_tokens_remaining(db, run, lock=True)
+            if goal_remaining is not None and reserve_tokens > goal_remaining:
+                raise CoworkerError(
+                    "goal_planner_budget",
+                    "This goal reached its cumulative planner token budget.",
+                    429,
+                )
             day = utcnow().date().isoformat()
             daily = db.get(DailyUsage, (run.owner_id, day))
             if daily is None:
@@ -2175,6 +2212,10 @@ class AgentRepository:
             step_count = db.scalar(select(func.count()).select_from(ToolInvocation).where(
                 ToolInvocation.run_id == run.id,
             ))
+            planner_remaining = max(0, self.settings.agent_v3_planner_token_budget - run.planner_tokens)
+            goal_remaining = self._goal_planner_tokens_remaining(db, run)
+            if goal_remaining is not None:
+                planner_remaining = min(planner_remaining, goal_remaining)
             return {
                 "tool_steps_remaining": max(
                     0,
@@ -2184,9 +2225,7 @@ class AgentRepository:
                 "planner_calls_remaining": max(
                     0, self.settings.max_agent_v3_planner_calls - run.planner_calls
                 ),
-                "planner_tokens_remaining": max(
-                    0, self.settings.agent_v3_planner_token_budget - run.planner_tokens
-                ),
+                "planner_tokens_remaining": planner_remaining,
             }
 
     def v3_activity_result(self, run_id: str, activity_key: str) -> dict | None:
@@ -2774,10 +2813,9 @@ class AgentRepository:
                     SandboxExecution.owner_id == run.owner_id,
                     SandboxExecution.state == "succeeded",
                 ).with_for_update(skip_locked=True))
-                # Sandbox worker completion locks execution before session,
-                # whereas an Agent cancellation can lock session first. Do not
-                # block holding the session lock while a concurrent worker
-                # holds the execution lock: skip and retry after it settles.
+                # Session -> Execution matches current sandbox workers. Keep
+                # settlement nonblocking for busy rows, including an older
+                # in-flight worker, and retry after its observation settles.
                 current_source = (invocation.arguments or {}).get("source")
                 if not isinstance(current_source, str) or not current_source:
                     raise CoworkerError(
