@@ -1384,7 +1384,9 @@ export class CoworkerClient {
 
   /** Download a source document through the same-origin owner-authenticated route. */
   async downloadSourceDocument(source: SourceDocument, signal?: AbortSignal): Promise<void> {
-    if (!Number.isSafeInteger(source.byte_size) || source.byte_size < 1 || source.byte_size > MAX_SOURCE_DOCUMENT_BYTES) {
+    const emptyText = source.filename.toLowerCase().endsWith(".txt") && (!source.kind || source.kind === "txt");
+    if (!Number.isSafeInteger(source.byte_size) || source.byte_size < 0 ||
+      (source.byte_size === 0 && !emptyText) || source.byte_size > MAX_SOURCE_DOCUMENT_BYTES) {
       throw new WorkspaceError("This source file exceeds the 8 MB download limit.");
     }
     if (source.sha256 && !/^[a-f0-9]{64}$/i.test(source.sha256)) {
