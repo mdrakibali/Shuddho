@@ -67,9 +67,22 @@ original `/proc/sys/user/max_user_namespaces` path.
 
 ## Verification and operation
 
-CI compiles and loads the exact checked-in AppArmor profile on its disposable
-runner, records its SHA-256, checks its enforced label and the absence of host
-capabilities, and runs `tests/test_fly_repository_container.py` without skips.
+CI compiles and ADD-loads the exact checked-in AppArmor profile on its disposable
+runner. The host helper requires the profile name to be absent, compares the raw
+compiled-policy SHA-256 with the kernel's securityfs hash, and observes global
+AppArmor enabled/enforce state as well as the per-profile mode. It never replaces
+global or existing profiles. A fixed root-owned image entry checks the actual
+label, no-new-privileges, zero host capabilities and a fresh read-only root-owned
+receipt before dispatching the fixed worker or qualifier. Missing evidence stops
+entry. See the [single-profile host contract](../docs/coworker-roadmap/CW10_SINGLE_PROFILE_HOST_ATTESTATION_2026-12-06.md)
+for exact receipt, compatibility and operator requirements.
+
+The host helper persists exact image/container ownership, reconciles lost create
+acknowledgements and removes the owned container by CID before it accepts image
+evidence. Policy unload additionally refuses any retained container using that
+profile, including exited or untracked containers, and refuses a changed kernel
+hash. An uncertain cleanup keeps the policy loaded. The mandatory CI runs
+`tests/test_fly_repository_container.py` without skips.
 Controlled fixtures check positive execution, immutable snapshots, private
 network/environment, unavailable supervisor processes, all writable-mount
 boundaries, process and raw namespace/mount denials, persistence after exec,
