@@ -1,5 +1,93 @@
 # CW-10 / Package 03 — scoped AppArmor image qualification prototype
 
+## Current integration — selected empty-procfs runtime (6 December 2026)
+
+The earlier stacked-profile attempts below remain historical RED evidence. This
+continuation resolves their demonstrated nested-procfs incompatibility by
+integrating #1046's refreshed #1040 runtime instead of broadening a mount rule.
+The final reviewed old head `a33b4ca236ae67c1beb6b40fedefe4da50e448e5`
+failed its real image in [run 47566539464 / job 145819635496](https://github.com/rumman52/Shuddho/actions/runs/47566539464/job/145819635496)
+at `bwrap: Can't mount proc on /newroot/proc: Operation not permitted`.
+That failure is retained; it is not recast as a passing isolation result.
+
+The refreshed #1046 integration parent is
+`049017b055bcba4beb6098eea7782b9542fdb07a`, combining its original
+`5c20ec32b78b399744e3d43b979f279b2bd5b53a` with reviewed #1040
+`5190fc10e8da1832fb4acdaa08125e7d0cd1c1a9`. The worker, existing worker
+regressions and active `infra/sandbox-worker.apparmor` are byte-identical to
+that parent. The entire real-image qualifier is extracted with AST equality,
+including its original nested `worker_identity` evidence. No later functional
+stdio, repository-context, API, schema or capability work is imported.
+
+### Selected enforcement and evidence contract
+
+The active contract is `shuddho-sandbox-apparmor-seccomp-v2`: one enforced
+`shuddho-sandbox-worker` profile, an empty candidate `/proc`, and the parent's
+immutable architecture-checked seccomp launcher before candidate code. It retains
+UID/GID 65532, no-new-privileges, zero host capabilities, private namespaces,
+read-only root/device/devpts mounts, cleared candidate environment, monitored
+scratch and the payload's hard/soft NPROC1. Trusted setup retains its inherited
+host limit under Docker PID64. No worker launch or filter instruction changes.
+
+The old five sources under `infra/apparmor/` remain archival prototype material.
+They are neither copied into the selected image nor compiled/loaded by its
+helper. The selected single policy comes from the reviewed parent unchanged.
+There is no current claim to a three-profile child label or procfs inspection;
+the eight inherited real isolation cases instead directly assert absent procfs,
+raw namespace/mount/process/socket denials, writable boundaries and payload
+resource limits. Legacy execution, failed and zero-test outcomes, timeout,
+cleanup, re-exec filter persistence and failed-filter-setup rejection remain.
+
+The host helper and fixed entry guard reuse the selected-profile implementation
+reviewed at #1055 `0ec481b685cc1148b19af5ebef7547a18e9eb6d8`. Its absent-name
+ADD, exact raw compiled/kernel hashes, global/profile enforce checks, durable
+load/create intents and exact owned-container cleanup are preserved. A fresh
+read-only root-owned receipt and fixed root-owned image scripts are mandatory;
+the entry additionally checks effective, permitted and bounding capabilities
+and the exact UID/GID. Old stacked-profile receipts are rejected. Unknown or
+retained containers and uncertain destruction block policy unload. The single
+legacy qualifier envelope is parsed strictly; extra output envelopes and an
+image-supplied host attestation are rejected, including on cleanup paths.
+
+CI keeps all inherited application and mandatory worker gates. Its old
+replace-based loader is replaced by absent-name ADD/attest/readback/cleanup;
+there is no global profile package installation or policy replacement. The
+explicit image lane remains mandatory and zero-skip. Root owns publication and
+fresh exact-head hosted validation of this combined tree.
+
+### Local verification and remaining boundary
+
+The combined focused run passed **123 tests, zero failures/errors/skips**:
+54 host/policy/parser cases, 63 repository-worker cases and 6 worker-lifecycle
+cases. All three mandatory module assertions passed. The compiler was the
+checksum-verified official Debian AppArmor4.1.0 package, extracted only to a
+local tools directory and used with ABI4.0; no kernel policy was loaded.
+The real image program and embedded Python compile, the workflow parses, all
+non-image CI gates are preserved, and `git diff --check` passes. The active
+worker/policy blobs and parent qualifier AST match the intended parent.
+
+```bash
+SHUDDHO_TEST_APPARMOR_PARSER=/workspace/scratch/27f21944541d/review2-tools/apparmor/root/usr/sbin/apparmor_parser \
+SHUDDHO_TEST_APPARMOR_INCLUDE=/workspace/scratch/27f21944541d/review2-tools/apparmor/root/etc/apparmor.d \
+SHUDDHO_TEST_APPARMOR_FEATURES=/workspace/scratch/27f21944541d/review2-tools/apparmor/root/etc/apparmor.d/abi/4.0 \
+PYTHONPATH=.:tests PYTHONDONTWRITEBYTECODE=1 \
+/workspace/scratch/27f21944541d/shuddho-review-20261206/.venv/bin/python -m pytest \
+  tests/test_sandbox_apparmor_policy.py tests/test_fly_repository_worker.py \
+  tests/test_sandbox_worker_lifecycle.py -q -rs --tb=short -p no:cacheprovider \
+  --junitxml=/tmp/review2-devops-1049-integration.xml
+```
+
+This environment has no Docker daemon; no local real-image execution is claimed.
+The already-green #1040/#1055 evidence supports the selected components but does
+not replace the combined published-head image run. Independent maintainer
+approval, persistent-host policy/launch custody, staging security qualification
+and release authorization remain separate. No hosted policy change, credential,
+deployment, provider action or activation occurred. Status: integrated source,
+local focused checks passed; exact-head image CI and review pending;
+**SOURCE_ONLY / NO-GO** for operated qualification.
+
+## Historical stacked-profile prototype and original attempts
+
 ## Task contract
 
 - Objective: qualify the existing private Python worker image on an AppArmor host without disabling AppArmor or granting host capabilities. Trusted namespace setup and untrusted project execution must have different, monotonic authority.

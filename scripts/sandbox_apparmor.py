@@ -19,10 +19,11 @@ import sys
 import time
 from uuid import uuid4
 
-CONTRACT = "shuddho-sandbox-apparmor-v1"
-SETUP_PROFILE = "shuddho-sandbox-setup-v1"
-PROFILES = (SETUP_PROFILE, "shuddho-sandbox-bwrap-v1", "shuddho-sandbox-payload-v1")
-SOURCE_FILES = PROFILES + ("shuddho-sandbox-runtime.inc", "shuddho-sandbox-setup.inc")
+CONTRACT = "shuddho-sandbox-apparmor-seccomp-v2"
+SETUP_PROFILE = "shuddho-sandbox-worker"
+PROFILES = (SETUP_PROFILE,)
+PROFILE_SOURCES = {SETUP_PROFILE: "sandbox-worker.apparmor"}
+SOURCE_FILES = tuple(PROFILE_SOURCES.values())
 APPARMOR_ROOT = Path("/sys/kernel/security/apparmor")
 APPARMOR_PARAMETERS = Path("/sys/module/apparmor/parameters")
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -85,7 +86,7 @@ def compile_profiles(directory: Path, output: Path, *, parser: str = "apparmor_p
         "kernel": platform.release(),
         "parser": _invoke([parser, "--config-file", "/dev/null", "--version"]).stdout.decode().splitlines()[0]}
     for name in PROFILES:
-        source = snapshot / name
+        source = snapshot / PROFILE_SOURCES[name]
         names = _invoke(command + ["-N", str(source)]).stdout.decode().splitlines()
         if names != [name]:
             raise PolicyError("sandbox_apparmor_unexpected_profile_names")
@@ -124,17 +125,6 @@ def require_profiles_absent(root: Path) -> None:
         raise PolicyError("sandbox_apparmor_profile_already_loaded")
 
 
-def _features(root: Path) -> dict[str, bool]:
-    try:
-        features = {name: (root / "features" / "domain" / name).read_text().strip() == "yes"
-            for name in ("stack", "post_nnp_subset")}
-    except OSError as error:
-        raise PolicyError("sandbox_apparmor_required_features_missing") from error
-    if not all(features.values()):
-        raise PolicyError("sandbox_apparmor_required_features_missing")
-    return features
-
-
 def _host_enforcement() -> dict:
     # Per-profile mode/labels do not override the kernel's global complain mode.
     # Observe these root-controlled parameters; never alter global host policy.
@@ -167,12 +157,11 @@ def _verified_record(folder: Path, expected: dict) -> dict:
 def verify_kernel_policy(root: Path, manifest: dict) -> dict:
     if manifest.get("version") != CONTRACT or set(manifest.get("profiles", {})) != set(PROFILES):
         raise PolicyError("sandbox_apparmor_manifest_invalid")
-    features = _features(root)
     folders = _profile_directories(root)
     if set(folders) != set(PROFILES):
         raise PolicyError("sandbox_apparmor_required_profile_missing")
     records = {name: _verified_record(folders[name], manifest["profiles"][name]) for name in PROFILES}
-    return dict(manifest, profiles=records, features=features, observed_at=time.time(), **_host_enforcement())
+    return dict(manifest, profiles=records, observed_at=time.time(), **_host_enforcement())
 
 
 def _write_json(path: Path, value: dict) -> None:
@@ -218,7 +207,6 @@ def _state(state: Path) -> dict:
 def load_profiles(directory: Path, state: Path, *, parser: str) -> dict:
     _require_disposable_ci()
     _host_enforcement()
-    _features(APPARMOR_ROOT)
     require_profiles_absent(APPARMOR_ROOT)
     # Refuse a pre-existing path, including a symlink. Root owns every compiled
     # byte and receipt used after this point; no pre-existing policy is replaced.
@@ -353,9 +341,13 @@ def run_container(state: Path, image: str) -> dict:
         _write_json(state / "state.json", manifest)
         result = _docker(["start", "--attach", container_id], timeout=90)
         try:
-            report = json.loads(result.stdout.decode().strip().splitlines()[-1])
-            if not isinstance(report, dict):
+            # Candidate output is captured by the worker; only the fixed
+            # qualifier emits this single host-visible evidence envelope.
+            reports = [json.loads(line) for line in result.stdout.decode().splitlines() if line.strip()]
+            if (len(reports) != 1 or not isinstance(reports[0], dict)
+                    or "host_enforcement" in reports[0] or "stdio_evidence" in reports[0]):
                 raise ValueError
+            report = reports[0]
         except (IndexError, ValueError, UnicodeError) as error:
             raise PolicyError("sandbox_apparmor_image_report_invalid") from error
     finally:
@@ -390,7 +382,7 @@ def unload_profiles(state: Path, *, parser: str) -> dict:
         # Parse the immutable single-profile snapshot for removal. Neither a
         # wildcard nor the system docker-default policy is ever submitted.
         _invoke([parser, "--config-file", "/dev/null", "-K", "-R", "-I", str(state / "sources"),
-            str(state / "sources" / name)])
+            str(state / "sources" / PROFILE_SOURCES[name])])
         if name in _profile_directories(APPARMOR_ROOT):
             raise PolicyError("sandbox_apparmor_cleanup_failed")
         if name in manifest["loaded"]:
@@ -407,7 +399,7 @@ def unload_profiles(state: Path, *, parser: str) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("compile", "load", "readback", "run", "unload"))
-    parser.add_argument("--policy-dir", type=Path, default=Path(__file__).resolve().parents[1] / "infra" / "apparmor")
+    parser.add_argument("--policy-dir", type=Path, default=Path(__file__).resolve().parents[1] / "infra")
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--parser", default=shutil.which("apparmor_parser") or "/usr/sbin/apparmor_parser")
     parser.add_argument("--image")

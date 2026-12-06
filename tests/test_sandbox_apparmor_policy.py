@@ -17,7 +17,7 @@ from scripts import sandbox_apparmor as policy
 from scripts import sandbox_entrypoint as entry
 
 
-POLICY_DIR = Path(__file__).resolve().parents[1] / "infra" / "apparmor"
+POLICY_DIR = Path(__file__).resolve().parents[1] / "infra"
 
 
 @pytest.fixture
@@ -30,7 +30,6 @@ def receipt():
             "kernel_raw_sha256": hashlib.sha256(name.encode()).hexdigest(),
             "mode": "enforce",
         } for name in policy.PROFILES},
-        "features": {"stack": True, "post_nnp_subset": True},
         "apparmor_enabled": True,
         "global_mode": "enforce",
         "observed_at": time.time(),
@@ -40,10 +39,6 @@ def receipt():
 @pytest.fixture
 def kernel_tree(tmp_path, receipt, monkeypatch):
     root = tmp_path / "apparmor"
-    for feature in ("stack", "post_nnp_subset"):
-        target = root / "features" / "domain" / feature
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("yes\n")
     for index, (name, record) in enumerate(receipt["profiles"].items()):
         target = root / "policy" / "profiles" / f"{name}.{index}"
         target.mkdir(parents=True)
@@ -61,10 +56,9 @@ def kernel_tree(tmp_path, receipt, monkeypatch):
 def test_readback_requires_actual_enforced_kernel_bytes(kernel_tree, receipt):
     actual = policy.verify_kernel_policy(kernel_tree, receipt)
     assert actual["profiles"] == receipt["profiles"]
-    assert actual["features"] == {"stack": True, "post_nnp_subset": True}
 
 
-@pytest.mark.parametrize("corruption", ["missing", "complain", "wrong_hash", "no_hash", "no_stack", "no_nnp"])
+@pytest.mark.parametrize("corruption", ["missing", "complain", "wrong_hash", "no_hash"])
 def test_kernel_readback_rejects_missing_or_different_policy(kernel_tree, receipt, corruption):
     folder = next((kernel_tree / "policy" / "profiles").iterdir())
     if corruption == "missing":
@@ -75,9 +69,6 @@ def test_kernel_readback_rejects_missing_or_different_policy(kernel_tree, receip
         (folder / "raw_sha256").write_text("0" * 64)
     elif corruption == "no_hash":
         (folder / "raw_sha256").unlink()
-    else:
-        feature = "stack" if corruption == "no_stack" else "post_nnp_subset"
-        (kernel_tree / "features" / "domain" / feature).write_text("no\n")
     with pytest.raises(policy.PolicyError):
         policy.verify_kernel_policy(kernel_tree, receipt)
 
@@ -154,7 +145,7 @@ def test_kernel_add_with_lost_acknowledgement_is_reconciled_before_cleanup(monke
 
 def test_cli_refuses_host_load_before_creating_state(tmp_path):
     state = tmp_path / "never-created"
-    result = subprocess.run([sys.executable, str(POLICY_DIR.parents[1] / "scripts" / "sandbox_apparmor.py"),
+    result = subprocess.run([sys.executable, str(POLICY_DIR.parent / "scripts" / "sandbox_apparmor.py"),
         "load", "--state-dir", str(state)], capture_output=True, text=True,
         env=dict(os.environ, GITHUB_ACTIONS="false"), timeout=5, check=False)
     assert result.returncode == 1
@@ -165,7 +156,7 @@ def test_cli_refuses_host_load_before_creating_state(tmp_path):
 def check_entry(receipt, **changes):
     inputs = {
         "label": policy.SETUP_PROFILE + " (enforce)",
-        "status": "NoNewPrivs:\t1\nCapEff:\t0000000000000000\n",
+        "status": "NoNewPrivs:\t1\nCapEff:\t0000000000000000\nCapPrm:\t0\nCapBnd:\t0\n",
         "mountinfo": "29 20 0:1 /receipt /run/shuddho-sandbox/apparmor.json ro,relatime - tmpfs tmpfs rw\n",
         "receipt": receipt,
         "expected_sources": policy.source_hashes(POLICY_DIR),
@@ -192,12 +183,20 @@ def test_entry_rejects_missing_privilege_controls(receipt, status):
         check_entry(receipt, status=status)
 
 
-@pytest.mark.parametrize("corruption", ["source", "kernel_hash", "mode", "global_mode", "profile", "feature", "stale", "future"])
+@pytest.mark.parametrize("field", ["CapPrm", "CapBnd"])
+def test_entry_requires_permitted_and_bounding_capabilities_dropped(receipt, field):
+    fields = {"NoNewPrivs": "1", "CapEff": "0", "CapPrm": "0", "CapBnd": "0"}
+    fields[field] = "1"
+    with pytest.raises(policy.PolicyError, match="privilege_controls_required"):
+        check_entry(receipt, status="\n".join(f"{name}:\t{value}" for name, value in fields.items()))
+
+
+@pytest.mark.parametrize("corruption", ["source", "kernel_hash", "mode", "global_mode", "profile", "legacy_contract", "stale", "future"])
 def test_profile_name_alone_or_stale_receipt_never_authorizes_entry(receipt, corruption):
     receipt = copy.deepcopy(receipt)
     first = receipt["profiles"][policy.SETUP_PROFILE]
     if corruption == "source":
-        receipt["sources"][policy.PROFILES[0]] = "0" * 64
+        receipt["sources"][policy.SOURCE_FILES[0]] = "0" * 64
     elif corruption == "kernel_hash":
         first["kernel_raw_sha256"] = "0" * 64
     elif corruption == "mode":
@@ -206,8 +205,8 @@ def test_profile_name_alone_or_stale_receipt_never_authorizes_entry(receipt, cor
         receipt["global_mode"] = "complain"
     elif corruption == "profile":
         receipt["profiles"].pop(policy.PROFILES[-1])
-    elif corruption == "feature":
-        receipt["features"]["stack"] = False
+    elif corruption == "legacy_contract":
+        receipt["version"] = "shuddho-sandbox-apparmor-v1"
     else:
         receipt["observed_at"] += -600 if corruption == "stale" else 600
     with pytest.raises(policy.PolicyError):
@@ -238,14 +237,14 @@ def test_failed_entry_never_executes_worker(monkeypatch, capsys):
 
 
 def test_actual_image_entry_fails_without_verified_host_mount():
-    result = subprocess.run([sys.executable, "-I", "-S", str(POLICY_DIR.parents[1] / "scripts" / "sandbox_entrypoint.py")],
+    result = subprocess.run([sys.executable, "-I", "-S", str(POLICY_DIR.parent / "scripts" / "sandbox_entrypoint.py")],
         capture_output=True, text=True, timeout=5, check=False)
     assert result.returncode == 78
     assert "error" in json.loads(result.stderr)
     assert not result.stdout
 
 
-def test_all_three_real_profiles_compile_without_downgraded_rules(tmp_path):
+def test_selected_real_profile_compiles_without_downgraded_rules(tmp_path):
     parser = os.environ.get("SHUDDHO_TEST_APPARMOR_PARSER") or shutil.which("apparmor_parser")
     if not parser:
         pytest.skip("AppArmor parser is required in the mandatory profile qualification lane")
@@ -273,7 +272,7 @@ def test_compilation_uses_same_uncompressed_bytes_as_kernel_hash(monkeypatch, tm
         elif "--help" in command:
             output = b"--zstd-compress-level" if modern else b"--stdout"
         elif "-N" in command:
-            output = Path(command[-1]).name.encode() + b"\n"
+            output = policy.PROFILES[0].encode() + b"\n"
         else:
             assert "-S" in command
             if not modern:
@@ -294,7 +293,7 @@ def test_compilation_refuses_compressed_parser_output_even_if_raw_was_requested(
         elif "--help" in command:
             output = b"--zstd-compress-level"
         elif "-N" in command:
-            output = Path(command[-1]).name.encode() + b"\n"
+            output = policy.PROFILES[0].encode() + b"\n"
         else:
             output = b"\x01\x03\x00\x00\x00\x00\x00\x00\x28\xb5\x2f\xfdcompressed"
         return subprocess.CompletedProcess(command, 0, stdout=output, stderr=b"")
@@ -303,7 +302,7 @@ def test_compilation_refuses_compressed_parser_output_even_if_raw_was_requested(
         policy.compile_profiles(POLICY_DIR, tmp_path / "compiled", parser="controlled-parser")
 
 
-def container_double(monkeypatch, tmp_path, receipt, *, lost="", remove_fails=False):
+def container_double(monkeypatch, tmp_path, receipt, *, lost="", remove_fails=False, stdout=None):
     """Real host lifecycle functions with only Docker/kernel observation faked."""
     state = tmp_path / "state"
     state.mkdir()
@@ -327,7 +326,7 @@ def container_double(monkeypatch, tmp_path, receipt, *, lost="", remove_fails=Fa
             containers[container_id]["running"] = True
             if lost == "start":
                 raise policy.PolicyError("docker response uncertain")
-            output = b'{"cleanup":"verified"}\n'
+            output = stdout if stdout is not None else b'{"cleanup":"verified"}\n'
         elif arguments[0] == "ps":
             output = "\n".join(containers).encode()
         elif arguments[0] == "inspect":
@@ -374,8 +373,42 @@ def test_successful_image_evidence_requires_destroyed_container_and_live_readbac
     state, containers, commands = container_double(monkeypatch, tmp_path, receipt)
     report = policy.run_container(state, "controlled-image:ci")
     assert not containers
+    assert report["cleanup"] == "verified"
     assert report["host_enforcement"]["container_id"] == "c" * 64
     assert report["host_enforcement"]["container_removed"] is True
     assert report["host_enforcement"]["policy"] == receipt
     create = next(command for command in commands if command[0] == "create")
     assert "--privileged" not in create and "--cap-add" not in create and "apparmor=unconfined" not in create
+
+
+@pytest.mark.parametrize("stdout", [
+    b'',
+    b'{"cleanup":"verified"}\n{}\n',
+    b'null\n',
+    b'{"host_enforcement":{"container_removed":true}}\n',
+    b'{"stdio_evidence":{}}\n',
+    b'not-json\n',
+])
+def test_image_reports_must_match_fixed_qualifier_and_cannot_supply_host_attestation(monkeypatch, tmp_path, receipt, stdout):
+    state, containers, commands = container_double(monkeypatch, tmp_path, receipt, stdout=stdout)
+    with pytest.raises(policy.PolicyError, match="image_report_invalid"):
+        policy.run_container(state, "controlled-image:ci")
+    assert not containers
+    assert ["rm", "--force", "c" * 64] in commands
+    assert not (state / "run.json").exists()
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_untracked_policy_container_prevents_unload_even_when_exited(monkeypatch, tmp_path, receipt, running):
+    state, containers, commands = container_double(monkeypatch, tmp_path, receipt)
+    container_id = "e" * 64
+    containers[container_id] = {"id": container_id, "name": "/another-container",
+        "profile": policy.SETUP_PROFILE, "labels": {}, "image": "sha256:" + "d" * 64,
+        "running": running}
+    invoked = []
+    monkeypatch.setattr(policy, "_invoke", lambda command: invoked.append(command))
+    with pytest.raises(policy.PolicyError, match="container_still_exists"):
+        policy.unload_profiles(state, parser="not-a-parser")
+    assert invoked == []
+    assert container_id in containers
+    assert not any(command[0] == "rm" for command in commands)

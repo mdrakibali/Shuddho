@@ -26,7 +26,8 @@ def validate_enforcement(*, label: str, status: str, mountinfo: str, receipt: di
         raise policy.PolicyError("sandbox_apparmor_setup_label_required")
     fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
     try:
-        if fields.get("NoNewPrivs", "").strip() != "1" or int(fields.get("CapEff", "invalid"), 16) != 0:
+        if (fields.get("NoNewPrivs", "").strip() != "1"
+                or any(int(fields.get(name, "invalid"), 16) != 0 for name in ("CapEff", "CapPrm", "CapBnd"))):
             raise ValueError
     except ValueError:
         raise policy.PolicyError("sandbox_apparmor_privilege_controls_required") from None
@@ -35,8 +36,6 @@ def validate_enforcement(*, label: str, status: str, mountinfo: str, receipt: di
         raise policy.PolicyError("sandbox_apparmor_readonly_receipt_required")
     if not isinstance(receipt, dict) or receipt.get("version") != policy.CONTRACT or receipt.get("sources") != expected_sources:
         raise policy.PolicyError("sandbox_apparmor_source_receipt_mismatch")
-    if receipt.get("features") != {"stack": True, "post_nnp_subset": True}:
-        raise policy.PolicyError("sandbox_apparmor_features_required")
     if receipt.get("apparmor_enabled") is not True or receipt.get("global_mode") != "enforce":
         raise policy.PolicyError("sandbox_apparmor_global_enforcement_required")
     profiles = receipt.get("profiles")
@@ -61,6 +60,8 @@ def _root_owned_regular(path: Path) -> None:
 
 
 def check_image_environment() -> None:
+    if (os.geteuid(), os.getegid()) != (65532, 65532):
+        raise policy.PolicyError("sandbox_apparmor_worker_identity_required")
     for filename in ("sandbox_entrypoint.py", "sandbox_apparmor.py", "sandbox_worker.py", "sandbox_image_qualification.py"):
         _root_owned_regular(IMAGE_ROOT / filename)
     for filename in policy.SOURCE_FILES:
