@@ -36,6 +36,41 @@ _SECOND = re.compile(r"\b(?:second|2nd)\s+(?:option|structure|one)\b", re.I)
 _OPTION_TWO = re.compile(r"(?:\b(?:option|structure)\s*(?:2|two|second)\b|(?:^|\n)\s*2[.)])", re.I)
 _TWO_PAGE = re.compile(r"\b(?:two[- ]page|2[- ]page|two pages|2 pages)\b", re.I)
 _BRITISH = re.compile(r"\b(?:british english|uk english)\b", re.I)
+_PAGE_CONTEXT = re.compile(r"\b(?:pages?|length|longer|shorter)\b|পৃষ্ঠা|পাতা|দৈর্ঘ্য", re.I)
+_LANGUAGE_CONTEXT = re.compile(
+    r"\b(?:english|language|bangla|bengali|spelling|dialect|locale|american|british)\b|বাংলা|ইংরেজি|ভাষা|বানান", re.I)
+_REVISED_CONSTRAINT = re.compile(
+    r"\b(?:no|not|without|ignore|drop|remove|forget|cancel|replace|instead|change|revise|adjust|switch|actually)\b"
+    r"|\bmake\s+(?:it|that|this|them)\b|বাদ|নয়|নয়|পরিবর্তে", re.I)
+_RESET_CONSTRAINTS = re.compile(
+    r"\b(?:start (?:over|afresh)|(?:ignore|forget|discard|drop|remove|cancel|replace)\b"
+    r"[^.\n;]{0,80}\b(?:all|previous|earlier|prior|above))\b|(?:আগের|পূর্বের)[^।\n]{0,60}(?:বাদ|বাতিল)", re.I)
+
+
+def _retain_preference(history, context_pattern, preference_pattern):
+    """Only repair an unambiguous preference in its latest user-authored turn.
+
+    This is a conservative fallback, not a natural-language parser: if a later
+    turn revisits that requirement, the model and explicit review must resolve
+    it. Assistant suggestions must never become user constraints.
+    """
+    for turn in reversed(history):
+        text = turn["text"]
+        # A later correction can refer back without spelling out its category
+        # ("make it four instead"). Leave those references for the model/review
+        # rather than resurrecting any older deterministic preference.
+        if _RESET_CONSTRAINTS.search(text) or _REVISED_CONSTRAINT.search(text):
+            return False
+        mentions = list(context_pattern.finditer(text))
+        if mentions:
+            preferences = list(preference_pattern.finditer(text))
+            # A competing requirement in the same turn also supersedes an
+            # earlier phrase. Ambiguous prose belongs in the explicit review,
+            # not an automatically restored constraint.
+            return bool(preferences) and all(
+                any(preference.start() <= mention.start() and mention.end() <= preference.end()
+                    for preference in preferences) for mention in mentions)
+    return False
 
 class ConversationTaskBriefService:
     def __init__(self, sessions, settings, planner=None):
@@ -72,11 +107,21 @@ class ConversationTaskBriefService:
             for pin in row.selected_sources or []:
                 if isinstance(pin, dict) and isinstance(pin.get("resource_id"), str):
                     known[pin["resource_id"]] = pin
-        history = [{"message_id": row.id, "sequence": row.sequence, "text": row.text[:1800],
+        history = []
+        for row in rows[-MAX_RELEVANT_MESSAGE_IDS:]:
+            turn = {"message_id": row.id, "sequence": row.sequence, "text": row.text,
                     "source_ids": [pin["resource_id"] for pin in (row.selected_sources or [])
-                                   if isinstance(pin, dict) and "resource_id" in pin]} for row in rows[-12:]]
-        while sum(len(item["text"]) for item in history) > 18000:
-            history.pop(0)
+                                   if isinstance(pin, dict) and "resource_id" in pin]}
+            reply = row.assistant_reply
+            if (isinstance(reply, dict) and reply.get("state") == "completed"
+                    and isinstance(reply.get("text"), str) and reply["text"].strip()
+                    and not row.selected_sources and not reply.get("sources")):
+                # Same boundary as ordinary chat: historical grounded replies
+                # may contain revoked private excerpts. Only an ungrounded,
+                # completed reply is reusable proposal context. The reviewed
+                # resolved brief, not this model text, is admitted to the worker.
+                turn["assistant_reply"] = reply["text"]
+            history.append(turn)
         return history, known
 
     @staticmethod
@@ -186,9 +231,15 @@ class ConversationTaskBriefService:
             history.pop(0)
             body = task_brief_body(history, source_ids)
         if len(body.encode("utf-8")) > TASK_BRIEF_MAX_CONTEXT_BYTES:
-            raise PlannerFailure("task_brief_context_limit", "Conversation context too large.")
+            raise CoworkerError(
+                "task_brief_context_limit",
+                "The latest conversation turn is too long for a task brief. Shorten it before reviewing.",
+                422,
+            )
         if history and _SECOND.search(history[-1]["text"]):
-            if not _OPTION_TWO.search("\n".join(item["text"] for item in history[:-1])):
+            prior_options = "\n".join(
+                item["text"] + "\n" + item.get("assistant_reply", "") for item in history[:-1])
+            if not _OPTION_TWO.search(prior_options):
                 return {"state": "needs_input", "question": "Which second option or structure do you mean?",
                         "brief": None, "canonical_digest": None}
         lease_id = str(uuid4())
@@ -223,14 +274,13 @@ class ConversationTaskBriefService:
         # Bind all actual proposal turns, including earlier constraints that
         # trusted code may retain even when the model omits them.
         brief = brief.model_copy(update={"relevant_message_ids": [UUID(identifier) for identifier in offered_message_ids]})
-        prior = "\n".join(item["text"] for item in history[:-1])
-        latest = history[-1]["text"] if history else ""
         constraints = list(brief.constraints)
-        if (_TWO_PAGE.search(prior) and not re.search(r"\b(?:one|1|three|3)\s+pages?\b", latest, re.I)
-                and not any(_TWO_PAGE.search(item) for item in constraints)):
+        if (_retain_preference(history, _PAGE_CONTEXT, _TWO_PAGE)
+                and not any(_PAGE_CONTEXT.search(item) for item in constraints)):
             constraints.append("Maximum two pages")
-        if (_BRITISH.search(prior) and not re.search(r"\b(?:american|us)\s+english\b", latest, re.I)
-                and not any(_BRITISH.search(item) for item in constraints)):
+        if (_retain_preference(history, _LANGUAGE_CONTEXT, _BRITISH)
+                and brief.output_language.lower() in {"auto", "en", "en-gb"}
+                and not any(_LANGUAGE_CONTEXT.search(item) for item in constraints)):
             constraints.append("Use British English")
         if constraints != brief.constraints:
             brief = brief.model_copy(update={"constraints": constraints})

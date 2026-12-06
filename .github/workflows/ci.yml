@@ -564,15 +564,28 @@ jobs:
       # distinct regression module instead of replacing Day 5's test file.
       - name: Qualify Day 4 reviewed multi-turn task admission without skips
         run: |
-          uv run --extra coworker pytest tests/test_conversation_reviewed_briefs.py tests/test_reviewed_task_objective_digest.py -q -rs --junitxml=/tmp/day4-reviewed-task-briefs.xml
+          uv run --extra coworker pytest tests/test_conversation_reviewed_briefs.py tests/test_reviewed_task_objective_digest.py tests/test_rukh_reviewed_journey.py -q -rs --junitxml=/tmp/day4-reviewed-task-briefs.xml
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/day4-reviewed-task-briefs.xml --required-module tests.test_conversation_reviewed_briefs
           uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/day4-reviewed-task-briefs.xml --required-module tests.test_reviewed_task_objective_digest
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/day4-reviewed-task-briefs.xml --required-module tests.test_rukh_reviewed_journey
       - name: Preserve Day 4 reviewed-brief acceptance evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: day4-reviewed-task-briefs
           path: /tmp/day4-reviewed-task-briefs.xml
+          if-no-files-found: warn
+      - name: Qualify Writing origin and upload retry identities without skips
+        run: |
+          uv run --extra coworker pytest tests/test_writing_roundtrip.py tests/test_writing_roundtrip_postgres.py -q -rs --junitxml=/tmp/writing-roundtrip.xml
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/writing-roundtrip.xml --required-module tests.test_writing_roundtrip
+          uv run --extra coworker python -m scripts.mandatory_test_gate /tmp/writing-roundtrip.xml --required-module tests.test_writing_roundtrip_postgres
+      - name: Preserve Writing roundtrip evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: writing-roundtrip
+          path: /tmp/writing-roundtrip.xml
           if-no-files-found: warn
       - name: Verify durable conversation ownership and PostgreSQL races
         run: |
@@ -762,6 +775,8 @@ jobs:
         run: npx playwright install --with-deps chromium --only-shell
       - name: Qualify Coworker mobile navigation after delayed authentication
         run: node --test apps/web-editor/test/coworker-navigation-browser.test.mjs
+      - name: Qualify Writing round trips through the public application routes
+        run: node --test apps/web-editor/test/writing-roundtrip-browser.test.mjs
       - name: Qualify real Chromium browser-worker network boundary without skips
         run: node --test scripts/browser_worker_chromium.test.mjs
       - uses: actions/setup-python@v5

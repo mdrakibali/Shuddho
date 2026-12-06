@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { type AgentRun, type CoworkerClient } from "./client";
+import { useEffect, useRef, useState } from "react";
+import { isTextArtifact, type AgentRun, type Artifact, type CoworkerClient } from "./client";
 
 const states: Record<string, string> = {
   queued: "Queued", planning: "Planning", running: "Working", awaiting_approval: "Approval needed",
@@ -7,27 +7,107 @@ const states: Record<string, string> = {
   partially_completed: "Partially completed", waiting_for_user: "Your input is needed", waiting_for_approval: "Approval needed",
 };
 const stopped = new Set(["completed", "failed", "cancelled", "needs_input", "blocked"]);
+const resourceId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function validOutputFile(artifact: Artifact): boolean {
+  return Boolean(artifact && typeof artifact.id === "string" && resourceId.test(artifact.id)
+    && typeof artifact.filename === "string" && artifact.filename.trim()
+    && typeof artifact.content_type === "string" && artifact.content_type.trim()
+    && Number.isSafeInteger(artifact.byte_size) && artifact.byte_size > 0
+    && typeof artifact.sha256 === "string" && /^[a-f0-9]{64}$/i.test(artifact.sha256));
+}
+
+/** Resolve only persisted task receipts; model summaries never supply file links. */
+function RunOutputFiles({ client, run }: { client: CoworkerClient; run: AgentRun }) {
+  const taskIds = [...new Set((run.cancel_requested || run.state === "cancelled" ? [] : run.tool_results ?? [])
+    .filter(result => result.status === "completed" && result.resource_type === "task"
+      && typeof result.resource_id === "string" && resourceId.test(result.resource_id))
+    .map(result => result.resource_id as string))];
+  const selection = JSON.stringify([run.id, taskIds]);
+  const [revision, setRevision] = useState(0);
+  const scope = `${selection}:${revision}`;
+  const generation = useRef(0);
+  const [snapshot, setSnapshot] = useState<{ scope: string; client: CoworkerClient; files: Artifact[]; loading: boolean; unavailable: boolean } | null>(null);
+  const [download, setDownload] = useState({ scope: "", id: "", error: "" });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const request = ++generation.current;
+    setSnapshot({ scope, client, files: [], loading: taskIds.length > 0, unavailable: false });
+    if (taskIds.length > 0) void (async () => {
+      const results = await Promise.allSettled(taskIds.map(async id => {
+        const task = await client.task(id, controller.signal);
+        if (task.id !== id || !["completed", "needs_input"].includes(task.state)
+          || !Array.isArray(task.artifacts) || !task.artifacts.every(validOutputFile)
+          || new Set(task.artifacts.map(artifact => artifact.id)).size !== task.artifacts.length) {
+          throw new Error("Task files could not be verified.");
+        }
+        return task.artifacts;
+      }));
+      if (controller.signal.aborted || generation.current !== request) return;
+      const files = [...new Map(results.flatMap(result => result.status === "fulfilled" ? result.value : [])
+        .map(artifact => [artifact.id, artifact])).values()];
+      setSnapshot({ scope, client, files, loading: false, unavailable: results.some(result => result.status === "rejected") });
+    })();
+    return () => { controller.abort(); generation.current++; };
+    // selection contains the exact ordered task IDs; unchanged polls need no duplicate file reads.
+  }, [client, scope]);
+
+  if (taskIds.length === 0) return null;
+  const current = snapshot?.scope === scope && snapshot.client === client ? snapshot : null;
+  const downloadState = download.scope === scope ? download : null;
+  async function downloadFile(artifact: Artifact) {
+    const request = generation.current;
+    setDownload({ scope, id: artifact.id, error: "" });
+    try {
+      await client.download(artifact);
+      if (generation.current === request) setDownload({ scope, id: "", error: "" });
+    } catch (cause) {
+      if (generation.current === request) setDownload({ scope, id: "",
+        error: cause instanceof Error ? cause.message : "This file could not be downloaded. Try again." });
+    }
+  }
+  return <section aria-label="Verified output files">
+    <h4>Files</h4>
+    {(!current || current.loading) && <p className="rukh-muted" role="status">Checking private files…</p>}
+    {current && current.files.length > 0 && <div className="cw-downloads">{current.files.map(artifact =>
+      <div className="cw-download-item" key={artifact.id} data-artifact-id={artifact.id}>
+        <button type="button" className="cw-secondary" aria-label={`Download ${artifact.filename}`}
+          disabled={Boolean(downloadState?.id)} onClick={() => downloadFile(artifact)}>
+          <span aria-hidden="true">↓ </span>{downloadState?.id === artifact.id ? "Preparing…" : artifact.filename}
+        </button>
+        {isTextArtifact(artifact) && <a className="cw-secondary cw-open-editor-link"
+          href={`/writing?artifact_id=${encodeURIComponent(artifact.id)}`}>Open in Writing Assistant</a>}
+      </div>)}</div>}
+    {current && !current.loading && !current.unavailable && current.files.length === 0
+      && <p className="rukh-muted">This task has no files available.</p>}
+    {current?.unavailable && <><p className="cw-error" role="alert">Files are unavailable. Reload to check their current access.</p>
+      <button type="button" className="cw-text-button" aria-label="Retry output files"
+        onClick={() => setRevision(value => value + 1)}>Retry</button></>}
+    {downloadState?.error && <p className="cw-error" role="alert">{downloadState.error}</p>}
+  </section>;
+}
 
 /** Read-only projection of an owned run. Loading or retrying never starts work. */
 export default function ConversationRunStatus({ client, runId, eager = true }: { client: CoworkerClient; runId: string; eager?: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const shouldLoad = eager || expanded;
-  const [snapshot, setSnapshot] = useState<{ id: string; run: AgentRun | null; error: string }>({ id: runId, run: null, error: "" });
+  const [snapshot, setSnapshot] = useState<{ id: string; client: CoworkerClient; run: AgentRun | null; error: string }>({ id: runId, client, run: null, error: "" });
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     if (!shouldLoad) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    setSnapshot({ id: runId, run: null, error: "" });
+    setSnapshot({ id: runId, client, run: null, error: "" });
     async function load() {
       try {
         const run = await client.agentRun(runId, controller.signal);
         if (controller.signal.aborted) return;
         if (run.id !== runId) throw new Error("Agent response does not match this conversation's run.");
-        setSnapshot({ id: runId, run, error: "" });
+        setSnapshot({ id: runId, client, run, error: "" });
         if (!stopped.has(run.state)) timer = setTimeout(() => { void load(); }, 5000);
       } catch (cause) {
-        if (!controller.signal.aborted) setSnapshot({ id: runId, run: null,
+        if (!controller.signal.aborted) setSnapshot({ id: runId, client, run: null,
           error: cause instanceof Error ? cause.message : "Agent progress could not be loaded." });
       }
     }
@@ -36,8 +116,8 @@ export default function ConversationRunStatus({ client, runId, eager = true }: {
   }, [client, runId, revision, shouldLoad]);
   if (!shouldLoad) return <button type="button" className="cw-text-button" aria-label="Show coworker progress"
     onClick={() => setExpanded(true)}>Show coworker progress</button>;
-  const run = snapshot.id === runId ? snapshot.run : null;
-  const error = snapshot.id === runId ? snapshot.error : "";
+  const run = snapshot.id === runId && snapshot.client === client ? snapshot.run : null;
+  const error = snapshot.id === runId && snapshot.client === client ? snapshot.error : "";
   const state = run?.final_state ?? run?.state;
   return <section className="rukh-inline-run" aria-label="Coworker progress">
     <div className="rukh-inline-run-heading"><span className="rukh-chat-mark" aria-hidden="true">R</span><strong>Rukh AI</strong>
@@ -46,6 +126,7 @@ export default function ConversationRunStatus({ client, runId, eager = true }: {
     {error ? <><p className="cw-error" role="alert">{error}</p><button type="button" className="cw-text-button" aria-label="Retry Agent progress" onClick={() => setRevision(value => value + 1)}>Retry</button></> :
       run ? <>
         <p className="rukh-run-message" dir="auto">{run.message}</p>
+        <RunOutputFiles client={client} run={run} />
         {run.steering_instructions?.length > 0 && <details>
           <summary>User instructions · {run.steering_instructions.length}</summary>
           <ol>{run.steering_instructions.map(item => <li key={item.revision}>

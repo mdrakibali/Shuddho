@@ -2590,8 +2590,15 @@ def documents(identity: Identity, services: Services):
 
 
 @router.post("/documents", status_code=201)
-def create_document(payload: UploadRequest, identity: Identity, services: Services):
-    return services.repository.create_upload(identity.account_id, payload)
+def create_document(payload: UploadRequest, identity: Identity, services: Services,
+                    idempotency_key: Annotated[str | None, Header(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")] = None):
+    return services.repository.create_upload(identity.account_id, payload, idempotency_key)
+
+
+@router.get("/documents/{document_id}")
+def document_metadata(document_id: UUID, identity: Identity, services: Services):
+    item = services.repository.get_upload(identity.account_id, str(document_id))
+    return {key: value for key, value in item.items() if key != "object_key"}
 
 
 @router.delete("/documents/{document_id}", status_code=202)
@@ -2602,8 +2609,6 @@ def delete_document(document_id: UUID, identity: Identity, services: Services):
 @router.put("/documents/{document_id}/content")
 async def upload_content(document_id: UUID, request: Request, identity: Identity, services: Services):
     item = await run_in_threadpool(services.repository.get_upload, identity.account_id, str(document_id))
-    if item["state"] == "uploaded":
-        return {key: value for key, value in item.items() if key != "object_key"}
     body = bytearray()
     try:
         async with asyncio.timeout(30):
@@ -2615,6 +2620,11 @@ async def upload_content(document_id: UUID, request: Request, identity: Identity
         raise CoworkerError("upload_timeout", "The file upload timed out. Please try again.", 408) from None
     if len(body) != item["byte_size"] or hashlib.sha256(body).hexdigest() != item["sha256"]:
         raise CoworkerError("upload_mismatch", "The file upload was incomplete or changed. Select the file again.", 409)
+    if item["state"] == "uploaded":
+        # A response-lost retry must contain the same bytes. Recheck lifetime
+        # after reading them, and avoid rewriting an already verified object.
+        current = await run_in_threadpool(services.repository.get_upload, identity.account_id, str(document_id))
+        return {key: value for key, value in current.items() if key != "object_key"}
     if item["kind"] == "pdf" and not body.startswith(b"%PDF-") or item["kind"] in {"docx", "pptx", "xlsx"} and not body.startswith(b"PK\x03\x04"):
         raise CoworkerError("file_type_mismatch", "The file content does not match its extension.", 415)
     await run_in_threadpool(services.storage.put, item["object_key"], bytes(body), "application/octet-stream")
@@ -2705,6 +2715,11 @@ async def events(task_id: UUID, request: Request, identity: Identity, services: 
     return StreamingResponse(generate(), media_type="text/event-stream", headers={
         "Cache-Control": "no-store", "X-Accel-Buffering": "no",
     })
+
+
+@router.get("/artifacts/{artifact_id}")
+def artifact_metadata(artifact_id: UUID, identity: Identity, services: Services):
+    return services.repository.artifact_metadata(identity.account_id, str(artifact_id))
 
 
 @router.get("/artifacts/{artifact_id}/download")
