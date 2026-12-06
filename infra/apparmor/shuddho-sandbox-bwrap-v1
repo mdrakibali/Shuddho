@@ -1,0 +1,11 @@
+abi <abi/3.0>,
+profile shuddho-sandbox-bwrap-v1 flags=(attach_disconnected,mediate_deleted) {
+  #include <shuddho-sandbox-runtime.inc>
+  #include <shuddho-sandbox-setup.inc>
+  # The dynamic loader reads the executable after the profile transition.
+  # This grants no further execution path and is absent from payload.
+  /usr/bin/bwrap mr,
+  # The setup component inherits; this component adds payload. Their combined
+  # transition retains setup + bwrap + payload, including on Python re-exec.
+  /usr/bin/python3.11 rPx -> shuddho-sandbox-bwrap-v1//&shuddho-sandbox-payload-v1,
+}
