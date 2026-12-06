@@ -132,7 +132,49 @@ jobs:
         run: node --test scripts/browser_worker_policy.test.mjs scripts/browser_pinned_proxy.test.mjs
       - name: Build workspaces
         if: needs.pr-base-ancestry.outputs.scope != 'docs'
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
         run: npm run build
+      - name: Verify legacy Next production startup and pages
+        if: needs.pr-base-ancestry.outputs.scope != 'docs'
+        run: npm run test:production --workspace @shuddho/web
+      - name: Build and smoke-test the legacy Next container
+        if: needs.pr-base-ancestry.outputs.scope != 'docs'
+        run: |
+          set -euo pipefail
+          legacy_image="shuddho-legacy-web-ci:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          legacy_container="shuddho-legacy-web-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup_legacy_web() {
+            legacy_status=$?
+            if docker container inspect "$legacy_container" >/dev/null 2>&1; then
+              docker rm --force "$legacy_container" >/dev/null || legacy_status=1
+            fi
+            if docker image inspect "$legacy_image" >/dev/null 2>&1; then
+              docker image rm "$legacy_image" >/dev/null || legacy_status=1
+            fi
+            exit "$legacy_status"
+          }
+          trap cleanup_legacy_web EXIT
+          docker build --file apps/web/Dockerfile --tag "$legacy_image" .
+          docker run --detach --rm --name "$legacy_container" --publish 127.0.0.1::3000 "$legacy_image"
+          legacy_address="$(docker port "$legacy_container" 3000/tcp)"
+          legacy_ready=0
+          for attempt in {1..30}; do
+            if curl --fail --silent --show-error --max-time 2 "http://${legacy_address}/" > /tmp/legacy-web-home.html; then
+              legacy_ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$legacy_ready" -ne 1 ]; then docker logs "$legacy_container"; exit 1; fi
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const html = readFileSync('/tmp/legacy-web-home.html', 'utf8');
+          assert.match(html, /Professional Bangla writing intelligence/);
+          assert.match(html, /আমি  আমি ভাত খাই ।বাংলা ভাষা সুন্দর/);
+          NODE
+          docker exec "$legacy_container" node -e 'const fs = require("node:fs"); const assert = require("node:assert/strict"); assert.ok(fs.readFileSync("/app/apps/web/.next/BUILD_ID", "utf8").trim()); assert.match(fs.readFileSync("/app/apps/web/.next/server/pages/500.html", "utf8"), /Internal Server Error/);'
       - name: Verify frontend rollout manifest
         if: needs.pr-base-ancestry.outputs.scope != 'docs'
         run: |

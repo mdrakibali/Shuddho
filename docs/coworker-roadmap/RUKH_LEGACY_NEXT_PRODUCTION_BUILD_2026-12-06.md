@@ -1,0 +1,67 @@
+# Rukh legacy Next production build
+
+- Objective: make the existing legacy Next app's build produce a usable production server while preserving the current React 18 Writing/Coworker surfaces and the Next app's React 19 requirement.
+- Base: five-package integration #1060, `418b123351d95c334f7d8b315016f16f0d860cfc`.
+- Branch: `fix/rukh-legacy-next-build-20261206`.
+- Reproduction: a clean `npm ci`, shared-package build and actual `next build` compile/typecheck, then fail React error 31 while prerendering `/500`. The workspace resolves React/DOM 19.2.6, while the hoisted Next package resolves React/DOM 18.3.1. The generated error page uses the workspace JSX runtime and Next's different server renderer. The existing `build` script only runs TypeScript and therefore hides this production failure.
+- Interfaces: reuse npm workspaces, the existing Next build/start commands, and the current CI workspace checks. No new framework, provider, database, model or capability flags.
+- Acceptance: a test using the actual Next error-page renderer accepts the app's English/Bangla React elements; clean install, real Next build and local production HTTP readbacks succeed; the unchanged Writing/Coworker frontend checks retain their React 18 behavior. CI must run the real build and a local startup/readback regression.
+- Failure behavior: missing or incompatible runtime/build must fail the command. No ignored build errors, forced dependency installation or replacement error page.
+- Boundaries: local build and loopback HTTP only. No hosted deploy, provider request, telemetry, private source, schema change, pilot admission or activation.
+- Rollback: revert this bounded source change through review; no hosted state is changed.
+- External prerequisites: current-head independent maintainer review and effective governance, then the separately approved staging and qualification evidence.
+
+## Verification
+
+### Source correction
+
+The lock now places Next and its dependency closure inside the legacy web workspace, beside its existing React/DOM 19.2.6. Other applications, Tiptap and the test renderer keep React/DOM 18.3.1. No package version, registry URL or integrity value changes: all 211 unique artifact identities are retained, all 193 common lock entries remain equal, and the 45 removed/55 added locations are the Next closure plus ten duplicate optional artifacts. Eight are Next's automatically generated SWC compatibility entries; the remaining two are nested WASM dependencies. No lock integrity was edited manually and no peer check was forced or ignored.
+
+The root override experiment did not change the installed layout and was removed. The successful lock regeneration used native npm's scoped nested install:
+
+```sh
+npm uninstall next --workspace @shuddho/web --package-lock-only --ignore-scripts --no-audit --no-fund
+npm install next@15.5.29 --workspace @shuddho/web --install-strategy=nested --save-prefix='^' --package-lock-only --ignore-scripts --no-audit --no-fund
+```
+
+Normal **default `npm ci`** reproduces the committed layout; it needs no nested-install option. Preserve this workspace boundary when updating Next. The normal workspace test now exercises the actual Next error-page renderer with the app JSX runtime, so a later rehoist fails visibly.
+
+The `build` command now runs `next build`. The local production test starts the real Next CLI on loopback, checks English/Bangla HTML, nonempty linked JS/CSS, the public 404, and the generated internal 500 page; it stops its own child. CI runs both the real workspace build and startup test. The Dockerfile uses the lock with all workspace manifests, builds shared types first, and disables Next telemetry. Independent review found the inherited root Docker ignore excluded `apps`; a Dockerfile-specific allowlist now supplies only this build's inputs and excludes local dependencies, builds, environment files and keys. CI must build and start the actual image, verify the same bilingual output/error artifact, and clean up its owned container/image even on failure.
+
+### Observed local checks (Node 24.22.3 / npm 11.19.1)
+
+| Check | Observed result |
+| --- | --- |
+| Original direct `next build` at #1060 | Exit 1: React error 31 during `/500` prerender, after successful compile/typecheck |
+| New actual Next renderer regression, before correction | 1 failed, zero skipped |
+| Clean default `npm ci` after the final lock correction | Exit 0; subsequent build does not repatch the lock |
+| `npm run test --workspace @shuddho/web` | TypeScript passed; renderer 1 passed, zero failures/skips |
+| `npm test` | Exit 0: proxy/API-script 26, Next renderer 1, web-editor 359, standalone Coworker 4, Writing 37 all passed with zero skips; API, shared and Bangla NLP commands also passed |
+| `NEXT_TELEMETRY_DISABLED=1 npm run build` | Exit 0 for every workspace, including real Next production generation and all three Vite applications |
+| `npm run test:production --workspace @shuddho/web` | 1 passed, zero failures/skips; actual server, linked JS/CSS, English/Bangla HTML, 404 and generated 500 output inspected |
+| `npm ls react react-dom --all` | Exit 0; Next/app use 19.2.6, existing Writing/Coworker/test-renderer peers remain 18.3.1 |
+| CI-scope/frontend-boundary pytest modules | 13 passed, zero failures/errors/skips |
+| Workflow YAML, exact container-step Bash syntax, `git diff --check` | Passed |
+
+The first startup test incorrectly expected the internal `/500` prerender to be a public App Router route and failed 404-versus-500. The test now reads the generated internal artifact and separately asserts the actual public 404; production behavior was not changed to satisfy that invalid expectation. Original failed outputs remain part of the execution record. Build-size warnings remain warnings. Docker is not installed on the local executor, so no local image pass is claimed; the new mandatory CI step must provide actual image evidence.
+
+Original logs are under `verification/` in the execution workspace: `next-red-418b.log`, `next-renderer-red.log`, `next-override-*.log`, `next-nested-resolve.log`, `next-all-js-tests.log`, `next-final-{clean-install,renderer,root-build,production}.log`, and `next-ci-contracts.{log,xml}`. The published PR records the immutable source/tree, exact commands and terminal CI. Existing #1060 CI is ancestor evidence and does not qualify this new head.
+
+### Package 01A recheck before this slice
+
+Main remains `ac9d7b0dcb0c16363e2ff5947bf68a04f1df5808` and still lacks the retry observer's `asyncio` import. Running the existing seven regression cases from #1060 against a disposable main worktree reproduced **7 failed / 47 deselected / zero skips** with the same observer `NameError` (16.98 seconds). The unchanged #1060 source passed **7 / 47 deselected / zero skips** (21.09 seconds). Both use the normal `AgentRuntime.execute_step` path, real repositories/native exports and simulated paid inference. They assert two attempts/one task identity/one retry/one final receipt, native English/Bangla contents, replay without another tool/export, and no false success for exhaustion, cancellation, deadline or terminal interference. Reuse #1033's already-integrated import correction; no duplicate runtime patch is part of this branch.
+
+```sh
+uv run --frozen --extra coworker pytest -q -rs tests/test_agent_v3_decision_recovery.py -k document_retry --junitxml=retry-green-418b.xml
+uv run --frozen --extra coworker pytest -q -rs tests/test_pr_ci_scope.py tests/test_frontend_backend_only.py --junitxml=next-ci-contracts.xml
+```
+
+| Level | Status |
+| --- | --- |
+| Implemented | Bounded dependency placement, actual build/start checks and container recipe |
+| Repository verified | Local checks passed; required exact published-head CI/image and independent maintainer review pending |
+| Staging verified | No |
+| Production qualified | No — SOURCE_ONLY / NO-GO |
+| Activated | No |
+
+Independent automated source review checked the complete lock delta, runtime identities, startup cleanup and CI collection. Its Docker context and failed-start cleanup findings were corrected before publication. This is not a submitted human maintainer approval. No new dependency security score, hosted freeze, restored private-data proof, provider measurement, protected holdout judgment or pilot decision is inferred from this build repair.
