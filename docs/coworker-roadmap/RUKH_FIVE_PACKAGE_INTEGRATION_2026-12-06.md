@@ -272,3 +272,48 @@ Both complete progress histories are retained in order. The new exact published
 head still requires its own mandatory CI and independent maintainer review.
 Local source checks do not change `SOURCE_ONLY / NO-GO`, hosted qualification,
 release authority or activation status.
+
+## Security integration follow-up: preserve concurrent deadline qualification
+
+A fresh publication check found that #1060 had advanced from
+`418b123351d95c334f7d8b315016f16f0d860cfc` to
+`a3f231103770520c381f6e41d0be07fc542797dd`. The concurrent commit changes only
+the request-deadline regression module and its task/progress evidence. This
+integration starts from that current published head and normally merges
+canonical #1058 `80e43f66c785fde44b1266b05ea6e5c792e57e64`, verified tree
+`9e05615960c3ecc88e947f8305e0ea0c8734f771`. The earlier local preparation based
+on the superseded #1060 head is checkpointed and is not published over it.
+
+The normal merge conflicted only in this task and the progress log. Both complete
+parent records remain in order, with their common history once. The concurrent
+deadline test, its complete task file and its original progress addition are
+retained byte-for-byte. The production timeout helper, its constants and the two
+real HTTP cancellation/Bangla-response cases are unchanged. Independent review
+found no blocking issue: the controlled cases establish real stream consumption
+and assert the original request's 99/100 ms deadline both before and after
+headers. No production timeout behavior was changed to satisfy the tests.
+
+The dependency manifest, lockfile and security task remain exactly the reviewed
+#1059/original #1060 versions. All other production, backend, worker, host-policy
+and CI blobs match the updated #1058 source. The only additional test delta is
+the preserved concurrent deadline regression. The empty TXT download correction
+and its five client tests remain intact.
+
+On combined pre-documentation tree
+`4f2def489c0b6ca03ef6296ee3ff0619a0f66526`, the repository's actual command
+`npm run test --workspace @shuddho/web-editor` passed **365 tests**, with zero
+failures, cancellations or skips, in 6.558 seconds. A separate esbuild bundle of
+`src/lib/fetchWithTimeout.test.ts`, using the repository runner's Node/ESM target
+settings, passed all **four** timeout cases with zero failures or skips. Those
+four cases are included in the 365-case suite and are not an additional total.
+The actual runtime was Node **24.22.3**, npm **11.19.1**. Original logs are
+`/workspace/scratch/27f21944541d/review2-security-concurrent-frontend.log` and
+`/workspace/scratch/27f21944541d/review2-security-concurrent-deadline.log`.
+
+These checks used the existing installed frontend dependencies. No fresh
+dependency audit, Node 22 execution or Next production build is claimed. The
+unchanged product source retains its earlier editor build evidence. Final
+documentation completion preserves all tested executable/test/dependency blobs.
+The exact published merge still requires its own full mandatory CI and
+independent maintainer review. `SOURCE_ONLY / NO-GO`, release authority and
+activation status remain unchanged.
