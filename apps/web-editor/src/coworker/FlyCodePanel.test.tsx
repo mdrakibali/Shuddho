@@ -425,6 +425,52 @@ function panelProps(data: ReturnType<typeof fixture>, changes: Partial<FlyCodePa
     onWorkspaceLoaded: () => undefined, onBusyChange: () => undefined, ...changes };
 }
 
+test("Fly rejects a captured generation callback after the instruction changes", async () => {
+  await mounted(async (tree, data) => {
+    const textarea = () => tree.root.findByProps({ "aria-label": "Describe repository changes" });
+    await act(async () => textarea().props.onChange({ target: { value: "Repair original arithmetic" } }));
+    const stale = button(tree.root, "Generate proposal").props.onClick;
+    await act(async () => textarea().props.onChange({ target: { value: "Repair different arithmetic" } }));
+    await act(async () => { await stale(); });
+    assert.deepEqual(data.calls.generations, []);
+    await click(tree, "Generate proposal");
+    assert.equal(data.calls.generations.length, 1);
+  });
+});
+
+for (const [label, changed] of [
+  ["unsaved local text", { localChanges: true }],
+  ["different editor digest", { editorManifestSha256: "9".repeat(64) }],
+] as const) {
+  test(`Fly rejects a captured generation callback after ${label}`, async () => {
+    await mounted(async (tree, data) => {
+      await act(async () => tree.root.findByProps({ "aria-label": "Describe repository changes" }).props.onChange({ target: { value: "Repair original arithmetic" } }));
+      const stale = button(tree.root, "Generate proposal").props.onClick;
+      await act(async () => tree.update(<FlyCodePanel {...panelProps(data, changed)} />));
+      await act(async () => { await stale(); });
+      assert.deepEqual(data.calls.generations, []);
+    });
+  });
+}
+
+test("Fly does not select a late generation result for an obsolete local draft", async () => {
+  await mounted(async (tree, data) => {
+    let resolve!: (value: FlyPatchProposal) => void;
+    data.client.generateFlyPatch = async (_p, _r, _i, key) => {
+      data.calls.generations.push(key);
+      return new Promise(value => { resolve = value; });
+    };
+    await act(async () => tree.root.findByProps({ "aria-label": "Describe repository changes" }).props.onChange({ target: { value: "Repair original arithmetic" } }));
+    let pending!: Promise<void>;
+    await act(async () => { pending = button(tree.root, "Generate proposal").props.onClick(); });
+    await act(async () => tree.update(<FlyCodePanel {...panelProps(data, { localChanges: true })} />));
+    await act(async () => { resolve(proposal); await pending; });
+    assert.equal(data.calls.generations.length, 1);
+    assert.equal(tree.root.findAllByProps({ "aria-label": "Exact patch review" }).length, 0);
+    assert.ok(!text(tree).includes("Proposal ready. Review every file before approving."));
+  });
+});
+
 function queuedStdio(): FlyRepositoryTest {
   return { ...stdioResult(), state: "prepared", result: {}, attempts: 0, started_at: null, finished_at: null };
 }
