@@ -31,5 +31,10 @@
     "dev:editor": "npm run dev --workspace @rukh/editor",
     "build:coworker": "npm run build --workspace @rukh/coworker",
     "build:editor": "npm run build --workspace @rukh/editor"
+  },
+  "overrides": {
+    "next@15.5.29": {
+      "postcss": "8.5.34"
+    }
   }
 }
