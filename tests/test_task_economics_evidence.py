@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
+import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -8,6 +11,7 @@ import pytest
 from scripts.task_economics_evidence import (
     TaskEconomicsEvidenceError,
     compile_task_economics_evidence,
+    main,
     sha256_file,
     validate_task_economics_evidence,
 )
@@ -367,3 +371,123 @@ def test_validator_rejects_inconsistent_cost_aggregates(tmp_path, field):
     with pytest.raises(TaskEconomicsEvidenceError):
         validate_task_economics_evidence(value, release_id=RELEASE_ID,
             rollout_sha256=value["rollout_manifest_sha256"], expected_source_revision=REVISION)
+
+
+def run_economics_cli(monkeypatch, paths, output):
+    monkeypatch.setattr(sys, "argv", [
+        "task_economics_evidence",
+        "--rollout", str(paths["rollout_path"]),
+        "--provider-policy-plan", str(paths["provider_policy_plan_path"]),
+        "--pricing-plan", str(paths["pricing_plan_path"]),
+        "--samples", str(paths["samples_path"]),
+        "--output", str(output),
+    ])
+    main()
+
+
+@pytest.mark.parametrize("path_key", [
+    "rollout_path", "provider_policy_plan_path", "pricing_plan_path", "samples_path",
+])
+def test_cli_preserves_input_when_output_names_it(tmp_path, monkeypatch, capsys, path_key):
+    paths = evidence_paths(tmp_path)
+    original = {path: path.read_bytes() for path in paths.values()}
+
+    with pytest.raises(SystemExit, match="Refusing to overwrite"):
+        run_economics_cli(monkeypatch, paths, paths[path_key])
+
+    assert {path: path.read_bytes() for path in paths.values()} == original
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_preserves_existing_report_on_rerun(tmp_path, monkeypatch, capsys):
+    paths = evidence_paths(tmp_path)
+    output = tmp_path / "economics-evidence.json"
+    run_economics_cli(monkeypatch, paths, output)
+    original = output.read_bytes()
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit, match="Refusing to overwrite"):
+        run_economics_cli(monkeypatch, paths, output)
+
+    assert output.read_bytes() == original
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("alias_kind", ["symlink", "hardlink"])
+def test_cli_preserves_input_through_output_alias(tmp_path, monkeypatch, capsys, alias_kind):
+    paths = evidence_paths(tmp_path)
+    target = paths["samples_path"]
+    original = target.read_bytes()
+    output = tmp_path / "economics-evidence.json"
+    if alias_kind == "symlink":
+        output.symlink_to(target)
+    else:
+        output.hardlink_to(target)
+
+    with pytest.raises(SystemExit, match="Refusing to overwrite"):
+        run_economics_cli(monkeypatch, paths, output)
+
+    assert target.read_bytes() == original
+    assert output.read_bytes() == original
+    assert output.is_symlink() == (alias_kind == "symlink")
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_refuses_dangling_output_symlink(tmp_path, monkeypatch, capsys):
+    paths = evidence_paths(tmp_path)
+    target = tmp_path / "uncreated-target.json"
+    output = tmp_path / "economics-evidence.json"
+    output.symlink_to(target)
+
+    with pytest.raises(SystemExit, match="Refusing to overwrite"):
+        run_economics_cli(monkeypatch, paths, output)
+
+    assert output.is_symlink()
+    assert not target.exists()
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_publishes_complete_private_utf8_report(tmp_path, monkeypatch, capsys):
+    paths = evidence_paths(tmp_path)
+    for path in paths.values():
+        value = json.loads(path.read_text(encoding="utf-8"))
+        value["release_id"] = "cohort-বাংলা-001"
+        write_json(path, value)
+    output = tmp_path / "economics-evidence.json"
+    original_paths = set(tmp_path.iterdir())
+    previous_umask = os.umask(0)
+    try:
+        run_economics_cli(monkeypatch, paths, output)
+    finally:
+        os.umask(previous_umask)
+
+    content = output.read_bytes()
+    report = json.loads(content)
+    assert report["schema_version"] == 1
+    assert report["mode"] == "task_economics"
+    assert report["gate_decision"] == "PASS"
+    assert report["completed_tasks"] == 2
+    assert "cohort-বাংলা-001".encode("utf-8") in content
+    assert content == capsys.readouterr().out.encode("utf-8")
+    assert stat.S_IMODE(output.stat().st_mode) == 0o600
+    assert set(tmp_path.iterdir()) == original_paths | {output}
+
+
+@pytest.mark.parametrize("operation", ["fsync", "link"])
+def test_cli_publication_failure_leaves_no_partial_report(tmp_path, monkeypatch, capsys, operation):
+    paths = evidence_paths(tmp_path)
+    original = {path: path.read_bytes() for path in paths.values()}
+    output = tmp_path / "economics-evidence.json"
+    original_paths = set(tmp_path.iterdir())
+
+    def unavailable(*args, **kwargs):
+        raise OSError("synthetic publication failure")
+
+    monkeypatch.setattr(os, operation, unavailable)
+    with pytest.raises(SystemExit, match="Could not write task economics evidence"):
+        run_economics_cli(monkeypatch, paths, output)
+
+    assert not output.exists()
+    assert set(tmp_path.iterdir()) == original_paths
+    assert {path: path.read_bytes() for path in paths.values()} == original
+    assert capsys.readouterr().out == ""

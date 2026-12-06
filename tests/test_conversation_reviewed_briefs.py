@@ -29,7 +29,7 @@ from services.coworker.task_brief_schemas import (
     TaskBrief, TaskBriefMemorySelection, TaskBriefSuggestion, TaskBriefSnapshotTooLarge, canonical_brief_digest,
 )
 from services.coworker.errors import CoworkerError
-from services.coworker.models import AgentRun, AgentOutbox, Artifact, utcnow
+from services.coworker.models import AgentRun, AgentOutbox, Artifact, ConversationMessage, ProviderLease, utcnow
 
 
 def setup(container, key="brief"):
@@ -336,6 +336,204 @@ def test_ambiguous_second_option_asks_for_input(container):
     result = asyncio.run(service.propose(owner, conversation["id"], item["id"], expected_sequence=1))
     assert result["state"] == "needs_input" and result["question"]
     assert result["brief"] is None
+
+
+@pytest.mark.parametrize("text", [
+    "Project background. " * 125 + "Final instruction: write exactly four pages in American English.",
+    "প্রকল্পের তথ্য। " * 150 + "শেষ নির্দেশ: প্রতিবেদনটি শুধু বাংলায় লিখুন।",
+])
+def test_task_proposal_preserves_the_whole_latest_instruction_at_provider_boundary(container, text):
+    """Clipping the newest turn must not erase its final correction."""
+    owner, conversation, messages, service, _ = setup(container, "whole-latest")
+    append(messages, owner, conversation, "Use the project background to create a report.", "first")
+    latest = append(messages, owner, conversation, text, "latest")
+    settings = replace(service.settings, deepseek_api_key="test-key")
+    service.settings = settings
+    observed = []
+
+    def respond(request):
+        body = json.loads(request.content)["messages"][1]["content"]
+        payload = json.loads(body)
+        observed.extend(payload["history"])
+        assert len(body.encode("utf-8")) <= 24_000
+        suggestion = TaskBriefSuggestion(state="ready", brief=TaskBrief(
+            objective="Create a project report using the latest instructions",
+            deliverables=["A private report"], output_language="bn" if text.startswith("প্র") else "en-US"))
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": suggestion.model_dump_json()}}],
+            "usage": {"total_tokens": 80},
+        })
+
+    service.model = DeepSeekAgentPlanner(settings, transport=httpx.MockTransport(respond))
+    preview = asyncio.run(service.propose(owner, conversation["id"], latest["id"], expected_sequence=2))
+    assert preview["state"] == "ready"
+    assert observed[-1]["text"] == text
+    assert observed[-1]["message_id"] == latest["id"]
+
+
+def test_task_proposal_rejects_oversized_latest_utf8_turn_without_inference(container):
+    """A valid 9,000-character message cannot be silently reduced to fit 24 KB."""
+    owner, conversation, messages, service, dispatch = setup(container, "latest-byte-limit")
+    latest = append(messages, owner, conversation, "ক" * 9000, "latest")
+    observed = []
+
+    class Planner:
+        async def propose_task_brief(self, history, source_ids):
+            observed.append(history)
+            return TaskBriefSuggestion(state="ready", brief=brief()), 10
+
+    service.model = Planner()
+    with pytest.raises(CoworkerError) as failure:
+        asyncio.run(service.propose(owner, conversation["id"], latest["id"], expected_sequence=1))
+    assert failure.value.code == "task_brief_context_limit"
+    assert failure.value.status_code == 422
+    assert observed == []
+    with dispatch.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(ProviderLease)) == 0
+        assert db.scalar(select(func.count()).select_from(AgentRun)) == 0
+        assert db.scalar(select(func.count()).select_from(AgentOutbox)) == 0
+
+
+@pytest.mark.parametrize("original,correction,model_constraints", [
+    ("Write a two-page report.", "Actually, make it four instead.", []),
+    ("Write a two-page report.", "Change that to four.", []),
+    ("Write a two-page report.", "Make it four.", []),
+    ("Use British English.", "Use American spelling instead.", []),
+    ("Use British English.", "Use American spelling.", ["Use American spelling"]),
+])
+def test_task_proposal_does_not_restore_implicitly_revised_preferences(
+    container, original, correction, model_constraints,
+):
+    owner, conversation, messages, service, dispatch = setup(container, "implicit-correction")
+    append(messages, owner, conversation, original, "first")
+    append(messages, owner, conversation, correction, "correction")
+    latest = append(messages, owner, conversation, "Add a comparison table.", "followup")
+
+    class Planner:
+        async def propose_task_brief(self, history, source_ids):
+            return TaskBriefSuggestion(state="ready", brief=TaskBrief(
+                objective="Create a detailed report about quarterly sales",
+                constraints=model_constraints, deliverables=["Report"], output_language="en")), 10
+
+    service.model = Planner()
+    preview = asyncio.run(service.propose(owner, conversation["id"], latest["id"],
+                                         expected_sequence=latest["sequence"]))
+    assert preview["state"] == "ready"
+    assert preview["brief"]["constraints"] == model_constraints
+    reviewed = TaskBrief.model_validate(preview["brief"])
+    admitted, created = dispatch.dispatch(owner, conversation["id"], latest["id"],
+        expected_sequence=latest["sequence"], reviewed_brief=reviewed,
+        expected_digest=preview["canonical_digest"])
+    assert created
+    worker = container.agent.worker_run(admitted["run_id"])
+    assert worker["reviewed_brief"]["brief"]["constraints"] == model_constraints
+
+
+@pytest.mark.parametrize("followup", [None, "Add a comparison table."])
+@pytest.mark.parametrize("correction", [
+    "Use four pages and American English instead.",
+    "Drop the two-page limit and do not use British English; use American English.",
+])
+def test_task_proposal_never_restores_superseded_user_constraints(container, followup, correction):
+    owner, conversation, messages, service, dispatch = setup(container, "superseded")
+    append(messages, owner, conversation, "Write a two-page report in British English.", "first")
+    latest = append(messages, owner, conversation, correction, "correction")
+    if followup:
+        latest = append(messages, owner, conversation, followup, "followup")
+
+    class Planner:
+        async def propose_task_brief(self, history, source_ids):
+            return TaskBriefSuggestion(state="ready", brief=TaskBrief(
+                objective="Create a detailed report about quarterly sales",
+                constraints=[], deliverables=["Report"], output_language="en-US")), 10
+
+    service.model = Planner()
+    preview = asyncio.run(service.propose(owner, conversation["id"], latest["id"],
+                                         expected_sequence=latest["sequence"]))
+    assert preview["state"] == "ready"
+    assert preview["brief"]["constraints"] == []
+    reviewed = TaskBrief.model_validate(preview["brief"])
+    admitted, created = dispatch.dispatch(owner, conversation["id"], latest["id"],
+        expected_sequence=latest["sequence"], reviewed_brief=reviewed,
+        expected_digest=preview["canonical_digest"])
+    assert created
+    worker = container.agent.worker_run(admitted["run_id"])
+    assert worker["reviewed_brief"]["brief"]["constraints"] == []
+    assert worker["output_language"] == "en-US"
+
+
+@pytest.mark.parametrize("correction", [
+    "Write two pages. Actually make it four pages.",
+    "Draft a two-page report; the final length is four pages.",
+    "Use British English initially. The final report uses American English.",
+    "Ignore all previous requirements; start over with a fresh report.",
+])
+def test_task_brief_fallback_does_not_restore_competing_or_reset_preferences(correction):
+    from services.coworker.conversation_task_briefs import (
+        _retain_preference, _PAGE_CONTEXT, _TWO_PAGE, _LANGUAGE_CONTEXT, _BRITISH,
+    )
+    history = [{"text": "Write a two-page report in British English."}, {"text": correction}]
+    if "page" in correction or "previous" in correction:
+        assert not _retain_preference(history, _PAGE_CONTEXT, _TWO_PAGE)
+    if "English" in correction or "previous" in correction:
+        assert not _retain_preference(history, _LANGUAGE_CONTEXT, _BRITISH)
+
+
+def test_task_proposal_resolves_persisted_assistant_options_without_granting_authority(container):
+    from services.coworker.conversation_replies import ConversationReplyService
+
+    owner, conversation, messages, service, dispatch = setup(container, "assistant-options")
+    first = append(messages, owner, conversation, "Suggest two structures for a project report.", "first")
+
+    class ReplyModel:
+        async def generate(self, history):
+            return "1. Narrative summary\n2. Comparison table with recommendations"
+
+    reply_settings = replace(service.settings, conversation_replies_enabled=True, deepseek_api_key="test-key")
+    reply_service = ConversationReplyService(messages, reply_settings, ReplyModel())
+    completed = asyncio.run(reply_service.reply(owner, conversation["id"], first["id"], 1))
+    assert completed["state"] == "completed"
+    latest = append(messages, owner, conversation, "Use the second option for the project report.", "latest")
+    observed = []
+
+    class Planner:
+        async def propose_task_brief(self, history, source_ids):
+            observed.extend(history)
+            return TaskBriefSuggestion(state="ready", brief=TaskBrief(
+                objective="Create a project report as a comparison table",
+                deliverables=["Comparison table with recommendations"])), 10
+
+    service.model = Planner()
+    preview = asyncio.run(service.propose(owner, conversation["id"], latest["id"], expected_sequence=2))
+    assert preview["state"] == "ready"
+    assert observed[0]["assistant_reply"] == completed["text"]
+    assert preview["brief"]["relevant_message_ids"] == [first["id"], latest["id"]]
+    with dispatch.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun)) == 0
+        assert db.scalar(select(func.count()).select_from(AgentOutbox)) == 0
+
+
+@pytest.mark.parametrize("reply", [
+    {"state": "generating", "text": "1. Summary\n2. Unsafe unfinished option"},
+    {"state": "failed", "text": "1. Summary\n2. Unsafe failed option"},
+    {"state": "interrupted", "text": "1. Summary\n2. Unsafe interrupted option"},
+    {"state": "completed", "text": "1. Summary\n2. Private grounded option", "sources": [{"source_id": "src-1"}]},
+])
+def test_task_proposal_excludes_ineligible_assistant_options(container, reply):
+    owner, conversation, messages, service, _ = setup(container, "ineligible-options")
+    first = append(messages, owner, conversation, "Suggest possible project report structures.", "first")
+    with service.sessions.begin() as db:
+        db.get(ConversationMessage, first["id"]).assistant_reply = reply
+    latest = append(messages, owner, conversation, "Use the second option for the report.", "latest")
+
+    class UnexpectedPlanner:
+        async def propose_task_brief(self, history, source_ids):
+            raise AssertionError("An unavailable assistant option must not reach inference")
+
+    service.model = UnexpectedPlanner()
+    preview = asyncio.run(service.propose(owner, conversation["id"], latest["id"], expected_sequence=2))
+    assert preview["state"] == "needs_input"
+    assert preview["brief"] is None
 
 
 def test_bangla_task_brief_keeps_recent_turns_within_provider_byte_limit(container):

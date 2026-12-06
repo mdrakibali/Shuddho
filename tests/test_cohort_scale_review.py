@@ -293,7 +293,8 @@ def test_scale_review_rejects_quality_from_different_rollout():
 
 
 def test_scale_review_accepts_rollout_bound_quality():
-    value = quality()
+    from live_evaluation_fixtures import quality_evidence
+    value = {**quality_evidence(), **quality()}
     value["rollout_manifest_sha256"] = "b" * 64
     generated = validate_quality(
         value,

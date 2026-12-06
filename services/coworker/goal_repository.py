@@ -40,6 +40,11 @@ class GoalRepository:
     def _goal(db, owner: str, goal_id: str, *, lock: bool = False) -> PersonalGoal:
         query = select(PersonalGoal).where(PersonalGoal.id == goal_id, PersonalGoal.owner_id == owner)
         if lock:
+            # Admission and planner reservations take Account before Goal.
+            # Revision/audit inserts also lock Account through their owner FK;
+            # taking Goal first can deadlock with those admission paths.
+            if db.scalar(select(Account.id).where(Account.id == owner).with_for_update()) is None:
+                raise not_found()
             query = query.with_for_update()
         value = db.scalar(query)
         if value is None:
