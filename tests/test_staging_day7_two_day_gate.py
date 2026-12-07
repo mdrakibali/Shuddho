@@ -564,8 +564,11 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
         ("occurrence_automation_revision", 2, "occurrence automation revision"),
     ):
         second_path.write_text(json.dumps({**second, field: value}))
+        rejected_output = tmp_path / f"rejected-{field}.json"
+        rejected_args = argparse.Namespace(**(vars(args) | {"output": rejected_output}))
         with pytest.raises(probe.ScheduledProfileProbeFailure, match=error):
-            probe.pause_two_day(args)
+            probe.pause_two_day(rejected_args)
+        assert not rejected_output.exists()
     assert len(client.posts) == 1  # no second pause on failed preflight
 
 
