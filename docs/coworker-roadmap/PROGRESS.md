@@ -3651,3 +3651,7 @@ Frontend test/build CI passed on the implementation head (web-editor: 238 passed
 ## 2026-11-28 — Day 2 runtime identity candidate
 
 - See [runtime build identity handoff](DAY2_RUNTIME_BUILD_IDENTITY_2026-11-28.md). Integrates #974 disposable PG17/18 rehearsal; new 0073 head, shared runtime manifest, worker identity and freeze/recovery evidence checks. Focused local tests 18 passed; isolated SQLite migration upgrade/downgrade/replay passed. Full exact candidate CI and hosted acceptance pending; no merge or deployment.
+
+## 8 December 2026 — scope Coworker private downloads to the active conversation
+
+Base main `fe13bf08`. Existing reviewed-journey, Writing and retry tests passed 141 with zero skips. Two new frontend regressions reproduced missing download cancellation on account change and a late signed URL being opened after cancellation. The existing run scope now cancels artifact downloads and guards publication after each response. The web-editor suite passed 369 with zero skips and the production build passed. This is repository source verification; operated bilingual acceptance remains pending.
