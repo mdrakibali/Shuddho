@@ -471,6 +471,19 @@ test("Fly does not select a late generation result for an obsolete local draft",
   });
 });
 
+test("Fly does not show a late generation failure for an obsolete local draft", async () => {
+  await mounted(async (tree, data) => {
+    let reject!: (error: Error) => void;
+    data.client.generateFlyPatch = async () => new Promise((_resolve, fail) => { reject = fail; });
+    await act(async () => tree.root.findByProps({ "aria-label": "Describe repository changes" }).props.onChange({ target: { value: "Repair original arithmetic" } }));
+    let pending!: Promise<void>;
+    await act(async () => { pending = button(tree.root, "Generate proposal").props.onClick(); });
+    await act(async () => tree.update(<FlyCodePanel {...panelProps(data, { localChanges: true })} />));
+    await act(async () => { reject(new Error("Old generation failed")); await pending; });
+    assert.ok(!text(tree).includes("Old generation failed"));
+  });
+});
+
 function queuedStdio(): FlyRepositoryTest {
   return { ...stdioResult(), state: "prepared", result: {}, attempts: 0, started_at: null, finished_at: null };
 }

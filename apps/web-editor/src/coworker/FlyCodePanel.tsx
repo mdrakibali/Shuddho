@@ -223,8 +223,12 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
     const key = generationAttempts.current.get(fingerprint)!;
     return perform("generate", async current => {
       if (!current() || !sameSnapshot()) return;
-      const proposal = await client.generateFlyPatch(projectId, workspace.revision, instruction.trim(), key);
-      if (current() && sameSnapshot()) { rememberProposal(proposal); setNotice("Proposal ready. Review every file before approving."); }
+      try {
+        const proposal = await client.generateFlyPatch(projectId, workspace.revision, instruction.trim(), key);
+        if (current() && sameSnapshot()) { rememberProposal(proposal); setNotice("Proposal ready. Review every file before approving."); }
+      } catch (failure) {
+        if (current() && sameSnapshot()) throw failure;
+      }
     });
   }
 
