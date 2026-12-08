@@ -3703,3 +3703,10 @@ Frontend test/build CI passed on the implementation head (web-editor: 238 passed
 ## 8 December 2026 — scope Coworker private downloads to the active conversation
 
 Base main `fe13bf08`. Existing reviewed-journey, Writing and retry tests passed 141 with zero skips. Two new frontend regressions reproduced missing download cancellation on account change and a late signed URL being opened after cancellation. The existing run scope now cancels artifact downloads and guards publication after each response. The web-editor suite passed 369 with zero skips and the production build passed. This is repository source verification; operated bilingual acceptance remains pending.
+
+
+## 8 December 2026 — RUKH-04 scheduled-profile authenticated HTTP transport
+
+- Base `d3b5acdb6c4269ee178c63679996d0ce4956b68b`; isolated branch `fix/rukh04-scheduled-profile-http-transport-20261208`. Align four scheduled-profile/paused-opportunity HTTPX clients with the existing freeze client: explicit `trust_env=False`, preserve redirect denial. Existing controlled fixtures assert both options, preserve immutable receipt and one-pause assertions and read-only observer.
+- Local scratch constructor reproduction with HTTPX 0.28.1 and pytest 9.0.2, synthetic absent CA file and proxy, no requests: RED 4 failed (FileNotFoundError), GREEN 4 passed / 0 skips. This is an isolated constructor test, not a full locked repository test. Local GitHub checkout unavailable (DNS). Exact-head CI and independent review remain required.
+- Source patch only; staging qualification, natural schedule evidence, transaction chaos matrix and production qualification/activation remain outstanding. No hosted changes, provider calls, credentials or external transactions. Owners A/C/D: inspect exact-head CI, independent review, then separately authorized staging evidence. SOURCE_ONLY / NO-GO.
