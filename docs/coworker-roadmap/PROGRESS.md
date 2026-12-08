@@ -32,6 +32,10 @@ The same security cases now pass **2/2**. Clean install, full JavaScript suites 
 
 Local Chromium download failed with HTTP 403 and the system wrapper lacks its binary; local Docker is unavailable. Required browser/image/full CI must run on this published head; ancestor #1061 passes are not credited to this dependency tree. **Levels:** implemented and locally verified; exact-head repository verification and independent review pending; staging absent; production qualification **SOURCE_ONLY / NO-GO**; activation **NO**. No paid/provider operation, protected holdout, live telemetry, deployment or approval was generated.
 
+## 8 December 2026 — preflight the staging freeze receipt destination
+
+Base main `fe13bf08`. The release freeze verifier opened an authenticated client even when a regular file or dangling link already occupied the output name. Both mocked regressions failed on the prior verifier. Verification now checks the output before authenticated I/O and retains the existing exclusive publisher for races. The locked freeze, release evidence, Day 10, pilot admission and live-evidence validator tests passed 827 locally with zero skips. Governance still requires operator configuration and the candidate has not been frozen, staged, qualified or activated by this change.
+
 ## 6 December 2026 — legacy workspace builds prepare their own shared package (Asia/Dhaka)
 
 Published #1061 now supplies the real Next build, compatible renderer and app/container startup checks. This follow-up uses its current head `f4f46cdcd8ad3b254b4e0dc33bc89b55f2b26744`, preserving the integrated frontend deadline and exact empty-TXT corrections. Branch `fix/rukh-legacy-standalone-build-20261206` targets that existing legacy-build branch. The lock, renderer/production tests, Docker context and CI contracts remain unchanged.
