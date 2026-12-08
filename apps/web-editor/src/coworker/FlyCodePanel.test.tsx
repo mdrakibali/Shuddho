@@ -693,6 +693,64 @@ for (const profile of ["python_unittest", "python_stdio_v1"] as const) {
   });
 }
 
+test("Fly refuses a captured repair callback after local edits or removal of its failed test", async () => {
+  await mounted(async (tree, data) => {
+    const stale = button(tree.root, "Generate repair proposal").props.onClick;
+    await act(async () => tree.update(<FlyCodePanel {...panelProps(data, { localChanges: true })} />));
+    await act(async () => { await stale(); });
+    assert.deepEqual(data.calls.repairs, []);
+    await act(async () => tree.update(<FlyCodePanel {...panelProps(data)} />));
+    const missing = button(tree.root, "Generate repair proposal").props.onClick;
+    data.client.flyRepositoryTests = async () => ({ items: [] });
+    await click(tree, "Refresh status");
+    await act(async () => { await missing(); });
+    assert.deepEqual(data.calls.repairs, []);
+  }, data => { data.client.flyRepositoryTests = async () => ({ items: [structuredClone(testRun)] }); });
+});
+
+test("Fly ignores a late repair proposal after the editor snapshot changes", async () => {
+  await mounted(async (tree, data) => {
+    let resolve!: (value: FlyPatchProposal) => void;
+    data.client.generateFlyRepair = async (_project, _execution, key) => {
+      data.calls.repairs.push(key);
+      return new Promise(value => { resolve = value; });
+    };
+    let pending!: Promise<void>;
+    await act(async () => { pending = button(tree.root, "Generate repair proposal").props.onClick(); });
+    await act(async () => tree.update(<FlyCodePanel {...panelProps(data, { localChanges: true })} />));
+    await act(async () => { resolve({ ...structuredClone(proposal), summary: "Obsolete repair" }); await pending; });
+    assert.equal(data.calls.repairs.length, 1);
+    assert.ok(!text(tree).includes("Obsolete repair"));
+    assert.ok(!text(tree).includes("Repair proposal ready."));
+    assert.deepEqual(data.calls.approvals, []);
+    assert.deepEqual(data.calls.applies, []);
+  }, data => { data.client.flyRepositoryTests = async () => ({ items: [structuredClone(testRun)] }); });
+});
+
+test("Fly suppresses obsolete repair errors but preserves current errors and exact retry identity", async () => {
+  await mounted(async (tree, data) => {
+    let reject!: (error: Error) => void;
+    data.client.generateFlyRepair = async (_project, _execution, key) => {
+      data.calls.repairs.push(key);
+      return new Promise((_resolve, fail) => { reject = fail; });
+    };
+    let pending!: Promise<void>;
+    await act(async () => { pending = button(tree.root, "Generate repair proposal").props.onClick(); });
+    await act(async () => tree.update(<FlyCodePanel {...panelProps(data, { editorManifestSha256: "9".repeat(64) })} />));
+    await act(async () => { reject(new Error("Obsolete repair error")); await pending; });
+    assert.ok(!text(tree).includes("Obsolete repair error"));
+    await act(async () => tree.update(<FlyCodePanel {...panelProps(data)} />));
+    data.client.generateFlyRepair = async (_project, _execution, key) => {
+      data.calls.repairs.push(key);
+      throw new Error("Current repair error");
+    };
+    await click(tree, "Generate repair proposal");
+    assert.ok(text(tree).includes("Current repair error"));
+    assert.equal(data.calls.repairs.length, 2);
+    assert.equal(data.calls.repairs[0], data.calls.repairs[1]);
+  }, data => { data.client.flyRepositoryTests = async () => ({ items: [structuredClone(testRun)] }); });
+});
+
 test("Fly refuses a pass when the result differs from its admitted profile or case plan", () => {
   for (const [, mutate] of admissionMutations.filter(([label]) => ["profile", "case path", "case digest", "entrypoint", "case ids", "case count"].includes(label))) {
     const run = stdioResult(); mutate(run);

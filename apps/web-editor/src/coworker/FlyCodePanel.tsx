@@ -322,11 +322,25 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
   function repair(test: FlyRepositoryTest) {
     if (!status?.automated_repair_enabled || !sameEditorSnapshot || test.state !== "failed" || !workspace ||
       test.fly_workspace_revision !== workspace.revision || test.fly_manifest_sha256 !== workspace.sha256) return;
+    const sameSnapshot = () => {
+      const live = latest.current;
+      return live.client === client && live.projectId === projectId && !live.localChanges &&
+        !live.parentBusy && live.status?.automated_repair_enabled && live.editorManifestSha256 === workspace.sha256 &&
+        live.workspace?.project_id === projectId && live.workspace.revision === workspace.revision && live.workspace.sha256 === workspace.sha256 &&
+        live.tests.some(item => item.id === test.id && item.state === "failed" && item.fly_project_id === projectId &&
+          item.fly_workspace_revision === workspace.revision && item.fly_manifest_sha256 === workspace.sha256);
+    };
+    if (renderScope !== scope.current || operation.current || !sameSnapshot()) return;
     if (!repairAttempts.current.has(test.id)) repairAttempts.current.set(test.id, "fly-repair-" + crypto.randomUUID());
     const key = repairAttempts.current.get(test.id)!;
     return perform("repair", async current => {
-      const proposal = await client.generateFlyRepair(projectId, test.id, key);
-      if (current()) { rememberProposal(proposal); setNotice("Repair proposal ready. It requires a fresh review and separate application."); }
+      if (!current() || !sameSnapshot()) return;
+      try {
+        const proposal = await client.generateFlyRepair(projectId, test.id, key);
+        if (current() && sameSnapshot()) { rememberProposal(proposal); setNotice("Repair proposal ready. It requires a fresh review and separate application."); }
+      } catch (failure) {
+        if (current() && sameSnapshot()) throw failure;
+      }
     });
   }
 
