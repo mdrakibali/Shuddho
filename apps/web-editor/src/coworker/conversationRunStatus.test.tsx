@@ -189,3 +189,26 @@ test("01C an account-client change discards a pending previous owner's file resp
     assert.doesNotMatch(content(tree), /বাংলা প্রতিবেদন/);
   });
 });
+
+test("01C changing the account cancels an outstanding private download", async () => {
+  let finishDownload!: () => void;
+  let downloadSignal: AbortSignal | undefined;
+  const priorClient = {
+    agentRun: async () => outputRun(),
+    task: async () => outputTask(),
+    download: (_artifact: Artifact, signal?: AbortSignal) => {
+      downloadSignal = signal;
+      return new Promise<void>(resolve => { finishDownload = resolve; });
+    },
+  };
+  const nextClient = { agentRun: async () => { throw new Error("Not found"); } } as unknown as CoworkerClient;
+  await mount(priorClient, async tree => {
+    let pending!: Promise<void>;
+    await act(async () => { pending = downloads(tree)[0].props.onClick(); });
+    assert.ok(downloadSignal, "the download must use the active account's cancellation signal");
+    await act(async () => tree.update(<ConversationRunStatus client={nextClient} runId="run-1" />));
+    assert.equal(downloadSignal.aborted, true);
+    await act(async () => { finishDownload(); await pending; });
+    assert.equal(downloads(tree).length, 0);
+  });
+});
