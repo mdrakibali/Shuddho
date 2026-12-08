@@ -654,6 +654,45 @@ test("Fly suppresses a delayed admission after a newer draft and retries with th
   }, functionalFixture);
 });
 
+for (const profile of ["python_unittest", "python_stdio_v1"] as const) {
+  test(`Fly ignores a late ${profile} admission error and preserves the retry key`, async () => {
+    await mounted(async (tree, data) => {
+      if (profile === "python_stdio_v1") await selectFunctionalCases(tree);
+      const label = profile === "python_stdio_v1" ? "Run reviewed cases" : "Run repository tests";
+      let reject!: (error: Error) => void;
+      data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+        data.calls.tests.push(key);
+        return new Promise((_resolve, fail) => { reject = fail; });
+      };
+      let pending!: Promise<void>;
+      await act(async () => { pending = button(tree.root, label).props.onClick(); });
+      await act(async () => tree.update(<FlyCodePanel {...panelProps(data, { localChanges: true })} />));
+      await act(async () => { reject(new Error("Old test admission failed")); await pending; });
+      assert.ok(!text(tree).includes("Old test admission failed"));
+      assert.ok(!text(tree).includes("Repository tests queued"));
+      assert.equal(data.calls.tests.length, 1);
+      await act(async () => tree.update(<FlyCodePanel {...panelProps(data)} />));
+      data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+        data.calls.tests.push(key);
+        throw new Error("Current test admission failed");
+      };
+      await click(tree, label);
+      assert.ok(text(tree).includes("Current test admission failed"));
+      assert.equal(data.calls.tests.length, 2);
+      assert.equal(data.calls.tests[0], data.calls.tests[1]);
+      data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+        data.calls.tests.push(key);
+        return { session_id: sessionId, execution: profile === "python_stdio_v1"
+          ? queuedStdio() : { ...structuredClone(testRun), state: "prepared" as const } };
+      };
+      await click(tree, label);
+      assert.equal(data.calls.tests.length, 3);
+      assert.equal(new Set(data.calls.tests).size, 1);
+      assert.ok(text(tree).includes('"Queued"'));
+    }, profile === "python_stdio_v1" ? functionalFixture : undefined);
+  });
+}
+
 test("Fly refuses a pass when the result differs from its admitted profile or case plan", () => {
   for (const [, mutate] of admissionMutations.filter(([label]) => ["profile", "case path", "case digest", "entrypoint", "case ids", "case count"].includes(label))) {
     const run = stdioResult(); mutate(run);

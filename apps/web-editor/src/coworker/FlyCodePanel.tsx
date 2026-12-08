@@ -294,7 +294,13 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
     const key = testAttempts.current.get(fingerprint)!;
     return perform("tests", async current => {
       if (!current() || !sameSnapshot()) return;
-      const response = await client.runFlyRepositoryTests(projectId, workspace.revision, key, patch?.id, options);
+      let response: Awaited<ReturnType<typeof client.runFlyRepositoryTests>>;
+      try {
+        response = await client.runFlyRepositoryTests(projectId, workspace.revision, key, patch?.id, options);
+      } catch (failure) {
+        if (current() && sameSnapshot()) throw failure;
+        return;
+      }
       if (!current() || !sameSnapshot()) return;
       const receipt = response.execution;
       const plan = receipt.stdio_plan;
