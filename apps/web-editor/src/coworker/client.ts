@@ -1431,9 +1431,12 @@ export class CoworkerClient {
     setTimeout(() => URL.revokeObjectURL(href), 10000);
   }
 
-  async download(artifact: Artifact) {
+  async download(artifact: Artifact, signal?: AbortSignal) {
     const id = identifier(artifact.id);
-    const value = await this.json<{ url: string | null; content_path: string | null }>(`/api/v1/artifacts/${id}/download`);
+    const value = await this.json<{ url: string | null; content_path: string | null }>(
+      `/api/v1/artifacts/${id}/download`, { signal },
+    );
+    signal?.throwIfAborted();
     let href: string;
     let revoke = false;
     if (value.url) {
@@ -1443,7 +1446,9 @@ export class CoworkerClient {
     } else {
       const expected = `/api/v1/artifacts/${id}/content`;
       if (value.content_path !== expected) throw new WorkspaceError("The download link is invalid.");
-      href = URL.createObjectURL(await (await this.response(expected)).blob());
+      const blob = await (await this.response(expected, { signal })).blob();
+      signal?.throwIfAborted();
+      href = URL.createObjectURL(blob);
       revoke = true;
     }
     // Never attach the account token to an object-storage URL.

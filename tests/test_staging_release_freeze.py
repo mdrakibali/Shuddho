@@ -491,6 +491,38 @@ def test_release_verification_blocks_proxy_and_ca_env(tmp_path, monkeypatch):
     assert len(client_calls) == 1
     assert json.loads(output_path.read_text())["status"] == "frozen"
 
+
+@pytest.mark.parametrize("occupied", ["file", "dangling-link"])
+def test_release_verification_rejects_occupied_output_before_authenticated_client(tmp_path, monkeypatch, capsys, occupied):
+    state_path = write_json(tmp_path / "freeze-state.json", prepared(tmp_path))
+    output_path = tmp_path / "evidence.json"
+    if occupied == "file":
+        output_path.write_bytes(b"original receipt")
+    else:
+        output_path.symlink_to(tmp_path / "missing.json")
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_RELEASE_FREEZE", "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT", "true")
+    monkeypatch.setenv("SHUDDHO_STAGING_API_BASE_URL", "https://api-staging.onrender.com")
+    monkeypatch.setenv("SHUDDHO_STAGING_TOKEN_A", "synthetic-test-token")
+    monkeypatch.setattr(
+        "sys.argv",
+        ["staging_release_freeze", "verify", "--state", str(state_path), "--output", str(output_path)],
+    )
+
+    def unexpected_client(**_kwargs):
+        pytest.fail("an occupied output must block before authenticated I/O")
+
+    monkeypatch.setattr(freeze.httpx, "Client", unexpected_client)
+    with pytest.raises(SystemExit) as raised:
+        freeze.main()
+    assert raised.value.code == 1
+    assert "Refusing to overwrite existing private evidence file" in capsys.readouterr().out
+    if occupied == "file":
+        assert output_path.read_bytes() == b"original receipt"
+    else:
+        assert output_path.readlink() == tmp_path / "missing.json"
+
+
 def test_runtime_v1_cannot_be_frozen_as_current_api(tmp_path):
     state = prepared(tmp_path)
     observed = runtime(state)

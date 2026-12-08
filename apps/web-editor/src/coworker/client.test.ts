@@ -521,6 +521,30 @@ test("CW-10 model source drafts are explicit owner requests, not sandbox dispatc
   } finally { globalThis.fetch = original; }
 });
 
+test("an aborted artifact download does not open a late signed URL", async context => {
+  const controller = new AbortController();
+  const id = "00000000-0000-4000-8000-000000000001";
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  let clicks = 0;
+  Object.defineProperty(globalThis, "document", { configurable: true, value: {
+    body: { append() {} },
+    createElement: () => ({ click: () => { clicks += 1; }, remove() {} }),
+  } });
+  context.after(() => {
+    if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
+    else Reflect.deleteProperty(globalThis, "document");
+  });
+  context.mock.method(globalThis, "fetch", async () => {
+    controller.abort();
+    return Response.json({ url: "https://objects.example/signed-download", content_path: null });
+  });
+  const client = new CoworkerClient("/backend", async () => "owner-download-token");
+  await assert.rejects(client.download({
+    id, filename: "private.pdf", content_type: "application/pdf", byte_size: 1, sha256: "a".repeat(64),
+  }, controller.signal), { name: "AbortError" });
+  assert.equal(clicks, 0);
+});
+
 test("text artifact reader fetches only the authenticated owner-bound content route and verifies its digest", async () => {
   const original = globalThis.fetch;
   const seen: { url: string; options?: RequestInit }[] = [];

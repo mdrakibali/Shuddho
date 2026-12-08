@@ -748,6 +748,17 @@ def main() -> None:
             }, indent=2))
             return
 
+        try:
+            args.output.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise StagingReleaseFreezeError(
+                f"Could not inspect private evidence destination: {type(error).__name__}."
+            ) from None
+        else:
+            raise StagingReleaseFreezeError("Refusing to overwrite existing private evidence file.")
+
         state = load_json(args.state, "release-freeze state")
         validate_prepared_state(state)
         base_url = clean_origin(env("SHUDDHO_STAGING_API_BASE_URL"))
