@@ -127,6 +127,27 @@ test("Fly retries lost-response generation with the original payload key", async
   }; });
 });
 
+test("Fly preserves an uncertain generation key across instruction changes", async () => {
+  await mounted(async (tree, data) => {
+    const enter = async (value: string) => {
+      await act(async () => tree.root.findByProps({ "aria-label": "Describe repository changes" }).props.onChange({ target: { value } }));
+      await click(tree, "Generate proposal");
+    };
+    await enter("বাংলা arithmetic repair A");
+    assert.ok(text(tree).includes("response lost after commit"));
+    await enter("Repair arithmetic B");
+    await enter("বাংলা arithmetic repair A");
+    assert.equal(data.calls.generations.length, 3);
+    assert.notEqual(data.calls.generations[0], data.calls.generations[1]);
+    assert.equal(data.calls.generations[0], data.calls.generations[2]);
+    assert.equal(new Set(data.calls.generations).size, 2);
+  }, data => { data.client.generateFlyPatch = async (_p, _r, _i, key) => {
+    data.calls.generations.push(key);
+    if (data.calls.generations.length === 1) throw new Error("response lost after commit");
+    return structuredClone(proposal);
+  }; });
+});
+
 test("Fly disabled capabilities and unsaved source block new mutations", async () => {
   await mounted(async (tree, data) => {
     assert.equal(button(tree.root, "Sync workspace").props.disabled, true);
@@ -404,6 +425,65 @@ function panelProps(data: ReturnType<typeof fixture>, changes: Partial<FlyCodePa
     onWorkspaceLoaded: () => undefined, onBusyChange: () => undefined, ...changes };
 }
 
+test("Fly rejects a captured generation callback after the instruction changes", async () => {
+  await mounted(async (tree, data) => {
+    const textarea = () => tree.root.findByProps({ "aria-label": "Describe repository changes" });
+    await act(async () => textarea().props.onChange({ target: { value: "Repair original arithmetic" } }));
+    const stale = button(tree.root, "Generate proposal").props.onClick;
+    await act(async () => textarea().props.onChange({ target: { value: "Repair different arithmetic" } }));
+    await act(async () => { await stale(); });
+    assert.deepEqual(data.calls.generations, []);
+    await click(tree, "Generate proposal");
+    assert.equal(data.calls.generations.length, 1);
+  });
+});
+
+for (const [label, changed] of [
+  ["unsaved local text", { localChanges: true }],
+  ["different editor digest", { editorManifestSha256: "9".repeat(64) }],
+] as const) {
+  test(`Fly rejects a captured generation callback after ${label}`, async () => {
+    await mounted(async (tree, data) => {
+      await act(async () => tree.root.findByProps({ "aria-label": "Describe repository changes" }).props.onChange({ target: { value: "Repair original arithmetic" } }));
+      const stale = button(tree.root, "Generate proposal").props.onClick;
+      await act(async () => tree.update(<FlyCodePanel {...panelProps(data, changed)} />));
+      await act(async () => { await stale(); });
+      assert.deepEqual(data.calls.generations, []);
+    });
+  });
+}
+
+test("Fly does not select a late generation result for an obsolete local draft", async () => {
+  await mounted(async (tree, data) => {
+    let resolve!: (value: FlyPatchProposal) => void;
+    data.client.generateFlyPatch = async (_p, _r, _i, key) => {
+      data.calls.generations.push(key);
+      return new Promise(value => { resolve = value; });
+    };
+    await act(async () => tree.root.findByProps({ "aria-label": "Describe repository changes" }).props.onChange({ target: { value: "Repair original arithmetic" } }));
+    let pending!: Promise<void>;
+    await act(async () => { pending = button(tree.root, "Generate proposal").props.onClick(); });
+    await act(async () => tree.update(<FlyCodePanel {...panelProps(data, { localChanges: true })} />));
+    await act(async () => { resolve(proposal); await pending; });
+    assert.equal(data.calls.generations.length, 1);
+    assert.equal(tree.root.findAllByProps({ "aria-label": "Exact patch review" }).length, 0);
+    assert.ok(!text(tree).includes("Proposal ready. Review every file before approving."));
+  });
+});
+
+test("Fly does not show a late generation failure for an obsolete local draft", async () => {
+  await mounted(async (tree, data) => {
+    let reject!: (error: Error) => void;
+    data.client.generateFlyPatch = async () => new Promise((_resolve, fail) => { reject = fail; });
+    await act(async () => tree.root.findByProps({ "aria-label": "Describe repository changes" }).props.onChange({ target: { value: "Repair original arithmetic" } }));
+    let pending!: Promise<void>;
+    await act(async () => { pending = button(tree.root, "Generate proposal").props.onClick(); });
+    await act(async () => tree.update(<FlyCodePanel {...panelProps(data, { localChanges: true })} />));
+    await act(async () => { reject(new Error("Old generation failed")); await pending; });
+    assert.ok(!text(tree).includes("Old generation failed"));
+  });
+});
+
 function queuedStdio(): FlyRepositoryTest {
   return { ...stdioResult(), state: "prepared", result: {}, attempts: 0, started_at: null, finished_at: null };
 }
@@ -573,6 +653,45 @@ test("Fly suppresses a delayed admission after a newer draft and retries with th
     assert.ok(text(tree).includes('"Queued"'));
   }, functionalFixture);
 });
+
+for (const profile of ["python_unittest", "python_stdio_v1"] as const) {
+  test(`Fly ignores a late ${profile} admission error and preserves the retry key`, async () => {
+    await mounted(async (tree, data) => {
+      if (profile === "python_stdio_v1") await selectFunctionalCases(tree);
+      const label = profile === "python_stdio_v1" ? "Run reviewed cases" : "Run repository tests";
+      let reject!: (error: Error) => void;
+      data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+        data.calls.tests.push(key);
+        return new Promise((_resolve, fail) => { reject = fail; });
+      };
+      let pending!: Promise<void>;
+      await act(async () => { pending = button(tree.root, label).props.onClick(); });
+      await act(async () => tree.update(<FlyCodePanel {...panelProps(data, { localChanges: true })} />));
+      await act(async () => { reject(new Error("Old test admission failed")); await pending; });
+      assert.ok(!text(tree).includes("Old test admission failed"));
+      assert.ok(!text(tree).includes("Repository tests queued"));
+      assert.equal(data.calls.tests.length, 1);
+      await act(async () => tree.update(<FlyCodePanel {...panelProps(data)} />));
+      data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+        data.calls.tests.push(key);
+        throw new Error("Current test admission failed");
+      };
+      await click(tree, label);
+      assert.ok(text(tree).includes("Current test admission failed"));
+      assert.equal(data.calls.tests.length, 2);
+      assert.equal(data.calls.tests[0], data.calls.tests[1]);
+      data.client.runFlyRepositoryTests = async (_project, _revision, key) => {
+        data.calls.tests.push(key);
+        return { session_id: sessionId, execution: profile === "python_stdio_v1"
+          ? queuedStdio() : { ...structuredClone(testRun), state: "prepared" as const } };
+      };
+      await click(tree, label);
+      assert.equal(data.calls.tests.length, 3);
+      assert.equal(new Set(data.calls.tests).size, 1);
+      assert.ok(text(tree).includes('"Queued"'));
+    }, profile === "python_stdio_v1" ? functionalFixture : undefined);
+  });
+}
 
 test("Fly refuses a pass when the result differs from its admitted profile or case plan", () => {
   for (const [, mutate] of admissionMutations.filter(([label]) => ["profile", "case path", "case digest", "entrypoint", "case ids", "case count"].includes(label))) {
