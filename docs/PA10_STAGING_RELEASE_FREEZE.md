@@ -72,6 +72,10 @@ uv run --locked --extra coworker python -m scripts.staging_release_freeze verify
   --output /secure/release/pa10-staging-release-freeze.json
 ```
 
+Choose a fresh output filename for each verification. The verifier rejects an
+occupied destination before making an authenticated request. The final write
+still creates the receipt exclusively so a concurrent write is preserved.
+
 A successful artifact has `status="frozen"` and binds:
 
 - release ID;

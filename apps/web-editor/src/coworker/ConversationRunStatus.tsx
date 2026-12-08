@@ -27,13 +27,13 @@ function RunOutputFiles({ client, run }: { client: CoworkerClient; run: AgentRun
   const [revision, setRevision] = useState(0);
   const scope = `${selection}:${revision}`;
   const generation = useRef(0);
-  const [snapshot, setSnapshot] = useState<{ scope: string; client: CoworkerClient; files: Artifact[]; loading: boolean; unavailable: boolean } | null>(null);
-  const [download, setDownload] = useState({ scope: "", id: "", error: "" });
+  const [snapshot, setSnapshot] = useState<{ scope: string; client: CoworkerClient; signal: AbortSignal; files: Artifact[]; loading: boolean; unavailable: boolean } | null>(null);
+  const [download, setDownload] = useState<{ signal: AbortSignal; id: string; error: string } | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
     const request = ++generation.current;
-    setSnapshot({ scope, client, files: [], loading: taskIds.length > 0, unavailable: false });
+    setSnapshot({ scope, client, signal: controller.signal, files: [], loading: taskIds.length > 0, unavailable: false });
     if (taskIds.length > 0) void (async () => {
       const results = await Promise.allSettled(taskIds.map(async id => {
         const task = await client.task(id, controller.signal);
@@ -47,7 +47,7 @@ function RunOutputFiles({ client, run }: { client: CoworkerClient; run: AgentRun
       if (controller.signal.aborted || generation.current !== request) return;
       const files = [...new Map(results.flatMap(result => result.status === "fulfilled" ? result.value : [])
         .map(artifact => [artifact.id, artifact])).values()];
-      setSnapshot({ scope, client, files, loading: false, unavailable: results.some(result => result.status === "rejected") });
+      setSnapshot({ scope, client, signal: controller.signal, files, loading: false, unavailable: results.some(result => result.status === "rejected") });
     })();
     return () => { controller.abort(); generation.current++; };
     // selection contains the exact ordered task IDs; unchanged polls need no duplicate file reads.
@@ -55,15 +55,16 @@ function RunOutputFiles({ client, run }: { client: CoworkerClient; run: AgentRun
 
   if (taskIds.length === 0) return null;
   const current = snapshot?.scope === scope && snapshot.client === client ? snapshot : null;
-  const downloadState = download.scope === scope ? download : null;
+  const downloadState = download?.signal === current?.signal ? download : null;
   async function downloadFile(artifact: Artifact) {
-    const request = generation.current;
-    setDownload({ scope, id: artifact.id, error: "" });
+    const signal = current?.signal;
+    if (!signal || signal.aborted) return;
+    setDownload({ signal, id: artifact.id, error: "" });
     try {
-      await client.download(artifact);
-      if (generation.current === request) setDownload({ scope, id: "", error: "" });
+      await client.download(artifact, signal);
+      if (!signal.aborted) setDownload(null);
     } catch (cause) {
-      if (generation.current === request) setDownload({ scope, id: "",
+      if (!signal.aborted) setDownload({ signal, id: "",
         error: cause instanceof Error ? cause.message : "This file could not be downloaded. Try again." });
     }
   }
