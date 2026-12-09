@@ -66,9 +66,13 @@ def test_daily_prepare_binds_the_approved_v3_runtime(monkeypatch, tmp_path, defe
         })
 
     real_client = httpx.Client
-    monkeypatch.setattr(probe.httpx, "Client", lambda **options: real_client(
-        **options, transport=httpx.MockTransport(transport),
-    ))
+
+    def staging_client(**options):
+        assert options.get("trust_env") is False
+        assert options.get("follow_redirects") is False
+        return real_client(**options, transport=httpx.MockTransport(transport))
+
+    monkeypatch.setattr(probe.httpx, "Client", staging_client)
     monkeypatch.setattr(probe, "load_owned", lambda *_args: {
         "owner_id": "synthetic-owner",
         "automation": {
@@ -1106,9 +1110,13 @@ def test_verify_deadline_and_proactive_producer_notification_bindings(
         return httpx.Response(200, json=responses[request.url.path])
 
     client = httpx.Client
-    monkeypatch.setattr(probe.httpx, "Client", lambda **kwargs: client(
-        transport=httpx.MockTransport(transport), **kwargs,
-    ))
+
+    def staging_client(**kwargs):
+        assert kwargs.get("trust_env") is False
+        assert kwargs.get("follow_redirects") is False
+        return client(transport=httpx.MockTransport(transport), **kwargs)
+
+    monkeypatch.setattr(probe.httpx, "Client", staging_client)
     monkeypatch.setattr(probe, "release_identity", lambda *_args, **_kwargs: release)
     monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_SCHEDULED_PROFILES", "true")
     monkeypatch.setenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT", "true")

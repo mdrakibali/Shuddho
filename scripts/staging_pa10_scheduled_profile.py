@@ -470,7 +470,7 @@ def prepare(args: argparse.Namespace) -> dict:
     require_fresh_evidence_path(args.state)
     base_url = clean_origin(env("SHUDDHO_STAGING_API_BASE_URL"))
     token = env("SHUDDHO_STAGING_TOKEN_A")
-    with httpx.Client(base_url=base_url, timeout=20, follow_redirects=False) as client:
+    with httpx.Client(base_url=base_url, timeout=20, follow_redirects=False, trust_env=False) as client:
         release = release_identity(
             client, token, args.rollout, args.provider_policy_plan,
             require_v3=args.scenario == "daily_coworker",
@@ -552,7 +552,7 @@ def verify(args: argparse.Namespace) -> dict:
     deadline = time.monotonic() + max(1, args.timeout)
     last_error: ScheduledProfileProbeFailure | None = None
 
-    with httpx.Client(base_url=base_url, timeout=20, follow_redirects=False) as client:
+    with httpx.Client(base_url=base_url, timeout=20, follow_redirects=False, trust_env=False) as client:
         while time.monotonic() < deadline:
             try:
                 release = release_identity(
@@ -848,7 +848,7 @@ def pause_two_day(args: argparse.Namespace) -> dict:
         raise ScheduledProfileProbeFailure("Prepared active automation revision is invalid.")
     base_url = clean_origin(env("SHUDDHO_STAGING_API_BASE_URL"))
     token = env("SHUDDHO_STAGING_TOKEN_A")
-    with httpx.Client(base_url=base_url, timeout=20, follow_redirects=False) as client:
+    with httpx.Client(base_url=base_url, timeout=20, follow_redirects=False, trust_env=False) as client:
         release = release_identity(client, token, args.rollout, args.provider_policy_plan, require_v3=True)
         if release != state.get("release"):
             raise ScheduledProfileProbeFailure("Release changed before two-day pause.")

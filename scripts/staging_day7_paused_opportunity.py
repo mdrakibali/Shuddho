@@ -99,7 +99,7 @@ def collect_paused_opportunity(args: argparse.Namespace) -> dict:
     baseline_runs = _baseline(paused, "pause_baseline_run_ids")
     baseline_notices = _baseline(paused, "pause_baseline_notification_ids")
 
-    with httpx.Client(base_url=origin, timeout=20, follow_redirects=False) as client:
+    with httpx.Client(base_url=origin, timeout=20, follow_redirects=False, trust_env=False) as client:
         release = release_identity(client, token, args.rollout, args.provider_policy_plan, require_v3=True)
         if release != first["release"]:
             raise ScheduledProfileProbeFailure("Deployed release changed since Day 7.")

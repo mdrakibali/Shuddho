@@ -520,7 +520,13 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
             raise AssertionError(f"Unexpected request: {path}")
 
     client = Client()
-    monkeypatch.setattr(probe.httpx, "Client", lambda **_args: client)
+
+    def staging_client(**kwargs):
+        assert kwargs.get("trust_env") is False
+        assert kwargs.get("follow_redirects") is False
+        return client
+
+    monkeypatch.setattr(probe.httpx, "Client", staging_client)
     if unexpected and unexpected.startswith("revision_"):
         with pytest.raises(probe.ScheduledProfileProbeFailure, match="[Rr]evision|schema"):
             probe.pause_two_day(args)
@@ -809,7 +815,12 @@ def test_read_only_paused_opportunity_collector_proves_zero_or_rejects_new_activ
         def post(self, *_args, **_kwargs):
             raise AssertionError("The post-pause observer must be read-only.")
 
-    monkeypatch.setattr(check.httpx, "Client", lambda **_kwargs: Client())
+    def staging_client(**kwargs):
+        assert kwargs.get("trust_env") is False
+        assert kwargs.get("follow_redirects") is False
+        return Client()
+
+    monkeypatch.setattr(check.httpx, "Client", staging_client)
     import os
     import stat
 
