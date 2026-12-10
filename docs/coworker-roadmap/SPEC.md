@@ -6,6 +6,39 @@ Present one continuous Shuddho coworker that remembers authorized project contex
 tracks goals, resumes bounded work, produces inspectable artifacts, schedules useful
 work and prepares consequential actions for exact human approval.
 
+## Multilingual personal agent and Coworker
+
+A user can delegate a task now or give Rukh an ongoing responsibility. For example,
+a user can ask in Arabic for a Spanish project briefing every Monday, using only
+the selected documents. They can later open that briefing in the original
+conversation, ask in English for a change, or pause future briefings. This is a
+target user journey. Hosted acceptance requires evidence for each step.
+
+| User action | Existing component and responsibility |
+| --- | --- |
+| Ask, clarify or switch language | Coworker conversation retains the original instruction. The reviewed brief identifies the requested deliverable, output language and versioned sources. A language switch alone grants no new access. |
+| Delegate ongoing work | The personal goal owns the objective, owner, budget and allowed resources. An approved automation binds the schedule, timezone, output language, pause state and read scope. Each valid occurrence can admit one bounded run. |
+| Do the work | Temporal resumes durable work. Runtime v3 selects enabled, registered tools for private document generation and brokered browser reads. Writing opens eligible outputs for revision. Fly handles coding through its own reviewed repository and isolated execution workflow. |
+| Return, revise or act | The originating conversation links the verified private artifact. External sends, reservations and other consequential operations use their existing exact preview and approval. An uncertain outcome goes through reconciliation. |
+
+Keep interaction language, source language and requested output language distinct.
+Preserve original text alongside source/version references. A task-specific language
+choice takes precedence over the run default. When the desired language is unclear,
+show the choice in the reviewed brief before admitting work. Keep UI translation,
+intent routing and generated-output quality as separate acceptance criteria.
+When language or phrasing makes intent uncertain, the target behavior is a
+clarifying question in the user's interaction language. Tool names, ownership
+checks, approval bindings and execution identifiers stay server-owned across
+languages. An English follow-up can revise a Spanish artifact without changing
+its approved output language unless the user requests that change.
+
+For each language and workflow offered for release, exercise the same intent,
+clarification, cancellation and approval boundaries. Include mixed-language turns,
+right-to-left text and regional tags. Have fluent reviewers assess delivered content
+and source fidelity. Measure elapsed time and tokens or cost per accepted result.
+Protected Bangla and English pilot cases remain an initial evaluation cohort within
+this multilingual product. Additional release claims require their own evidence.
+
 ## Preserve
 
 Preserve the free multilingual/Bangla writing experience, local fallback engines,
