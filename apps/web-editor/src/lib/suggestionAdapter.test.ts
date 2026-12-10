@@ -3,6 +3,7 @@ import test from "node:test";
 import { normalizeAnalyzeResponse } from "./analysis";
 import { mergeLlmJobIntoAnalysis } from "./llmStatus";
 import { getPrimaryReplacement, normalizeGatewaySuggestions } from "./suggestionAdapter";
+import { resolveSuggestionMatch } from "./textSurface";
 import type { AnalyzeResponse } from "@shared/schemas/contracts";
 
 const text = "আমি বাংলা লিখি  ।। বাংলা বাংলা ভাষা খুব সুন্দর !!";
@@ -51,4 +52,43 @@ test("mixed camelCase and snake_case arrays normalize", () => {
 test("terminal result replaces stale queued llm_used=false", () => {
   const merged = normalizeAnalyzeResponse(mergeLlmJobIntoAnalysis(current(), { status: "completed", llm_status: "completed", llm_used: true, suggestions: [camel] } as any), text, "standard");
   assert.equal(merged.llm_used, true);
+});
+
+test("resolves repeated mixed-language correction after an emoji with UTF-16 offsets", () => {
+  const sourceText = "🙂 এই draft review করুন। এই draft review করুন।";
+  const originalText = "এই draft review করুন";
+  const utf16Start = sourceText.lastIndexOf(originalText);
+  const codePointStart = Array.from(sourceText.slice(0, utf16Start)).length;
+  const codePointEnd = codePointStart + Array.from(originalText).length;
+  const suggestion = normalizeGatewaySuggestions([{
+    id: "unicode-span-1",
+    ruleId: "writing.mixed",
+    type: "grammar",
+    severity: "medium",
+    originalText,
+    suggestedText: "এই draft যাচাই করুন",
+    replacementOptions: ["এই draft যাচাই করুন"],
+    span: {
+      startIndex: codePointStart,
+      endIndex: codePointEnd,
+      codePointStartIndex: codePointStart,
+      codePointEndIndex: codePointEnd,
+      utf16StartIndex: utf16Start,
+      utf16EndIndex: utf16Start + originalText.length,
+    },
+    confidence: 0.9,
+    source: "model",
+  }], sourceText)[0];
+
+  assert.ok(suggestion);
+  const match = resolveSuggestionMatch(sourceText, suggestion);
+  assert.equal(match.status, "current");
+  if (match.status === "current") {
+    assert.equal(match.spanStart, utf16Start);
+    assert.equal(match.spanEnd, utf16Start + originalText.length);
+    const corrected = sourceText.slice(0, match.spanStart)
+      + getPrimaryReplacement(suggestion)
+      + sourceText.slice(match.spanEnd);
+    assert.equal(corrected, "🙂 এই draft review করুন। এই draft যাচাই করুন।");
+  }
 });
