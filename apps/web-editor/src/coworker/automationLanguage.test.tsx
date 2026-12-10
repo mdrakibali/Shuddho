@@ -73,7 +73,7 @@ function control(root: ReactTestInstance, label: string, type: "select" | "input
   return parent.findByType(type);
 }
 
-async function selectLanguage(tree: ReactTestRenderer, value: "en" | "bn") {
+async function selectLanguage(tree: ReactTestRenderer, value: string) {
   await act(async () => {
     control(tree.root, "Output language", "select").props.onChange({ target: { value } });
   });
@@ -170,5 +170,66 @@ test("changing output language after a lost response creates a distinct reviewed
     assert.notEqual(data.requests[0].key, data.requests[1].key);
     assert.equal(data.accepted.size, 2);
     assert.equal(tree.root.findAllByProps({ role: "alert" }).length, 0);
+  }, { lostResponse: true });
+});
+
+test("named output languages and automatic selection use the existing automation contract", async () => {
+  await mounted(async (tree, data) => {
+    for (const tag of ["ar", "es", "hi", "auto"]) {
+      const options = control(tree.root, "Output language", "select").findAllByType("option");
+      assert.ok(options.some(option => option.props.value === tag), `Missing selectable language: ${tag}`);
+      await selectLanguage(tree, tag);
+      await submit(tree);
+      assert.equal(data.requests.at(-1)?.input.output_language, tag);
+    }
+  });
+});
+
+test("custom language tags bind exact briefing review and retry identity", async () => {
+  await mounted(async (tree, data) => {
+    await selectLanguage(tree, "custom");
+    const enterTag = async (value: string) => {
+      await act(async () => {
+        control(tree.root, "Language code", "input").props.onChange({ target: { value } });
+      });
+    };
+    await act(async () => {
+      control(tree.root, "Create a private daily/weekly briefing", "input")
+        .props.onChange({ target: { checked: true } });
+    });
+    const approval = () => control(tree.root, "I approve this exact", "input");
+    const approve = async () => {
+      await act(async () => { approval().props.onChange({ target: { checked: true } }); });
+    };
+
+    for (const invalid of ["", "Brazilian Portuguese", "pt_BR", "zh-" + "a".repeat(33)]) {
+      await enterTag(invalid);
+      assert.equal(approval().props.disabled, true);
+      assert.equal(tree.root.findByProps({ type: "submit" }).props.disabled, true);
+      await submit(tree);
+      assert.equal(data.requests.length, 0);
+    }
+
+    await enterTag("pt-BR");
+    const review = tree.root.findAllByType("fieldset").find(item =>
+      item.findAllByType("legend").some(legend => legend.children.includes("Approve this exact recurring briefing")));
+    assert.ok(review);
+    assert.ok(review.findByType("p").children.includes("pt-BR"));
+    await approve();
+    await submit(tree);
+    await submit(tree);
+    assert.deepEqual(data.requests.map(item => item.input.output_language), ["pt-BR", "pt-BR"]);
+    assert.equal(data.requests[0].key, data.requests[1].key);
+    assert.equal(data.accepted.size, 1);
+
+    await approve();
+    await enterTag("zh-Hant");
+    assert.equal(approval().props.checked, false);
+    await submit(tree);
+    assert.equal(data.requests.length, 2);
+    await approve();
+    await submit(tree);
+    assert.equal(data.requests[2].input.output_language, "zh-Hant");
+    assert.notEqual(data.requests[2].key, data.requests[1].key);
   }, { lostResponse: true });
 });

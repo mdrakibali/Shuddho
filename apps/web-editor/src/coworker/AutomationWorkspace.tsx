@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { CoworkerClient, type AgentNotification, type AutomationHistoryItem, type BrowserPushConfig, type ConnectorReadGrant, type NotificationDigest, type NotificationPreferences, type PersonalAutomation, type PersonalGoal } from "./client";
+import OutputLanguagePicker, { outputLanguages, validCustomLanguageTag } from "./OutputLanguagePicker";
 
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
 const PROACTIVE_TOOLS: { id: PersonalAutomation["tool_allowlist"][number]; label: string }[] = [
@@ -53,7 +54,11 @@ export default function AutomationWorkspace({ client }: { client: CoworkerClient
   const [onceAt, setOnceAt] = useState("");
   const [editOnceAt, setEditOnceAt] = useState("");
   const [timezone, setTimezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
-  const [outputLanguage, setOutputLanguage] = useState<"en" | "bn">("en");
+  const [languageChoice, setLanguageChoice] = useState("en");
+  const [customLanguage, setCustomLanguage] = useState("");
+  const outputLanguage = languageChoice === "custom" ? customLanguage : languageChoice;
+  const languageValid = languageChoice !== "custom" || validCustomLanguageTag(customLanguage);
+  const languageLabel = outputLanguages.find(([code]) => code === outputLanguage)?.[1] ?? outputLanguage;
   const [quiet, setQuiet] = useState(true);
   const [expiresAtLocal, setExpiresAtLocal] = useState(() => {
     const value = new Date(Date.now() + 8 * 24 * 60 * 60 * 1000);
@@ -138,9 +143,18 @@ export default function AutomationWorkspace({ client }: { client: CoworkerClient
     return () => controller.abort();
   }, [client]);
 
+  function invalidateLanguageReview() {
+    setAcceptedBriefingSchedule(null);
+    createKey.current = "";
+  }
+
   async function create(event: FormEvent) {
     event.preventDefault();
     if (!selectedGoal || busy) return;
+    if (!languageValid) {
+      setError("Enter a language code such as pt-BR or zh-Hant.");
+      return;
+    }
     if ((kind === "daily" || kind === "weekly") && briefing && !briefingScopeReady) {
       setError("A project briefing requires an owned project and one to five approved current project documents on the selected goal.");
       return;
@@ -501,19 +515,15 @@ export default function AutomationWorkspace({ client }: { client: CoworkerClient
           {kind === "once" && <label>One-time instant (ISO 8601 with UTC offset)<input required type="text" value={onceAt} placeholder="2027-01-15T09:00:00+06:00" onChange={event => { setOnceAt(event.target.value); createKey.current = ""; }} /><span className="cw-fineprint">The explicit offset fixes the actual instant even when daylight saving changes. The timezone below is used for quiet hours and display.</span></label>}
           {kind !== "once" && kind !== "event" && kind !== "meeting" && kind !== "email" && <label>Local time<input type="time" required value={at} onChange={event => { setAt(event.target.value); createKey.current = ""; }} /></label>}
           <label>Timezone<input required maxLength={64} value={timezone} onChange={event => { setTimezone(event.target.value); createKey.current = ""; }} /></label>
-          <label>Output language<select value={outputLanguage} disabled={Boolean(busy)} onChange={event => {
-            setOutputLanguage(event.target.value as "en" | "bn");
-            setAcceptedBriefingSchedule(null);
-            createKey.current = "";
-          }}>
-            <option value="en">English</option><option value="bn">Bangla (বাংলা)</option>
-          </select></label>
+          <OutputLanguagePicker choice={languageChoice} customTag={customLanguage} disabled={Boolean(busy)}
+            onChoice={value => { setLanguageChoice(value); invalidateLanguageReview(); }}
+            onCustomTag={value => { setCustomLanguage(value); invalidateLanguageReview(); }} />
           <label><input type="checkbox" checked={quiet} onChange={event => { setQuiet(event.target.checked); createKey.current = ""; }} /> Delay in-app notifications during 22:00–07:00 quiet hours</label>
           {(kind === "daily" || kind === "weekly") && briefing && <fieldset>
             <legend>Approve this exact recurring briefing</legend>
             <p className="cw-fineprint">
               {kind === "daily" ? "Every day" : weekdays.join(", ")} at {at} ({timezone}).
-              Output language: {outputLanguage === "bn" ? "Bangla (বাংলা)" : "English"}.
+              Output language: {languageValid ? languageLabel : "Choose a valid language"}.
               Goal revision {selectedGoal?.revision ?? "not selected"}; {selectedGoal?.project_id ? "project-bound" : "no project selected"}; {selectedGoalDocumentCount} authorized project document(s).
               {!briefingScopeReady ? " Select an owned project and approve one to five current project documents in Goals before scheduling." : ""}
               Expires {expiresAtLocal ? new Date(expiresAtLocal).toLocaleString() : "not set"}.
@@ -521,11 +531,11 @@ export default function AutomationWorkspace({ client }: { client: CoworkerClient
               {quiet ? " Notifications are delayed during 22:00–07:00; the Agent run is not delayed." : " Notifications are not quiet-hours delayed."}
               Each occurrence starts at most one bounded private run; it cannot send or publish.
             </p>
-            <label><input type="checkbox" checked={briefingScheduleApproved}
+            <label><input type="checkbox" disabled={!languageValid} checked={briefingScheduleApproved}
               onChange={event => setAcceptedBriefingSchedule(event.target.checked ? briefingScheduleSnapshot : null)} />
               I approve this exact repeating time, timezone, output language, goal revision, and read scope.</label>
           </fieldset>}
-          <button className="cw-primary" type="submit" disabled={Boolean(busy) || !selectedGoal || ((kind === "daily" || kind === "weekly") && briefing && (!briefingScopeReady || !briefingExpiryReady || !briefingScheduleApproved)) || (kind === "once" && !futureOneTimeInstant(onceAt)) || (kind === "weekly" && weekdays.length === 0) || (kind === "event" && !eventGrantId) || (kind === "email" && !emailGrantId) || (kind === "meeting" && !meetingGrantId) || (kind === "proactive" && proactiveTools.length === 0)}>{busy === "create" ? "Saving…" : "Create automation"}<span aria-hidden="true">↗</span></button>
+          <button className="cw-primary" type="submit" disabled={Boolean(busy) || !languageValid || !selectedGoal || ((kind === "daily" || kind === "weekly") && briefing && (!briefingScopeReady || !briefingExpiryReady || !briefingScheduleApproved)) || (kind === "once" && !futureOneTimeInstant(onceAt)) || (kind === "weekly" && weekdays.length === 0) || (kind === "event" && !eventGrantId) || (kind === "email" && !emailGrantId) || (kind === "meeting" && !meetingGrantId) || (kind === "proactive" && proactiveTools.length === 0)}>{busy === "create" ? "Saving…" : "Create automation"}<span aria-hidden="true">↗</span></button>
           <p className="cw-fineprint">A schedule or connected event never grants email, calendar-write, purchase, or provider authority. Briefings are restricted to the existing daily-plan tool; selected provider content remains untrusted context. Consequential actions still use the separate approval boundary.</p>
         </form>
       </section>

@@ -13,6 +13,7 @@ import { RukhCompanionMark } from "./CoworkerWelcome";
 import NavigationIcon from "./WorkspaceNavigationIcon";
 import GoalWorkspace from "./GoalWorkspace";
 import AutomationWorkspace from "./AutomationWorkspace";
+import OutputLanguagePicker, { outputLanguages } from "./OutputLanguagePicker";
 import BrowserWorkspace from "./BrowserWorkspace";
 import FlyWorkspace from "./FlyWorkspace";
 import NegotiationWorkspace from "./NegotiationWorkspace";
@@ -31,16 +32,6 @@ const originalService: WorkSkill = {
 };
 
 const labels = { queued: "Queued", running: "In progress", cancelling: "Stopping", completed: "Ready", needs_input: "Details needed", failed: "Could not finish", cancelled: "Cancelled" };
-const languages = [
-  ["auto", "Same as source"], ["en", "English"], ["bn", "বাংলা · Bangla"], ["hi", "हिन्दी · Hindi"],
-  ["ar", "العربية · Arabic"], ["es", "Español · Spanish"], ["fr", "Français · French"], ["de", "Deutsch · German"],
-  ["pt", "Português · Portuguese"], ["ur", "اردو · Urdu"], ["zh", "中文 · Chinese"], ["ja", "日本語 · Japanese"],
-  ["ko", "한국어 · Korean"], ["it", "Italiano · Italian"], ["ru", "Русский · Russian"], ["id", "Bahasa Indonesia"],
-  ["tr", "Türkçe · Turkish"], ["vi", "Tiếng Việt · Vietnamese"], ["ta", "தமிழ் · Tamil"], ["te", "తెలుగు · Telugu"],
-  ["mr", "मराठी · Marathi"], ["ne", "नेपाली · Nepali"], ["fa", "فارسی · Persian"], ["he", "עברית · Hebrew"],
-  ["th", "ไทย · Thai"], ["ms", "Bahasa Melayu"], ["nl", "Nederlands · Dutch"], ["pl", "Polski · Polish"],
-  ["uk", "Українська · Ukrainian"], ["sv", "Svenska · Swedish"], ["sw", "Kiswahili · Swahili"], ["fil", "Filipino"],
-];
 const message = (error: unknown) => error instanceof Error ? error.message : "This action could not finish. Please try again.";
 
 export function TaskResult({ task, client, revise, prepareEmail, prepareSocial }: { task: CoworkerTask; client: CoworkerClient; revise: () => void; prepareEmail?: (draft: EmailDraft) => void; prepareSocial?: (text: string) => void }) {
@@ -277,7 +268,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
     setSkillId(task.skill_id ?? "report_email");
     setInstruction(task.instruction); setNotes(task.input.notes); setSelectedDocs(task.input.document_ids);
     setResearch(task.input.research ?? { query: "", time_range: "any" });
-    if (languages.some(([code]) => code === task.output_language)) setLanguage(task.output_language);
+    if (outputLanguages.some(([code]) => code === task.output_language)) setLanguage(task.output_language);
     else { setLanguage("custom"); setCustomLanguage(task.output_language); }
     submission.current = undefined;
     setNotice("Your original sources are ready above. Add the missing details or change the request, then create a new draft.");
@@ -421,8 +412,8 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
           } catch (error) { setError(message(error)); }
           finally { setBusy(""); }
         }}>Delete</button></div>)}</div></details>}
-        <label>Output language<select value={language} onChange={event => setLanguage(event.target.value)}>{languages.map(([code, name]) => <option key={code} value={code}>{name}</option>)}<option value="custom">Another language</option></select></label>
-        {language === "custom" && <label>Language code<input value={customLanguage} onChange={event => setCustomLanguage(event.target.value)} placeholder="For example, en-GB or si" pattern="[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*" maxLength={35} required /></label>}
+        <OutputLanguagePicker choice={language} customTag={customLanguage}
+          onChoice={setLanguage} onCustomTag={setCustomLanguage} />
         {activeSkill && skills.length > 1 && <p className="cw-output-formats">{activeSkill.output}</p>}
         <button className="cw-primary" type="submit" disabled={Boolean(busy) || !workspace || !activeSkill || skillId === "report_email" && !notes.trim() && selectedDocs.length === 0}>{busy === "submit" ? "Starting your task…" : skillId === "report_email" ? "Create report & email draft" : "Create draft"}<span aria-hidden="true">↗</span></button>
         <p className="cw-fineprint">Once submitted, your task continues if you close this page. You review the results before using them.</p>

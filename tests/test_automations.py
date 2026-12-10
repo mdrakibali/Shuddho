@@ -1792,7 +1792,9 @@ def test_daily_briefing_requires_runtime_v3_planner_and_work_services(
     assert response.json()["error"]["code"] == "briefing_unavailable"
 
 
+@pytest.mark.parametrize("output_language", ["en", "ar", "pt-BR"])
 def test_daily_briefing_starts_one_runtime_v3_daily_plan_run_and_notifies_completion(
+    output_language,
     automation_client,
     automation_container,
 ):
@@ -1804,6 +1806,7 @@ def test_daily_briefing_starts_one_runtime_v3_daily_plan_run_and_notifies_comple
     )
     assert goal["project_id"] == project_id
     body = briefing_automation_payload(goal)
+    body["output_language"] = output_language
     response = client.post(
         "/api/v1/automations",
         headers=auth | {"Idempotency-Key": "briefing-automation"},
@@ -1811,6 +1814,7 @@ def test_daily_briefing_starts_one_runtime_v3_daily_plan_run_and_notifies_comple
     )
     assert response.status_code == 201
     automation = response.json()
+    assert automation["output_language"] == output_language
     assert automation["run_profile"] == "briefing"
     assert automation["connector_read_grant_ids"] == []
 
@@ -1827,6 +1831,7 @@ def test_daily_briefing_starts_one_runtime_v3_daily_plan_run_and_notifies_comple
     with automation_container.repository.sessions() as db:
         run = db.get(AgentRun, first["run_id"])
         assert run is not None
+        assert run.output_language == output_language
         assert run.runtime_version == 3
         assert run.tool_allowlist == ["daily_plan.create"]
         assert run.connector_read_grant_ids == []
