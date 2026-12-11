@@ -1,0 +1,13 @@
+# 09 — Coworker ও agent runtime verification
+
+পরিধি ছিল Coworker web entry-এর HTTP, anonymous mounted API, browser mock session ও local SQLite service fixtures। পূর্ণ environment-এর জন্য Supabase ও Temporal এবং প্রাসঙ্গিক ক্ষেত্রে provider access দরকার। [Application architecture](../phase-02-architecture/07_AGENT_ARCHITECTURE.md)
+
+| Journey stage | Runtime evidence | Status |
+|---|---|---|
+| Open shell and standalone | Coworker Vite startup HTML 200; shell /coworker route returns SPA. Previous public route wait targeted a sign-in modal requiring authOpen/auth and timed out. That smoke did not establish an anonymous login failure. Browser synthetic identity behind fixture successfully reached workspace and received sourced file handoff UI. | PASS HTTP; MOCK VERIFIED browser session. [Gate L213](../../../apps/web-editor/src/coworker/CoworkerGate.tsx#L213) |
+| Real authenticated frontend | No managed Supabase sandbox/account configured for this audit. Protected routes 401 as designed. | BLOCKED live auth, MOCK VERIFIED using fixture JWT/JWKS. |
+| Create conversation/task and agent run | Signed in-process HTTP conversation dispatch/activity test, task/events persistence, agent admission/idempotency owner isolation, two-run progress and scoped cancel. | MOCK VERIFIED for local API+SQLite and synthetic identity. [Dispatch L180](../../../tests/test_conversation_dispatch.py#L180) · [Two runs L465](../../../tests/test_conversation_dispatch.py#L465) · [Agent L621](../../../tests/test_coworker.py#L621) |
+| Plan/execute tools and read effects | Agent run and task APIs persisted and list/status fields tested. DocumentRunner fake drafting and actual format output separately verified. Fake dispatcher outbox recovery, recurrence dedup/buffer, no outbound tool side effects. | PARTIAL, no full provider/model/tool worker chain. [Outbox L588](../../../tests/test_coworker.py#L588) · [Schedule test L441](../../../tests/test_automations.py#L441) |
+| Complete/cancel/retry across process | API cancellation, two-run isolation and artifact retry/readback in fixture. No live worker, real approval wait or restart durability qualification. | MOCK VERIFIED fixture; BLOCKED Temporal chain. [Artifact retry test L3747](../../../tests/test_coworker.py#L3747) |
+
+Audit-এ real email/message/action ও arbitrary code execution চালানো হয়নি। সম্পূর্ণ Coworker flow যাচাইয়ে অনুমোদিত test identity, DB, storage, live Temporal এবং journey অনুযায়ী provider ও feature flags দরকার। এই phase-এ API-এর একটি অংশ ও fixture workflow চলেছে। [Test tally](13_AUTOMATED_TEST_RESULTS.md) · [Temporal gaps](10_TEMPORAL_WORKER_VERIFICATION.md)

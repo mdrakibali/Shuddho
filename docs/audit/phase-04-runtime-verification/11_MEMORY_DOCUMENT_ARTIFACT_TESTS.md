@@ -1,0 +1,13 @@
+# 11 — Memory, documents ও artifacts
+
+## পরীক্ষার ফল
+
+| Area | What ran | Status / boundary |
+|---|---|---|
+| Memory | pytest tests/test_context_memory.py and memory owner API test, reviewed brief pin check, approval/expiry/revoke/scope fixtures. | **MOCK VERIFIED** for API and bounded context with SQLite/generated principals. Storage rows/context selection run for real; no paid model use or hosted persistence. [Memory tests L81](../../../tests/test_context_memory.py#L81) · [Pinned L62](../../../tests/test_conversation_task_briefs.py#L62) · [Owner API L1892](../../../tests/test_coworker.py#L1892) |
+| Documents | POST/list/content with generated signed fixture owner, no owner crossover, byte/hash checks, create/edit/write-copy handoff in sandboxed browser mock. | **MOCK VERIFIED** local API and real browser fixture. UI network intercepted, SQLite/object metadata in API tests persisted locally; no managed auth. [Download L285](../../../tests/test_coworker.py#L285) · [Tasks/Docs L322](../../../tests/test_coworker.py#L322) · [Browser fixture L43](../../../apps/web-editor/test/writing-roundtrip-browser.test.mjs#L43) |
+| Artifacts | test_real_multilingual_exports_and_checkpoint_recovery, test_artifact_read_failure_blocks_completion_and_reuses_export_on_retry, editable_files_and_intake_roundtrip. | **PASS** native export bytes and local readback/retry under fake planner/draft. DOCX/PDF/TXT and PPTX/XLSX fixtures used real libraries with synthetic data, not placeholder files. [DOCX/PDF L359](../../../tests/test_coworker.py#L359) · [Recovery L3747](../../../tests/test_coworker.py#L3747) · [Office L72](../../../tests/test_coworker_office.py#L72) |
+| UI handoff / saved-copy recovery | Existing writing-roundtrip 7 Playwright tests pass, browser sandbox enabled and source fixture responses own in-memory hashes/revisions. | **MOCK VERIFIED** editor/library, lost-ack/revision and handoff behavior; real network storage across browser refresh and independent server restart not verified. [Browser results](12_FRONTEND_EXTENSION_SMOKE_TESTS.md) |
+| Browse old history, restore trash | Editor explicit placeholder sections. | NOT IMPLEMENTED in these UI views. Existing backend document version identifiers and save-as-copy are separate. [Editor L1016–1028](../../../apps/editor/src/App.tsx#L1016) |
+
+Live session data ব্যবহার করিনি। Test state ও synthetic export files checkout-এর বাইরে ছিল। Restart সংক্রান্ত evidence fixture-এর checkpoint/readback পর্যন্ত। Managed object backup/restore যাচাই বাকি। [DB/auth](06_DATABASE_AUTH_VERIFICATION.md) · [Tests](13_AUTOMATED_TEST_RESULTS.md)

@@ -1,0 +1,45 @@
+# 07 — Initial feature inventory
+
+**Implemented** substantial source, **Partial** সীমিত বা অসম্পূর্ণ implementation, **Feature Flagged** gated implementation, **Mock/Placeholder** simulated/incomplete behavior, **Planned** documented target, **Not Found** inspected scope-এ implementation পাওয়া যায়নি, **Unknown** evidence অপর্যাপ্ত। **Runtime Verified** কেবল matching runtime evidence-এ প্রযোজ্য। Phase 01-এ কোনো feature-কে এই status দেওয়া হয়নি।
+
+## Writing intelligence
+
+| Capability | Status | Evidence ও scope |
+|---|---|---|
+| Bangla spelling ও dictionary | Implemented | Runtime lexicon/seed/import lookup, personal dictionary ও protected tokens। [Spell L50–105](../../../services/spell/shuddho_spell/engine.py#L50) |
+| Grammar, punctuation, spacing ও rules | Implemented | Structural/agreement/register/postposition, punctuation, spacing ও exact typo rule registry। ভাষাগত breadth পরীক্ষা বাকি। [Rules L19](../../../services/rules/shuddho_rules/engine.py#L19) |
+| NLP pipeline & suggestion integrity | Implemented | Normalize ও offsets, rules/spell, rank/merge, original spans ও safe edits। [Normalizer L63](../../../services/normalizer/shuddho_normalizer/normalizer.py#L63) · [Pipeline L101](../../../services/analysis/shuddho_analysis/pipeline.py#L101) |
+| ML detector ও correction | Feature Flagged | PyTorch implementations ও optional checkpoints; missing corrector state warning, lightweight image disables ML। [Corrector service L234](../../../services/analysis/shuddho_analysis/corrector_service.py#L234) · [Dockerfile L3](../../../Dockerfile#L3) |
+| Multilingual writing | Partial | LLM review language/context instruction এবং Coworker language choice support। Bangla local engine-এর সমতুল্য per-language rules/quality evidence অপ্রতিষ্ঠিত। [Gemma L178](../../../services/api/shuddho_api/llm_gemma.py#L178) · [Part 1 L10](../../PART_1_WRITING_FOUNDATION.md#L10) |
+| Deep AI Review | Feature Flagged | Provider configuration, sync/async, warning/diagnostics, preview, validated edits। Input cap ও provider availability matter। [API L574–724](../../../services/api/shuddho_api/app.py#L574) · [L1352](../../../services/api/shuddho_api/app.py#L1352) |
+| Rewrite & tone | Implemented | Separate writing endpoints; RewriteService local heuristic candidate generation। [API L853–899](../../../services/api/shuddho_api/app.py#L853) · [Rewrite L44](../../../services/analysis/shuddho_analysis/rewrite_service.py#L44) |
+| Document editing, apply/dismiss, preview | Implemented | Shared rich-text editor, debounced/stale checks, local/deep controls, corrected preview ও statuses। Authenticated version/handoff paths separately gated। [App L556](../../../apps/web-editor/src/App.tsx#L556) · [L1541](../../../apps/web-editor/src/App.tsx#L1541) · [Editor handoff L105](../../../apps/editor/src/handoff.ts#L105) |
+| Chrome extension | Implemented | MV3 content/background/popup routes writing suggestions through API। Store publication Unknown। [Manifest L2](../../../apps/chrome-extension/manifest.json#L2) · [Analyzer L26](../../../apps/chrome-extension/src/analyzer.ts#L26) |
+| Legacy mock LLM | Mock/Placeholder | Explicit TS mock warning + empty suggestions; Python live adapter path আলাদা। [Mock L3](../../../packages/nlp/src/providers/mock-llm-provider.ts#L3) |
+
+## AI Coworker
+
+| Capability | Status | Evidence ও scope |
+|---|---|---|
+| Conversations ও streamed replies | Feature Flagged | Owner conversation records এবং reply/SSE + dispatch flows। [API L1935–1999](../../../services/coworker/api.py#L1935) |
+| Task creation, history, progress ও cancel | Feature Flagged | Idempotent submission, task list/detail, events and optional SSE, cancel। [API L2719–2773](../../../services/coworker/api.py#L2719) |
+| Planning, agent execution ও tool calls | Feature Flagged | Deterministic/model plans, bounded typed ToolSpec, v1/v2/v3 selection, receipts/activities। [Planner L27](../../../services/coworker/agent_planner.py#L27) · [ToolSpec L81](../../../services/coworker/agent_tools.py#L81) · [Worker L257](../../../services/coworker/worker.py#L257) |
+| Retry/recovery | Feature Flagged | Temporal activity retry + durable decisions/steps; cancellation, replay ও result fences। Hosted failure outcomes Unknown। [Workflow L16](../../../services/coworker/workflow.py#L16) · [Runtime L189](../../../services/coworker/agent_runtime.py#L189) |
+| Research | Feature Flagged | Tavily provider, source validation ও research workflow। Live reachability/citation quality Unknown। [Research L96](../../../services/coworker/research.py#L96) · [Workflow L188](../../../services/coworker/workflow.py#L188) |
+| Files, extraction ও artifacts | Feature Flagged | Owner upload/content, private store, subprocess rendering, manifest/readback, PDF/DOCX/PPTX/XLSX/TXT/CSV configured by skill। [API L2643](../../../services/coworker/api.py#L2643) · [Runner L248](../../../services/coworker/runner.py#L248) · [Skills L128](../../../services/coworker/skills.py#L128) |
+| Human approvals | Feature Flagged | Inert proposals, preview digest, owner confirmation, claim + permission gateway। [Boundary L26](../../../services/coworker/approval_boundary.py#L26) · [API L2586](../../../services/coworker/api.py#L2586) · [Action repo L1219](../../../services/coworker/action_repository.py#L1219) |
+
+## Personal AI agent ও platform
+
+| Capability | Status | Evidence ও scope |
+|---|---|---|
+| Persistent goals, structured memory ও preferences | Feature Flagged | Goal CRUD, memory facts/proposals + scoped selection/consent। Writing preference endpoints পৃথক source। [API L683](../../../services/coworker/api.py#L683) · [L975](../../../services/coworker/api.py#L975) · [Context L635](../../../services/coworker/context.py#L635) · [Writing preferences L489](../../../services/api/shuddho_api/app.py#L489) |
+| Scheduling, recurring responsibilities ও proactive assistance | Feature Flagged | Reviewed goals, scheduled/connector triggers, profiles for reminders/briefings/meeting/email/deadline, bounded occurrences। Latest HEAD multilingual output choice-এ পরিবর্তন আনে। [Automation schemas L50](../../../services/coworker/automation_schemas.py#L50) · [Scheduler L30](../../../services/coworker/automation_scheduler.py#L30) · [Progress L1](../../coworker-roadmap/PROGRESS.md#L1) |
+| Notifications | Feature Flagged | Inbox, digests, notification outbox ও optional browser push registration। [API L877](../../../services/coworker/api.py#L877) · [Worker L363](../../../services/coworker/worker.py#L363) |
+| Connected applications ও consequential actions | Feature Flagged | Scoped connected reads, Google/Microsoft/LinkedIn actions এবং approved no-payment restaurant path-এর source আছে। Provider/rollout availability Unknown। [Connector registry L54](../../../services/coworker/connector_registry.py#L54) · [Action registry L155](../../../services/coworker/action_registry.py#L155) |
+| Shopping checkout ও travel booking execution | Planned | Cart/quote review এবং adapter contracts substantial। Checkout/booking candidate artifacts runtime action registration false। [Shopping adapter L505](../../../services/coworker/shopping_checkout_adapter.py#L505) · [Travel adapter L636](../../../services/coworker/travel_booking_adapter.py#L636) · [TX28 L80](../../TX28_TRANSACTIONS_REPOSITORY_COMPLETION.md#L80) |
+| Browser & code execution | Feature Flagged | Brokered browser read, human takeover, sandbox and reviewed code/Fly repository tests। [Browser L1074](../../../services/coworker/browser.py#L1074) · [Tools L284](../../../services/coworker/agent_tools.py#L284) · [Sandbox L633](../../../services/coworker/sandbox.py#L633) · [Fly tests L31](../../../services/coworker/fly_repository_tests.py#L31) |
+| Skills | Feature Flagged | Built-in registry, versioned reviewed-skill publication ও immutable source/digest binding। [Skills L121](../../../services/coworker/skills.py#L121) · [Reviewed registry L167](../../../services/coworker/reviewed_skill_registry.py#L167) |
+| Multiple agents | Not Found | General-purpose autonomous agent delegation inspected runtime-এ পাওয়া যায়নি। Parent run-এর parallel steps ও bounded handoffs-এর source আছে। [Workflow L287](../../../services/coworker/workflow.py#L287) · [Agent repo L1496](../../../services/coworker/agent_repository.py#L1496) · [L2044](../../../services/coworker/agent_repository.py#L2044) |
+| Accounts, workspace, project, file library ও settings | Feature Flagged | Supabase session, owner principal, account/workspace provisioning, project/file UI এবং settings routes। [API L89](../../../services/coworker/api.py#L89) · [Account L1162](../../../services/coworker/repository.py#L1162) · [Projects L1017](../../../services/coworker/api.py#L1017) · [Files UI L16](../../../apps/web-editor/src/coworker/FilesWorkspace.tsx#L16) |
+| Feature flags, data persistence ও deployment config | Implemented | Settings, owner/workflow DB models ও private storage, Vercel/Render/Compose। Actual rollout ও uptime Unknown। [Settings L260](../../../services/coworker/config.py#L260) · [DB L5](../../../services/coworker/database.py#L5) · [Vercel L3](../../../vercel.json#L3) · [Render L1](../../../infra/render.staging.yaml#L1) |

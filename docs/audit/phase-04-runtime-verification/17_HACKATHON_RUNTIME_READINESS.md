@@ -1,0 +1,16 @@
+# 17 — ২৬ ডিসেম্বরের runtime readiness
+
+**Primary demo — Profile A।** Debian-এ previously built dependencies দিয়ে প্রথমে API :18080 ও Vite :15173 চালান। Desktop Chrome isolated profile-এ deterministic Bengali spelling এবং spacing দেখান। Sample `কিন্ত ব্যাবহার ঠিক না।` returns two spelling candidates; independently verified Chrome spacing demo `আমি  বাংলা লিখি ।` and Apply। Health canary, one real API roundtrip, and one Apply before stage। [Writing](07_WRITING_ENGINE_RUNTIME.md) · [Browser](12_FRONTEND_EXTENSION_SMOKE_TESTS.md) · [Setup](16_COMPLETE_LOCAL_SETUP_GUIDE.md)
+
+**Fallback demo — Direct API at :18080।** Existing Text/JSON canary /health, then synthetic POST /api/check with includeLLM:false; show rule IDs and exact replacement suggestions। Keep browser-side preview and canonical correctedText distinct। Optional Node gateway forwards to same engine; primary minimum environment does not require :4000. [Startup](05_SERVICE_STARTUP_VERIFICATION.md)
+
+| Priority | Decision / blocker | Pre-demo gate |
+|---|---|---|
+| P0 conditional on authenticated Coworker being in demo | DB-001/WF-001: browser shell and mock fixtures available, live test identity+Postgres+Temporal missing। | Approved disposable environment; same API/worker build & flags; two isolated users, owner scope, real task from submit to receipt, cancel/retry and post-restart read-back. Until qualified, present fixture demo as such or keep deterministic writing as primary. |
+| P0 conditional on extension demo | BUILD-004: missing runtime script paths and broken custom URL in emitted bundle। | Build clean archive; path and API base checks; load in disposable Chrome; synthetic Bangla test from target page and correct backend URL. |
+| P0 conditional on AI review as required demo path | LLM-001 + A01: live provider access and explicit local-only policy unqualified। | Approved provider key/usage window outside Phase 04; canary request+timeout, visible warning, local fallback and zero-call assertion for local-only fixture। |
+| P1 | START-001: root dev port drift; NLP-001: preview difference; pin dependency/profile evidence। | Repeat explicit port Startup and Apply twice from fresh clone; verify resolved URL, health, successful API and preview copy. Reserve tested runtime versions and clean lock. |
+| P2 | Standalone editor/coworker browser smoke, additional API tests and export restart testing। | Separate scope following isolated auth/infrastructure qualification. Distinguish HTTP shell from authenticated/full rendering। |
+| P3 | Live research/connector/sandbox/browser-execution qualification, broader multi-agent, recurring workflow, ML checkpoint and quality evaluation। | Future phase with explicit capabilities, side-effect isolation, fixtures and agreed budgets। |
+
+Current demonstrated runtime is deterministic writing plus read-only health/authorization boundary and local fixture export/ownership. Mock provider output, planned UI panels, managed authentication, external connector actions and durable execution require their own qualification. **No unconditional P0 blocker for selected Profile A was reproduced**; startup configuration and demo rehearsal matter. [Issue register](15_RUNTIME_ISSUE_REGISTER.md) · [Matrix](14_RUNTIME_VERIFICATION_MATRIX.md)
